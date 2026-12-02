@@ -15,7 +15,7 @@ const os = require('node:os');
 const path = require('node:path');
 const { test } = require('node:test');
 
-const { selfUpdateRepo, syncRepoFromRemote, readRepoGitInfo } = require('../lib/selfUpdate');
+const { selfUpdateRepo } = require('../lib/selfUpdate');
 
 const BRANCH = 'fix/media-round14';
 
@@ -161,66 +161,4 @@ test('never throws on a directory that is not a git repo', async () => {
   } finally {
     fs.rmSync(dir, { recursive: true, force: true });
   }
-});
-
-test('syncRepoFromRemote switches branches and recovers from diverged/reset main while keeping untracked config', async (t) => {
-  const { root, origin } = makeOrigin(t);
-  const work = cloneWork(origin, root);
-  writeFile(work, '.muse-agent.json', '{"token":"muse_keep"}\n');
-  fs.mkdirSync(path.join(work, 'work'));
-  writeFile(work, path.join('work', 'state.txt'), 'keep\n');
-
-  // Simulate force-reset remote main branch replacing fix/media-round14
-  git(origin, 'checkout', '--orphan', 'main');
-  git(origin, 'rm', '-rf', '.');
-  const mainSha = commitIn(origin, 'fresh.txt', 'clean-main\n', 'clean orphan main');
-
-  const res = await syncRepoFromRemote({ repoRoot: work, repoUrl: origin, branch: 'main', runNpmInstall: false, logger: () => {} });
-  assert.equal(res.updated, true);
-  assert.equal(res.status, 'updated');
-  assert.equal(res.branch, 'main');
-  assert.equal(res.commit, mainSha);
-  assert.equal(fs.readFileSync(path.join(work, 'fresh.txt'), 'utf8').replace(/\r\n/g, '\n'), 'clean-main\n');
-  assert.equal(fs.readFileSync(path.join(work, '.muse-agent.json'), 'utf8'), '{"token":"muse_keep"}\n');
-  assert.equal(fs.readFileSync(path.join(work, 'work', 'state.txt'), 'utf8'), 'keep\n');
-
-  const meta = await readRepoGitInfo(work);
-  assert.equal(meta.branch, 'main');
-  assert.equal(meta.commit, mainSha);
-
-  const second = await syncRepoFromRemote({ repoRoot: work, repoUrl: origin, branch: 'main', runNpmInstall: false, logger: () => {} });
-  assert.equal(second.updated, false);
-  assert.equal(second.status, 'up_to_date');
-});
-
-test('syncRepoFromRemote clones fresh when .git is absent and preserves runtime files', async (t) => {
-  const { root, origin } = makeOrigin(t);
-  git(origin, 'checkout', '-B', 'main');
-  const expectedSha = commitIn(origin, 'worker.txt', 'v2\n', 'main commit');
-
-  const nonGit = path.join(root, 'zip-worker');
-  fs.mkdirSync(path.join(nonGit, 'work'), { recursive: true });
-  writeFile(nonGit, '.muse-agent.json', '{"token":"muse_local"}\n');
-  writeFile(nonGit, path.join('work', 'job.txt'), 'saved\n');
-
-  const res = await syncRepoFromRemote({ repoRoot: nonGit, repoUrl: origin, branch: 'main', runNpmInstall: false, logger: () => {} });
-  assert.equal(res.updated, true);
-  assert.equal(res.clonedFresh, true);
-  assert.equal(res.status, 'updated');
-  assert.equal(res.commit, expectedSha);
-  assert.equal(fs.readFileSync(path.join(nonGit, 'worker.txt'), 'utf8').replace(/\r\n/g, '\n'), 'v2\n');
-  assert.equal(fs.readFileSync(path.join(nonGit, '.muse-agent.json'), 'utf8'), '{"token":"muse_local"}\n');
-  assert.equal(fs.readFileSync(path.join(nonGit, 'work', 'job.txt'), 'utf8'), 'saved\n');
-});
-
-test('syncRepoFromRemote refuses when tracked files have uncommitted edits', async (t) => {
-  const { root, origin } = makeOrigin(t);
-  const work = cloneWork(origin, root);
-  writeFile(work, 'a.txt', 'dirty-change\n');
-
-  const res = await syncRepoFromRemote({ repoRoot: work, repoUrl: origin, branch: 'main', runNpmInstall: false, logger: () => {} });
-  assert.equal(res.updated, false);
-  assert.equal(res.status, 'failed');
-  assert.equal(res.reason, 'dirty');
-  assert.equal(fs.readFileSync(path.join(work, 'a.txt'), 'utf8'), 'dirty-change\n');
 });

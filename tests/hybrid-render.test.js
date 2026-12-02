@@ -130,7 +130,10 @@ test('camera: static motions report isStatic and animated motions produce zoompa
   const zoomOut = hybrid.cameraZoompanExpr('ken_burns_push', false, 210, 1920, 1080, 1920, 1080);
   assert.match(zoomOut.z, /^1\.11-0\.10/);
   const panLeft = hybrid.cameraZoompanExpr('pan_left', true, 210, 1920, 1080, 1920, 1080);
-  assert.match(panLeft.x, /57\.5\*\(1-pow/);
+  // 2.8% of the unscaled 1920px frame: CSS translate % is of the
+  // element's own box and is applied after the scale, so the scale
+  // never multiplies it (was 57.5 with the wrong 1.07 factor).
+  assert.match(panLeft.x, /53\.8\*\(1-pow/);
   const pullOut = hybrid.cameraZoompanExpr('pull_out_reveal', true, 210, 1920, 1080, 1920, 1080);
   assert.match(pullOut.z, /^1\.13-0\.12/);
 });
@@ -306,7 +309,10 @@ test('section command: idle shots skip slow zoompan; animated fallback retains z
   assert.match(filter, /fade=t=out:st=6\.600:d=0\.400/);
   assert.match(filter, /concat=n=2:v=1:a=0/);
   assert.match(filter, /subtitles=filename='\/tmp\/chunks\/section_0000\.ass'/);
-  assert.match(filter, /overlay=0:0,format=yuv420p\[vout\]/);
+  // No vignette: the Composition has none, so the section ends at the
+  // subtitles (was an overlay=0:0 vignette before format=yuv420p[vout]).
+  assert.doesNotMatch(filter, /vignette/);
+  assert.match(filter, /\[vsub\]format=yuv420p\[vout\]$/);
   assert.ok(args.includes('-map') && args.includes('[vout]'));
   assert.ok(args.includes('-crf') && args.includes('18'));
   assert.ok(args.includes('-r') && args.includes('30'));
@@ -376,14 +382,14 @@ test('overlay assets are RGBA with real alpha gradients (an opaque overlay would
   const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'hybrid-overlays-'));
   const assetsDir = path.join(tmp, 'assets');
   const made = await hybrid.ensureOverlayAssets('ffmpeg', assetsDir);
-  assert.equal(made.length, 6);
+  assert.equal(made.length, 5, 'scrim-full/bottom/top + flare + frame-bg (no vignette: the Composition has none)');
   for (const file of made) {
     assert.ok(hybrid.pngHasAlpha(file), `${path.basename(file)} must have an alpha channel`);
     assert.ok(fs.statSync(file).size > 1000);
   }
   // A second call reuses the cached RGBA files instead of regenerating.
   const again = await hybrid.ensureOverlayAssets('ffmpeg', assetsDir);
-  assert.equal(again.length, 6);
+  assert.equal(again.length, 5);
   // A stale RGB (no-alpha) overlay must be regenerated, not reused.
   const stale = path.join(assetsDir, 'scrim-full.png');
   const { execFileSync } = require('node:child_process');
@@ -519,4 +525,281 @@ test('renderFfmpegSection verification failure includes the ffmpeg stderr tail',
       return true;
     }
   );
+});
+
+test('section command: a slow-zoom still mixed with static shots normalises SAR to 1:1 on every concat input (attempt 10 sections 4/12)', () => {
+  // Regression: the prescale step preserves the source DAR by writing a
+  // non-1:1 SAR into the JPEG (shot-4.png 1320x1319 -> 21109:21104), and
+  // zoompan passed it through — so a section mixing a slow-zoom still
+  // with a static shot or an idle clip failed concat with EINVAL
+  // (ffmpeg exit 234) and fell back to Remotion. Every concat input
+  // must carry setsar=1, including the zoompan branch.
+  const section = {
+    index: 3,
+    start: 630,
+    frameCount: 630,
+    shots: [
+      PLAIN({ from: 630, dur: 210, kind: 'image', assetPath: 'images/shot-4.png', motion: 'pull_out_reveal', transition: 'cross_dissolve' }),
+      PLAIN({ from: 840, dur: 210, kind: 'video', assetPath: 'footage/shot-5.mp4', motion: 'static', transition: 'cross_dissolve' }),
+      PLAIN({ from: 1050, dur: 210, kind: 'image', assetPath: 'images/shot-6.jpg', motion: 'static', transition: 'cut' }),
+    ],
+  };
+  const { args } = hybrid.buildSectionCommand(section, {
+    projectDir: '/tmp/proj',
+    chunksDir: '/tmp/chunks',
+    assetsDir: '/tmp/chunks/hybrid-assets',
+    assPath: null,
+  });
+  const filter = args[args.indexOf('-filter_complex') + 1];
+  assert.match(filter, /zoompan=z='[^']*'[^;]*:fps=30,setsar=1/, 'zoompan branch must normalise SAR');
+  const sarCount = (filter.match(/setsar=1/g) || []).length;
+  assert.equal(sarCount, 3, `every concat input needs setsar=1, got ${sarCount} for 3 shots: ${filter}`);
+  assert.match(filter, /concat=n=3:v=1:a=0/);
+});
+
+test('renderFfmpegSection renders a mixed slow-zoom still + idle clip section (attempt 10 section 4 failure mode)', async () => {
+  const ffmpegLib = require('../lib/ffmpeg');
+  const { execFileSync } = require('node:child_process');
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'hybrid-sar-mix-'));
+  const projectDir = path.join(tmp, 'proj');
+  const chunksDir = path.join(tmp, 'chunks');
+  fs.mkdirSync(path.join(projectDir, 'public', 'images'), { recursive: true });
+  fs.mkdirSync(path.join(projectDir, 'public', 'footage'), { recursive: true });
+  fs.mkdirSync(chunksDir, { recursive: true });
+  // The exact failing source size: 1320x1319 -> prescale wrote SAR 21109:21104.
+  execFileSync('ffmpeg', ['-v', 'error', '-y', '-f', 'lavfi', '-i', 'color=c=0x224488:s=1320x1319', '-frames:v', '1',
+    path.join(projectDir, 'public', 'images', 'shot-4.png')]);
+  execFileSync('ffmpeg', ['-v', 'error', '-y', '-f', 'lavfi', '-i', 'color=c=0x882244:s=1920x1080', '-frames:v', '1',
+    path.join(projectDir, 'public', 'images', 'shot-6.jpg')]);
+  execFileSync('ffmpeg', ['-v', 'error', '-y', '-f', 'lavfi', '-i', 'testsrc=duration=7:size=1920x1080:rate=30',
+    '-c:v', 'libx264', '-preset', 'veryfast', '-pix_fmt', 'yuv420p',
+    path.join(projectDir, 'public', 'footage', 'shot-5.mp4')]);
+  const partPath = path.join(chunksDir, 'section_0003.mp4');
+  const res = await hybrid.renderFfmpegSection(
+    {
+      index: 3, start: 630, frameCount: 630,
+      shots: [
+        PLAIN({ from: 630, dur: 210, kind: 'image', assetPath: 'images/shot-4.png', motion: 'pull_out_reveal', transition: 'cross_dissolve' }),
+        PLAIN({ from: 840, dur: 210, kind: 'video', assetPath: 'footage/shot-5.mp4', motion: 'static', transition: 'cross_dissolve' }),
+        PLAIN({ from: 1050, dur: 210, kind: 'image', assetPath: 'images/shot-6.jpg', motion: 'static', transition: 'cut' }),
+      ],
+    },
+    {
+      projectDir, chunksDir, partPath, ffmpegBin: 'ffmpeg',
+      verifyChunkFn: ffmpegLib.verifyRenderChunk, captionsEnabled: false,
+    }
+  );
+  assert.equal(res.mode, 'ffmpeg');
+  assert.equal(res.frames, 630, 'pre-fix this section failed concat with EINVAL (exit 234) and fell back to Remotion');
+  const info = await ffmpegLib.probeVideo(partPath);
+  assert.ok(info.duration >= 20.9 && info.duration <= 21.1, `expected ~21.00s, got ${info.duration}s`);
+});
+
+test('cssGradeToFfmpeg translates every GRADE_PROFILE to an exact RGB filter chain', () => {
+  const { GRADE_PROFILES } = require('../lib/documentaryEditor');
+  for (const profile of GRADE_PROFILES) {
+    const chain = hybrid.cssGradeToFfmpeg(profile.filter);
+    assert.ok(chain, `${profile.id} (${profile.filter}) must translate`);
+    assert.match(chain, /^format=gbrp,/);
+    assert.match(chain, /,format=yuv420p$/);
+  }
+  // silver_noir (attempt 10's grade): the saturate(0.68) x sepia(0.03)
+  // matrix, composed in string order — pins the matrix maths, not just
+  // that something was emitted.
+  const noir = hybrid.cssGradeToFfmpeg('contrast(1.20) saturate(0.68) sepia(0.03) brightness(1.01)');
+  assert.match(noir, /lutrgb=r='clip\(\(val-127\.5\)\*1\.2\+127\.5,0,255\)'/);
+  assert.match(noir, /colorchannelmixer=rr=0\.73649:rg=0\.2469:rb=0\.02714:gr=0\.07569:gg=0\.90379:gb=0\.02661:br=0\.07358:bg=0\.23926:bb=0\.68527/);
+  assert.match(noir, /lutrgb=r='clip\(val\*1\.01,0,255\)'/);
+  // cool_steel's hue-rotate is a matrix too, not an eq approximation.
+  assert.match(
+    hybrid.cssGradeToFfmpeg('contrast(1.13) saturate(0.92) hue-rotate(-6deg) brightness(1.02)'),
+    /colorchannelmixer=rr=0\.95356:rg=0\.12956:rb=-0\.08312/
+  );
+  // No-ops and unknowns refuse (callers fall back to the legacy eq).
+  assert.equal(hybrid.cssGradeToFfmpeg(''), null);
+  assert.equal(hybrid.cssGradeToFfmpeg('contrast(1.0) saturate(1.0) brightness(1.0)'), null);
+  assert.equal(hybrid.cssGradeToFfmpeg('grayscale(0.5)'), null);
+  assert.equal(hybrid.cssGradeToFfmpeg('blur(2px)'), null);
+  assert.equal(hybrid.cssGradeToFfmpeg('contrast(1.2) frobnicate(3)'), null);
+});
+
+test('section command: the video grade replaces the hardcoded eq, and no vignette is overlaid (attempt 10 grade mismatch)', () => {
+  const section = {
+    index: 1,
+    start: 210,
+    frameCount: 210,
+    shots: [PLAIN({ from: 210, dur: 210, kind: 'image', assetPath: 'images/shot-2.webp', motion: 'static', transition: 'cut' })],
+  };
+  const opts = {
+    projectDir: '/tmp/proj', chunksDir: '/tmp/chunks',
+    assetsDir: '/tmp/chunks/hybrid-assets', assPath: null,
+    grade: 'contrast(1.20) saturate(0.68) sepia(0.03) brightness(1.01)',
+  };
+  const { args } = hybrid.buildSectionCommand(section, opts);
+  const filter = args[args.indexOf('-filter_complex') + 1];
+  assert.doesNotMatch(filter, /eq=contrast=1\.11:saturation=1\.06:brightness=0\.02/, 'the video grade replaces the crisp_natural eq');
+  assert.match(filter, /format=gbrp,lutrgb=/);
+  assert.match(filter, /colorchannelmixer=rr=0\.73649/);
+  assert.doesNotMatch(filter, /vignette/, 'the Composition has no vignette; the ffmpeg path must not add one');
+  assert.match(filter, /\[vcat\]format=yuv420p\[vout\]$/);
+  // No grade supplied: the legacy eq stays (backwards compat for old callers).
+  const { args: legacyArgs } = hybrid.buildSectionCommand(section, { ...opts, grade: '' });
+  const legacyFilter = legacyArgs[legacyArgs.indexOf('-filter_complex') + 1];
+  assert.match(legacyFilter, /eq=contrast=1\.11:saturation=1\.06:brightness=0\.02/);
+  assert.doesNotMatch(legacyFilter, /vignette/);
+});
+
+test('section command: pan amplitude is 1% of the unscaled frame, not 1.07x (Composition cameraTransform)', () => {
+  // CSS translate % is of the element's own 1920x1080 box and is applied
+  // in output space after the scale, so pan_left's -2.8% is 2.8 * 19.2 =
+  // 53.8px, not 2.8 * 19.2 * 1.07 = 57.5px. zoompan samples x/y in the
+  // UNZOOMED image, so the whole expression is divided by zoom (the
+  // centred window is (iw-ow/zoom)/2); without the /zoom every slow-zoom
+  // still drifted ~8px by E=0.77 (section 8, 5-min job).
+  const section = {
+    index: 0,
+    start: 0,
+    frameCount: 210,
+    shots: [PLAIN({ from: 0, dur: 210, kind: 'image', assetPath: 'images/shot-2.webp', motion: 'pan_left', transition: 'cut' })],
+  };
+  const { args } = hybrid.buildSectionCommand(section, {
+    projectDir: '/tmp/proj', chunksDir: '/tmp/chunks',
+    assetsDir: '/tmp/chunks/hybrid-assets', assPath: null,
+  });
+  const filter = args[args.indexOf('-filter_complex') + 1];
+  assert.match(filter, /zoompan=z='1\.06':x='\(\(iw-ow\/zoom\)\/2\+53\.8\*\(1-pow\(1-on\/209,2\.2\)\)\/zoom\)\+0\.5'/);
+});
+
+test('section command: zoompan x/y carry the +0.5 round-to-nearest (zoompan truncates its window origin)', () => {
+  // zoompan truncates x/y to an integer in INPUT coordinates (a floor),
+  // so the window sits up to 1px high/left and the frame's content up
+  // to 1px low/right — a constant ~1px vertical offset on section 8
+  // shot 15 (central MSE 115 -> 41 once aligned). Adding 0.5 in input
+  // coordinates turns the floor into round-to-nearest for every motion
+  // and every shot (grid dot: +1.23px -> +0.23px error). This pins the
+  // +0.5 in the filtergraph itself, for both axes.
+  const section = {
+    index: 0,
+    start: 0,
+    frameCount: 246,
+    shots: [PLAIN({ from: 0, dur: 246, kind: 'image', assetPath: 'images/shot-15-pass1.jpg', motion: 'cinematic_parallax', transition: 'cut' })],
+  };
+  const { args } = hybrid.buildSectionCommand(section, {
+    projectDir: '/tmp/proj', chunksDir: '/tmp/chunks',
+    assetsDir: '/tmp/chunks/hybrid-assets', assPath: null,
+  });
+  const filter = args[args.indexOf('-filter_complex') + 1];
+  assert.match(filter, /zoompan=z='[^']+':x='[^']*\)\+0\.5':y='[^']*\)\+0\.5'/,
+    'zoompan x and y must both end with the +0.5 round-to-nearest');
+});
+
+test('section command: zoompan x/y are sampled in the unzoomed image for every slow-zoom motion', () => {
+  // zoompan's x/y are coordinates in the input (pre-zoom) image, not the
+  // zoomed one: the centred window is (iw-ow/zoom)/2 and every translate
+  // is divided by zoom. Verified with a synthetic grid at z=1.5: the
+  // zoomed-coordinate centre lands 240px off-centre, the unzoomed one
+  // lands exactly on it (section 8 drift, 5-min job).
+  for (const motion of ['ken_burns_push', 'pull_out_reveal', 'pan_left', 'pan_right',
+    'pan_vertical', 'diagonal_drift', 'cinematic_parallax', 'alternate_zoom']) {
+    const expr = hybrid.cameraZoompanExpr(motion, true, 210, 1920, 1080, 1920, 1080);
+    assert.match(expr.x, /\(iw-ow\/zoom\)\/2/, `${motion}: centred window must be (iw-ow/zoom)/2`);
+    assert.match(expr.y, /\(ih-oh\/zoom\)\/2/, `${motion}: centred window must be (ih-oh/zoom)/2`);
+    assert.doesNotMatch(expr.x, /\(iw\*zoom-ow\)/, `${motion}: zoomed-coordinate centre is the drift bug`);
+    assert.doesNotMatch(expr.y, /\(ih\*zoom-oh\)/, `${motion}: zoomed-coordinate centre is the drift bug`);
+  }
+  // Every translate term is divided by zoom.
+  const parallax = hybrid.cameraZoompanExpr('cinematic_parallax', true, 246, 1920, 1080, 1920, 1080);
+  assert.match(parallax.x, /\/zoom$/, 'parallax x translate must be divided by zoom');
+  assert.match(parallax.y, /\/zoom$/, 'parallax y translate must be divided by zoom');
+  const drift = hybrid.cameraZoompanExpr('diagonal_drift', true, 210, 1920, 1080, 1920, 1080);
+  assert.match(drift.x, /\/zoom$/, 'diagonal_drift x translate must be divided by zoom');
+  assert.match(drift.y, /\/zoom$/, 'diagonal_drift y translate must be divided by zoom');
+});
+
+test('renderFfmpegSection renders a graded section end to end (silver_noir grade chain)', async () => {
+  const ffmpegLib = require('../lib/ffmpeg');
+  const { execFileSync } = require('node:child_process');
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'hybrid-grade-'));
+  const projectDir = path.join(tmp, 'proj');
+  const chunksDir = path.join(tmp, 'chunks');
+  fs.mkdirSync(path.join(projectDir, 'public', 'images'), { recursive: true });
+  fs.mkdirSync(chunksDir, { recursive: true });
+  const png = path.join(projectDir, 'public', 'images', 'shot-2.png');
+  execFileSync('ffmpeg', ['-v', 'error', '-y', '-f', 'lavfi', '-i', 'color=c=0x224488:s=1920x1080', '-frames:v', '1', png]);
+  const partPath = path.join(chunksDir, 'section_0001.mp4');
+  const res = await hybrid.renderFfmpegSection(
+    {
+      index: 1, start: 210, frameCount: 210,
+      shots: [PLAIN({ from: 210, dur: 210, kind: 'image', assetPath: 'images/shot-2.png', motion: 'static', transition: 'cut' })],
+    },
+    {
+      projectDir, chunksDir, partPath, ffmpegBin: 'ffmpeg',
+      verifyChunkFn: ffmpegLib.verifyRenderChunk, captionsEnabled: false,
+      grade: 'contrast(1.20) saturate(0.68) sepia(0.03) brightness(1.01)',
+    }
+  );
+  assert.equal(res.mode, 'ffmpeg');
+  assert.equal(res.frames, 210);
+});
+
+test('renderFfmpegSection keeps a slow-zoom still centred (zoompan coordinate regression, section 8)', async () => {
+  // zoompan samples x/y in the UNZOOMED image. The old code passed
+  // zoomed coordinates ((iw*zoom-ow)/2 + translate), which shifted every
+  // slow-zoom still ~8px by E=0.77 and ~11px by E=1 (section 8, 5-min
+  // job: PSNR 38.4 -> 19.4 dB). A grid with a red centre dot must land
+  // exactly where the CSS transform puts it; the old code missed that
+  // spot by ~7px mid-move.
+  const ffmpegLib = require('../lib/ffmpeg');
+  const { execFileSync } = require('node:child_process');
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'hybrid-zoom-centre-'));
+  const projectDir = path.join(tmp, 'proj');
+  const chunksDir = path.join(tmp, 'chunks');
+  fs.mkdirSync(path.join(projectDir, 'public', 'images'), { recursive: true });
+  fs.mkdirSync(chunksDir, { recursive: true });
+  const grid = path.join(projectDir, 'public', 'images', 'grid.png');
+  execFileSync('ffmpeg', ['-v', 'error', '-y', '-f', 'lavfi', '-i', 'color=c=black:s=1920x1080',
+    '-vf', 'drawgrid=w=120:h=120:t=2:c=white,drawbox=x=955:y=535:w=10:h=10:c=red:t=fill',
+    '-frames:v', '1', grid]);
+  const partPath = path.join(chunksDir, 'section_0008.mp4');
+  const res = await hybrid.renderFfmpegSection(
+    {
+      index: 8, start: 0, frameCount: 60,
+      shots: [PLAIN({ from: 0, dur: 60, kind: 'image', assetPath: 'images/grid.png', motion: 'cinematic_parallax', transition: 'cut' })],
+    },
+    {
+      projectDir, chunksDir, partPath, ffmpegBin: 'ffmpeg',
+      verifyChunkFn: ffmpegLib.verifyRenderChunk, captionsEnabled: false,
+    }
+  );
+  assert.equal(res.mode, 'ffmpeg');
+  assert.equal(res.frames, 60);
+  // Mid-move frame (E ~ 0.79): the old code put the dot ~7px off-centre.
+  const raw = path.join(tmp, 'frame30.rgb');
+  execFileSync('ffmpeg', ['-v', 'error', '-y', '-i', partPath, '-vf', "select='eq(n,30)'",
+    '-frames:v', '1', '-f', 'rawvideo', '-pix_fmt', 'rgb24', raw]);
+  const buf = fs.readFileSync(raw);
+  assert.equal(buf.length, 1920 * 1080 * 3);
+  let sx = 0, sy = 0, n = 0;
+  for (let y = 0; y < 1080; y += 1) {
+    for (let x = 0; x < 1920; x += 1) {
+      const o = (y * 1920 + x) * 3;
+      if (buf[o] > 150 && buf[o + 1] < 120 && buf[o + 2] < 120) { sx += x; sy += y; n += 1; }
+    }
+  }
+  assert.ok(n > 20, `expected a visible red centre dot, found ${n} red pixels`);
+  const cx = sx / n, cy = sy / n;
+  // The parallax translate MOVES the image: at frame 30 (p=30/59,
+  // E=1-(1-p)^2.2) the dot sits at 960-2.1*E*19.2, 540+1.1*E*10.8 —
+  // not at the centre. The old (zoomed-coordinate) code put it a
+  // further ~7px left of that. The tolerance is ±1px, not ±3: zoompan
+  // truncates its window origin to an integer in input coordinates, so
+  // without the +0.5 round-to-nearest the dot lands +1.23px off in x
+  // (and a real slow-zoom still carries a constant ~1px vertical
+  // offset, central MSE 115 -> 41 once aligned); with the +0.5 it
+  // lands within ~0.25px. A revert of the +0.5 fails this test.
+  const p = 30 / 59;
+  const E = 1 - Math.pow(1 - p, 2.2);
+  const ex = 960 - 2.1 * E * 19.2, ey = 540 + 1.1 * E * 10.8;
+  assert.ok(Math.abs(cx - ex) <= 1, `centre dot x=${cx.toFixed(1)}, expected ${ex.toFixed(1)}±1`);
+  assert.ok(Math.abs(cy - ey) <= 1, `centre dot y=${cy.toFixed(1)}, expected ${ey.toFixed(1)}±1`);
 });

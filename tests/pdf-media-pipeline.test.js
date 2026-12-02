@@ -87,6 +87,8 @@ test('PDF pipeline: deleted media-lane exports are gone, new PDF exports exist',
     'loadMediaPlan', 'normalizeMediaPlan', 'simplifyQuery', 'resolveDocumentaryMedia',
     'trimDownloadedClip', 'probeClipFrames', 'isRelatedClipCandidate',
     'isRelatedImageCandidate', 'createImageRegistry', 'registerImageAsset',
+    'detectFranchise', 'franchiseInSignal', 'isPdfSourcePaused',
+    'ensureVideoPlannedStillsMove',
   ];
   for (const name of present) assert.equal(typeof documentary[name], 'function', `${name} must exist`);
 });
@@ -107,6 +109,7 @@ test('mediaBudgets: PDF timeouts only — no egress slots, no clip share', () =>
   assert.equal(b.ytSocketTimeoutSec, 15);
   assert.ok(b.stillSearchTimeoutMs > 0);
   assert.ok(b.commonsSearchTimeoutMs > 0);
+  assert.equal(b.sourceCooldownMs, 10 * 60 * 1000, 'a 429 pauses a source for the cool-down, it does not kill it for the build');
   assert.equal(b.egressSearchSlots, undefined);
   assert.equal(b.clipAttemptShare, undefined);
   assert.equal(b.clipShare, undefined);
@@ -506,7 +509,7 @@ test('resolveDocumentaryMedia: ladder Commons -> YouTube plan -> still, provenan
   }
 });
 
-test('resolveDocumentaryMedia: one 429 stops Commons for the build, YouTube/still continue', async () => {
+test('resolveDocumentaryMedia: one 429 pauses Commons for the cool-down, YouTube/still continue', async () => {
   const dir = tmp();
   try {
     let commonsCalls = 0;
@@ -525,7 +528,7 @@ test('resolveDocumentaryMedia: one 429 stops Commons for the build, YouTube/stil
         youtube: async () => ({ source: 'https://www.youtube.com/watch?v=dQw4w9WgXcQ', videoId: 'dQw4w9WgXcQ' }),
       },
     });
-    assert.equal(commonsCalls, 1, 'Commons tried once, then stopped for the build');
+    assert.equal(commonsCalls, 1, 'Commons tried once, then paused for the cool-down (no pass 2 here — both shots resolved)');
     assert.equal(result.videoShotCount, 2);
     assert.equal(result.graphicShotCount, 0);
   } finally {

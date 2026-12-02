@@ -19,7 +19,6 @@
 const fs = require('fs');
 const os = require('os');
 const path = require('path');
-const { spawn } = require('node:child_process');
 
 function applyEarlyWorkerDir(argv = process.argv.slice(2), env = process.env) {
   let workerDir = String(env.MUSE_WORKER_DIR || '').trim();
@@ -61,7 +60,6 @@ const { resolveVideoStyle, ENGINES } = require('./lib/videoStyle');
 const driveClient = require('./lib/driveClient');
 const driveQueue = require('./lib/driveQueue');
 const { runMemoryJanitor } = require('./lib/memoryJanitor');
-const { selfUpdateRepo, syncRepoFromRemote, readRepoGitInfo } = require('./lib/selfUpdate');
 
 const VERSION = require('./package.json').version;
 const MIN_NODE = [18, 17];
@@ -121,87 +119,6 @@ async function performHeartbeat(client, info, { isStopping = () => false, signal
   }
 }
 
-let cachedGitMeta = { branch: '', commit: '' };
-
-async function refreshRepoGitInfo(repoRoot = __dirname) {
-  cachedGitMeta = await readRepoGitInfo(repoRoot);
-  return cachedGitMeta;
-}
-
-async function processRemoteUpdateRequest({
-  client,
-  request,
-  repoRoot = __dirname,
-  isBusy = () => false,
-  handledIds = null,
-  syncFn = syncRepoFromRemote,
-  onHandled = null,
-  onRestart = null,
-  logger = log
-} = {}) {
-  if (!request || !request.id) return { skipped: true };
-  if (handledIds && handledIds.has(request.id)) return { skipped: true, duplicate: true };
-  if (isBusy()) {
-    await client.reportUpdateStatus({
-      requestId: request.id,
-      status: 'waiting_idle',
-      branch: request.branch || 'main',
-      message: 'Active job running; waiting for completion before pulling latest repository...'
-    }).catch(() => {});
-    return { deferred: true };
-  }
-
-  logger.info?.(`[repo-sync] received CMS update instruction (${request.id}): ${request.repoUrl || 'origin'} @ ${request.branch || 'main'}`);
-  if (request.instruction) logger.info?.(`[repo-sync] instruction: ${request.instruction}`);
-  await client.reportUpdateStatus({
-    requestId: request.id,
-    status: 'updating',
-    branch: request.branch || 'main',
-    message: `Cloning/pulling ${request.repoUrl || 'origin'} (${request.branch || 'main'})...`
-  }).catch(() => {});
-
-  const result = await syncFn({
-    repoRoot,
-    repoUrl: request.repoUrl || '',
-    branch: request.branch || 'main',
-    logger
-  });
-  if (handledIds) handledIds.add(request.id);
-  onHandled?.(request.id, result);
-
-  if (result.commit || result.branch) {
-    cachedGitMeta = {
-      isGitRepo: true,
-      branch: result.branch || cachedGitMeta.branch,
-      commit: result.commit || cachedGitMeta.commit
-    };
-  }
-
-  if (result.updated) {
-    await client.reportUpdateStatus({
-      requestId: request.id,
-      status: 'restarting',
-      branch: result.branch,
-      commit: result.commit,
-      previousCommit: result.previousCommit,
-      message: `${result.message}; restarting worker...`
-    }).catch(() => {});
-    await onRestart?.(result);
-    return { updated: true, restarting: true, result };
-  }
-
-  const finalStatus = result.status === 'up_to_date' ? 'up_to_date' : 'failed';
-  await client.reportUpdateStatus({
-    requestId: request.id,
-    status: finalStatus,
-    branch: result.branch,
-    commit: result.commit,
-    previousCommit: result.previousCommit,
-    message: result.message
-  }).catch(() => {});
-  return { updated: false, status: finalStatus, result };
-}
-
 function heartbeatInfo(currentJobId = '', current = null, queueSnapshot = null) {
   // The heartbeat is the second live channel to the CMS (every 20s):
   // besides status/currentJobId it now carries the job's current stage,
@@ -214,9 +131,7 @@ function heartbeatInfo(currentJobId = '', current = null, queueSnapshot = null) 
     deviceId: config.deviceId(),
     version: VERSION,
     platform: platform(),
-    capabilities: capabilities(),
-    ...(cachedGitMeta.branch ? { gitBranch: cachedGitMeta.branch } : {}),
-    ...(cachedGitMeta.commit ? { gitCommit: cachedGitMeta.commit } : {})
+    capabilities: capabilities()
   };
   if (currentJobId && current && typeof current.stage === 'string') {
     info.currentStage = current.stage;
@@ -785,12 +700,12 @@ async function startCommand(args) {
   // takes effect on the next daemon restart. Never throws, never delays
   // startup more than ~90s, never restarts or re-execs the daemon.
   try {
+    const { selfUpdateRepo } = require('./lib/selfUpdate');
     const update = await selfUpdateRepo({ repoRoot: __dirname, logger: log });
     log.info(`[self-update] ${update.updated ? `updated (${(update.commits || []).join(', ')})` : `skipped: ${update.skipped}`}`);
   } catch (error) {
     log.warn('[self-update] skipped: ' + String((error && error.message) || error));
   }
-  await refreshRepoGitInfo(__dirname);
   // CMS queue snapshot (lib/queueSnapshot.js): built once at startup,
   // refreshed when the active job changes or every 15th heartbeat, and
   // carried on the heartbeat so the CMS can list the whole queue.
@@ -852,68 +767,9 @@ async function startCommand(args) {
   const pollMs = Math.max(1000, Number(process.env.MUSE_POLL_MS) || 3000);
   let heartbeatBusy = false;
   let postHeartbeatSyncBusy = false;
-  let updateBusy = false;
-  let pendingUpdateRequest = null;
-  let restartingForUpdate = false;
-  const handledUpdateIds = new Set(saved.lastHandledUpdateId ? [saved.lastHandledUpdateId] : []);
   let lastActiveState = null;
   let inactiveWarnTick = 0;
   let timer = null;
-
-  const maybeRunPendingUpdate = async () => {
-    if (updateBusy || stopping || !pendingUpdateRequest) return false;
-    const reqCmd = pendingUpdateRequest;
-    if (handledUpdateIds.has(reqCmd.id)) {
-      pendingUpdateRequest = null;
-      return false;
-    }
-    updateBusy = true;
-    try {
-      const outcome = await processRemoteUpdateRequest({
-        client,
-        request: reqCmd,
-        repoRoot: __dirname,
-        isBusy: () => Boolean(current?.jobId || config.readActiveJob()),
-        handledIds: handledUpdateIds,
-        onHandled: (requestId) => {
-          pendingUpdateRequest = null;
-          config.saveConfig({ lastHandledUpdateId: requestId });
-        },
-        onRestart: async () => {
-          restartingForUpdate = true;
-        },
-        logger: log
-      });
-      if (outcome?.deferred) {
-        pendingUpdateRequest = reqCmd;
-        return false;
-      }
-      if (outcome?.restarting && restartingForUpdate) {
-        log.info('[repo-sync] Repo updated; restarting Muse worker into new code...');
-        shutdown();
-        process.removeListener('SIGINT', interrupt);
-        process.removeListener('SIGTERM', interrupt);
-        if (!process.env.INVOCATION_ID) {
-          try {
-            const child = spawn(process.execPath, process.argv.slice(1), {
-              cwd: __dirname,
-              detached: true,
-              stdio: 'ignore',
-              env: process.env
-            });
-            child.unref();
-          } catch (spawnErr) {
-            log.warn(`[repo-sync] detached respawn warning: ${spawnErr.message}`);
-          }
-        }
-        setTimeout(() => process.exit(0), 150).unref();
-        return true;
-      }
-      return false;
-    } finally {
-      updateBusy = false;
-    }
-  };
 
   let lastDriveCredentialSync = 0;
   const syncDriveCredentialsFromCms = async () => {
@@ -994,10 +850,6 @@ async function startCommand(args) {
         }
         if (response.syncRequest) {
           await jobRunner.syncSavedProgress(client, response.syncRequest, activeSnapshot).catch(() => {});
-        }
-        if (response.updateRequest && response.updateRequest.id && !handledUpdateIds.has(response.updateRequest.id)) {
-          pendingUpdateRequest = response.updateRequest;
-          void maybeRunPendingUpdate().catch(err => log.warn(`[repo-sync] update check warning: ${err.message}`));
         }
         await jobRunner.flushCompletedReceipts(client).catch(() => {});
         await syncDriveCredentialsFromCms().catch(() => {});
@@ -1132,10 +984,6 @@ async function startCommand(args) {
 
   while (!stopping) {
     if (fatal) break;
-    if (pendingUpdateRequest && !current?.jobId && !config.readActiveJob()) {
-      const restarted = await maybeRunPendingUpdate();
-      if (restarted || stopping) break;
-    }
 
     // Never claim a new job while a saved job is still owed a resume:
     // the previous run may have failed to report its failure to a down
@@ -1491,4 +1339,4 @@ if (require.main === module) {
   });
 }
 
-module.exports = { capabilities, applyEarlyWorkerDir, performHeartbeat, processRemoteUpdateRequest };
+module.exports = { capabilities, applyEarlyWorkerDir, performHeartbeat };

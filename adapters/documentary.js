@@ -22,6 +22,7 @@ const { resolveScriptStructure, resolvePacingProfile } = require('../lib/variati
 const { resolveVideoStyle, ENGINES, defaultVoiceForStyle } = require('../lib/videoStyle');
 const { stampDocumentaryManifest } = require('../lib/masterManifestGuard');
 const hybridRender = require('../lib/hybridRender');
+const remotionStream = require('../lib/remotionStream');
 const { cleanGeneratedCode, runProcess, adaptiveRemotionConcurrency, inferWithMuse, createFrameProgressReporter, readStageCheckpoint, writeStageCheckpoint } = require('../lib/museBridgeInfer');
 const memoryJanitor = require('../lib/memoryJanitor');
 const {
@@ -64,13 +65,18 @@ function mediaBudgets(env = process.env) {
     // PDF media pipeline (Dec 1 replacement — see the PDF pipeline
     // comment above resolveDocumentaryMedia): one attempt per
     // download, no retries, no cool-downs, no egress pool, no agent
-    // lane, no ledger. A 429 stops the source for the build.
+    // lane, no ledger. A 429 pauses a source for the cool-down below
+    // instead of killing it for the build (5-min GTA VI test: one
+    // 429 at shot 4 stopped YouTube for the remaining 42 shots, so
+    // 11 planned IDs were never attempted — pass 2 re-opens the
+    // source once the cool-down expires).
     commonsSearchTimeoutMs: envInt('MUSE_PDF_COMMONS_SEARCH_TIMEOUT_MS', 30000, env),
     ytDownloadTimeoutMs: envInt('MUSE_DOCUMENTARY_YT_DOWNLOAD_TIMEOUT_MS', 150000, env),
     ytSocketTimeoutSec: envInt('MUSE_DOCUMENTARY_YT_SOCKET_TIMEOUT_S', 15, env),
     ytTrimTimeoutMs: envInt('MUSE_DOCUMENTARY_YT_TRIM_TIMEOUT_MS', 60000, env),
     stillSearchTimeoutMs: envInt('MUSE_PDF_STILL_SEARCH_TIMEOUT_MS', 30000, env),
     stillDownloadTimeoutMs: envInt('MUSE_PDF_STILL_DOWNLOAD_TIMEOUT_MS', 30000, env),
+    sourceCooldownMs: envInt('MUSE_PDF_SOURCE_COOLDOWN_MS', 10 * 60 * 1000, env),
     // Render memory gate (unchanged — render, not media): a render
     // needs this much available memory to start; the gate WAITS for
     // a window instead of throwing on a transient dip.
@@ -732,6 +738,15 @@ function isRelatedClipCandidate(candidate, job) {
   const lower = title.toLowerCase();
   if (/\bgta\s*(6|vi)\b/.test(lower) || /\bgrand theft auto\s*(6|vi)\b/.test(lower)) return true;
   if (/\bvice city\b/.test(lower) && /\b2002\b/.test(lower)) return false;
+  // Cross-franchise check (same hole as the stills gate — a Commons
+  // video titled "Tomb Raider gameplay" has no GTA-family token, so
+  // the patterns below cannot see it). When the job names a known
+  // franchise, a title naming a different one is dropped.
+  const jobFranchise = detectFranchise(jobText);
+  if (jobFranchise) {
+    const signalFranchise = franchiseInSignal(lower);
+    if (signalFranchise && signalFranchise !== jobFranchise) return false;
+  }
   return !WRONG_GAME_TITLE_PATTERNS.some((re) => re.test(lower));
 }
 
@@ -804,6 +819,79 @@ const WRONG_GAME_IMAGE_PATTERNS = [
   gameToken('vice[-_ ]city[-_ ]stories'),
   gameToken('red[-_ ]dead'),
 ];
+// Cross-franchise table (5-min GTA VI test, shot 30): a Tomb Raider
+// charity art print slipped into a GTA VI video because the gate only
+// knew the GTA family — a still naming a DIFFERENT franchise has no
+// GTA-family token in it, so nothing rejected it. Each entry is a
+// franchise key plus separator-aware tokens for its names (same
+// gameToken rule as above: "tomb-raider" and "TOMB_RAIDER" match,
+// "supersonic" does not match "sonic"). Over-blocking one candidate
+// is cheap (the lane tries the next still); under-blocking ships a
+// wrong-franchise image, so tokens favour the distinctive franchise
+// name over the generic word where they differ.
+const OTHER_FRANCHISES = [
+  { key: 'tomb-raider', patterns: [gameToken('tomb[-_ ]raider'), gameToken('lara[-_ ]croft')] },
+  { key: 'call-of-duty', patterns: [gameToken('call[-_ ]of[-_ ]duty'), gameToken('modern[-_ ]warfare'), gameToken('black[-_ ]ops'), gameToken('warzone')] },
+  { key: 'fortnite', patterns: [gameToken('fortnite')] },
+  { key: 'minecraft', patterns: [gameToken('minecraft')] },
+  { key: 'zelda', patterns: [gameToken('legend[-_ ]of[-_ ]zelda'), gameToken('zelda')] },
+  { key: 'mario', patterns: [gameToken('super[-_ ]mario'), gameToken('mario[-_ ]kart'), gameToken('mario')] },
+  { key: 'elden-ring', patterns: [gameToken('elden[-_ ]ring')] },
+  { key: 'cyberpunk', patterns: [gameToken('cyberpunk')] },
+  { key: 'halo', patterns: [gameToken('halo')] },
+  { key: 'god-of-war', patterns: [gameToken('god[-_ ]of[-_ ]war')] },
+  { key: 'last-of-us', patterns: [gameToken('last[-_ ]of[-_ ]us')] },
+  { key: 'spider-man', patterns: [gameToken('spider[-_ ]man'), gameToken('spiderman')] },
+  { key: 'batman', patterns: [gameToken('batman'), gameToken('arkham')] },
+  { key: 'star-wars', patterns: [gameToken('star[-_ ]wars')] },
+  { key: 'assassins-creed', patterns: [gameToken('assassin.?s[-_ ]creed')] },
+  { key: 'witcher', patterns: [gameToken('witcher')] },
+  { key: 'fallout', patterns: [gameToken('fallout')] },
+  { key: 'elder-scrolls', patterns: [gameToken('elder[-_ ]scrolls'), gameToken('skyrim')] },
+  { key: 'overwatch', patterns: [gameToken('overwatch')] },
+  { key: 'apex-legends', patterns: [gameToken('apex[-_ ]legends')] },
+  { key: 'valorant', patterns: [gameToken('valorant')] },
+  { key: 'league-of-legends', patterns: [gameToken('league[-_ ]of[-_ ]legends')] },
+  { key: 'fifa', patterns: [gameToken('fifa'), gameToken('ea[-_ ]sports[-_ ]fc')] },
+  { key: 'gran-turismo', patterns: [gameToken('gran[-_ ]turismo')] },
+  { key: 'forza', patterns: [gameToken('forza')] },
+  { key: 'need-for-speed', patterns: [gameToken('need[-_ ]for[-_ ]speed')] },
+  { key: 'mortal-kombat', patterns: [gameToken('mortal[-_ ]kombat')] },
+  { key: 'street-fighter', patterns: [gameToken('street[-_ ]fighter')] },
+  { key: 'resident-evil', patterns: [gameToken('resident[-_ ]evil')] },
+  { key: 'dark-souls', patterns: [gameToken('dark[-_ ]souls'), gameToken('bloodborne'), gameToken('demon.?s[-_ ]souls')] },
+  { key: 'ghost-of-tsushima', patterns: [gameToken('ghost[-_ ]of[-_ ]tsushima')] },
+  { key: 'horizon', patterns: [gameToken('horizon[-_ ]zero[-_ ]dawn'), gameToken('horizon[-_ ]forbidden[-_ ]west')] },
+  { key: 'uncharted', patterns: [gameToken('uncharted')] },
+  { key: 'far-cry', patterns: [gameToken('far[-_ ]cry')] },
+  { key: 'destiny', patterns: [gameToken('destiny')] },
+  { key: 'warcraft', patterns: [gameToken('warcraft'), gameToken('world[-_ ]of[-_ ]warcraft')] },
+  { key: 'pokemon', patterns: [gameToken('pokemon'), gameToken('pok.?mon')] },
+  { key: 'sonic', patterns: [gameToken('sonic[-_ ]the[-_ ]hedgehog'), gameToken('sonic')] },
+  { key: 'metal-gear', patterns: [gameToken('metal[-_ ]gear')] },
+  { key: 'hitman', patterns: [gameToken('hitman')] },
+];
+// Which known franchise a text is about ('gta' for the GTA family,
+// else one of OTHER_FRANCHISES' keys, else ''). The job's franchise
+// is what the cross-franchise check measures candidates against.
+function detectFranchise(text) {
+  const raw = String(text || '');
+  if (/gta|grand theft auto/i.test(raw)) return 'gta';
+  const lower = raw.toLowerCase();
+  for (const f of OTHER_FRANCHISES) {
+    if (f.patterns.some((re) => re.test(lower))) return f.key;
+  }
+  return '';
+}
+// Which known franchise a candidate's own signals name ('' when none).
+function franchiseInSignal(signal) {
+  const lower = String(signal || '').toLowerCase();
+  if (/gta|grand theft auto/i.test(lower)) return 'gta';
+  for (const f of OTHER_FRANCHISES) {
+    if (f.patterns.some((re) => re.test(lower))) return f.key;
+  }
+  return '';
+}
 function normalizeImageUrl(url) {
   const raw = String(url || '').trim();
   if (!raw) return '';
@@ -825,6 +913,16 @@ function isRelatedImageCandidate(candidate, job) {
   // wrong-game check.
   if (gameToken('gta[-_ ]?(6|vi)').test(lower) || gameToken('grand[-_ ]theft[-_ ]auto[-_ ]?(6|vi)').test(lower)) return true;
   if (gameToken('vice[-_ ]city').test(lower) && /(?:^|[^0-9])2002(?![0-9])/.test(lower)) return false;
+  // Cross-franchise check (5-min GTA VI test, shot 30): a still whose
+  // own signals name a DIFFERENT franchise than the job's is rejected
+  // — the GTA-family patterns above cannot see it. A job with no known
+  // franchise passes everything; a signal with no franchise passes
+  // (same no-signal rule as before).
+  const jobFranchise = detectFranchise(jobText);
+  if (jobFranchise) {
+    const signalFranchise = franchiseInSignal(lower);
+    if (signalFranchise && signalFranchise !== jobFranchise) return false;
+  }
   return !WRONG_GAME_IMAGE_PATTERNS.some((re) => re.test(lower));
 }
 
@@ -1067,6 +1165,14 @@ function pdfSourceStoppedError(source, detail) {
   error.pdfSourceStopped = source;
   return error;
 }
+// A 429 / bot-check pauses a source until `stoppedUntil.get(source)`;
+// pass 2 (minutes later) re-opens it instead of the build-wide stop
+// the PDF discipline originally used. Pure: (Map, source, nowMs) ->
+// boolean. Exported for tests.
+function isPdfSourcePaused(stoppedUntil, source, nowMs = Date.now()) {
+  const until = stoppedUntil?.get?.(source);
+  return typeof until === 'number' && nowMs < until;
+}
 function pdfIs429Text(text) {
   return /(^|\D)429(\D|$)|too many requests/i.test(String(text || ''));
 }
@@ -1108,11 +1214,18 @@ async function searchCommonsVideos(query, { signal, timeoutMs, fetchFn } = {}) {
 // a 720p/1080p transcode, then the largest derivative, then the
 // original file. ffmpeg re-encodes webm/ogv/mov, so the container does
 // not matter — only that the file is a real video of usable size.
+// A file longer than MAX_COMMONS_CLIP_DURATION_SEC is never a 7-12s
+// cut: the 5-min GTA VI test downloaded two 69-minute speeches
+// (140 MB each) for a 7s shot, then failed the frame-count probe —
+// the whole file has to download before the trim, so long files are
+// rejected here, before any byte is fetched.
+const MAX_COMMONS_CLIP_DURATION_SEC = 600;
 function pickCommonsVideo(page) {
   const vi = Array.isArray(page?.videoinfo) ? page.videoinfo[0] : null;
   if (!vi || !vi.url || !/^https?:\/\//i.test(vi.url)) return null;
   const duration = Number(vi.duration) || 0;
   if (duration > 0 && duration < 3) return null;
+  if (duration > MAX_COMMONS_CLIP_DURATION_SEC) return null;
   const derivatives = (Array.isArray(vi.derivatives) ? vi.derivatives : [])
     .filter((d) => d && /^https?:\/\//i.test(d.src) && Number(d.width) > 0);
   const hd = derivatives.filter((d) => d.width >= 1280).sort((a, b) => b.width - a.width)[0];
@@ -1188,6 +1301,10 @@ async function downloadClipDirect(url, rawStem, { signal, timeoutMs, pythonBin, 
 
 // ffprobe verification (PDF §7): a real video stream, a sensible
 // duration, real file size, frames present. Nothing else counts.
+// A file longer than MAX_CLIP_DURATION_SEC is never a cut, and
+// counting its frames decodes the whole file — the cap is enforced
+// here so the 30s frame-count probe never times out on it.
+const MAX_CLIP_DURATION_SEC = 900;
 async function verifyClipFile(filePath, minDur) {
   let probe = null;
   try {
@@ -1196,13 +1313,20 @@ async function verifyClipFile(filePath, minDur) {
     probe = null;
   }
   if (!probe?.hasVideo) return { ok: false };
-  const frames = await probeClipFrames(filePath);
   const duration = Number(probe.duration) || 0;
+  // Duration bounds are checked BEFORE the frame count: counting
+  // frames decodes the whole file, and a 69-minute file times out the
+  // 30s probe (frames=0) — the 5-min test's Commons failure. A file
+  // outside [minDur, MAX_CLIP_DURATION_SEC] can never be a cut.
+  if (duration < Math.max(1.5, minDur) || duration > MAX_CLIP_DURATION_SEC) {
+    return { ok: false, duration, frames: 0 };
+  }
+  const frames = await probeClipFrames(filePath);
   let size = 0;
   try {
     size = fs.statSync(filePath).size;
   } catch { /* ignore */ }
-  if (duration < Math.max(1.5, minDur) || frames <= 0 || size < 16384) {
+  if (frames <= 0 || size < 16384) {
     return { ok: false, duration, frames };
   }
   return { ok: true, duration, frames, width: Number(probe.width) || 0, height: Number(probe.height) || 0 };
@@ -1213,19 +1337,58 @@ async function verifyClipFile(filePath, minDur) {
 // videoId, title } or null.
 async function fetchCommonsClipPdf(query, destPath, rawStem, clipDur, ctx) {
   const { signal, job, topicTag, usedMediaUrls } = ctx;
-  let videos;
-  try {
-    videos = await (ctx.overrides?.searchCommonsFn || searchCommonsVideos)(query, { signal, timeoutMs: ctx.budgets.commonsSearchTimeoutMs });
-  } catch (error) {
-    if (error?.pdfSourceStopped) throw error;
-    log.info(`[documentary] Commons search failed for "${query}": ${error.message}`);
-    return null;
-  }
   const jobForGate = { title: job?.title || '', topicTag: topicTag || '' };
-  const related = videos.filter((v) => isRelatedClipCandidate(v, jobForGate));
-  if (related.length !== videos.length) {
-    log.info(`[documentary] Commons clip gate for "${query}": ${videos.length - related.length} video(s) rejected as unrelated — moving on`);
+  const searchRelated = async (q) => {
+    let videos;
+    try {
+      videos = await (ctx.overrides?.searchCommonsFn || searchCommonsVideos)(q, { signal, timeoutMs: ctx.budgets.commonsSearchTimeoutMs });
+    } catch (error) {
+      if (error?.pdfSourceStopped) throw error;
+      log.info(`[documentary] Commons search failed for "${q}": ${error.message}`);
+      return [];
+    }
+    const related = videos.filter((v) => isRelatedClipCandidate(v, jobForGate));
+    if (related.length !== videos.length) {
+      log.info(`[documentary] Commons clip gate for "${q}": ${videos.length - related.length} video(s) rejected as unrelated — moving on`);
+    }
+    return related;
+  };
+  let related = await searchRelated(query);
+  const triedQueries = new Set([query.toLowerCase()]);
+  if (related.length === 0) {
+    // Second try with the simplified query: Commons search matches
+    // bare words better than a full sentence, and a query that only
+    // returns hour-long speeches is the same as no usable result.
+    const simple = simplifyQuery(query);
+    if (simple && !triedQueries.has(simple)) {
+      triedQueries.add(simple);
+      const retry = await searchRelated(simple);
+      if (retry.length) {
+        log.info(`[documentary] Commons retry with simplified query "${simple}" found ${retry.length} related video(s)`);
+        related = retry;
+      }
+    }
   }
+  if (related.length === 0) {
+    // Third try with the single most distinctive word: Commons video
+    // search is literal — "Florida Everglades wetlands" returns
+    // nothing, but "Everglades" returns an 6s airboating clip and an
+    // 11s alligator clip (verified live against the API). The longest
+    // significant word is usually the subject.
+    const words = simplifyQuery(query).split(' ').filter((w) => w.length >= 4).sort((a, b) => b.length - a.length);
+    const word = words[0] || '';
+    if (word && !triedQueries.has(word)) {
+      const retry = await searchRelated(word);
+      if (retry.length) {
+        log.info(`[documentary] Commons retry with single word "${word}" found ${retry.length} related video(s)`);
+        related = retry;
+      }
+    }
+  }
+  // Closest duration first: a 7s cut wants a short clip, not the
+  // first hour-long file the API returns.
+  related.sort((a, b) => Math.abs((Number(a.duration) || 0) - clipDur) - Math.abs((Number(b.duration) || 0) - clipDur));
+  if (related.length === 0) return null;
   for (let k = 0; k < related.slice(0, 3).length; k += 1) {
     const video = related[k];
     if (usedMediaUrls.has(video.url)) continue;
@@ -1255,12 +1418,35 @@ async function fetchCommonsClipPdf(query, destPath, rawStem, clipDur, ctx) {
 
 // Rung 2 — YouTube, direct URLs only, from the agent's media plan.
 // One section per URL (start 10s), ffprobe after, first verified trim
-// wins. A 429 / bot-check stops YouTube for the build. Plan entries
+// wins. A 429 / bot-check pauses YouTube until the cool-down
+// expires (the resolver re-opens it in pass 2). Plan entries
 // are strings or { url, title } (title is relatedness-gated first).
+// The caller passes per-shot URLs first, then the global fallback
+// list — up to 6 are tried (3 per-shot + 3 global), deduped. The old
+// slice(0, 3) silently cut the global list off: in the 5-min test
+// every shot's list was 3 rotations of the same 14 IDs, so the global
+// fallback never ran for any shot.
 async function fetchYoutubeDirectClipPdf(urls, destPath, rawStem, clipDur, ctx) {
   const startSec = 10;
   const endSec = startSec + clipDur;
-  const list = (Array.isArray(urls) ? urls : []).slice(0, 3);
+  // Dedupe by URL, keeping the entry objects (their titles are
+  // relatedness-gated below). Caller orders per-shot URLs first,
+  // then the global fallback list. Already-used IDs are dropped
+  // here, BEFORE the cap: the old code capped first, so a late shot
+  // whose first 6 were all used got almost no real attempts (clip
+  // proof: shot 46 got 1 attempt, tJbzMqJGH4k, while mRmW-5sgQcw /
+  // dlp0GIWR7mQ / Qc0YO-XU778 sat past the cap, unused).
+  const seenUrls = new Set();
+  const list = [];
+  for (const entry of (Array.isArray(urls) ? urls : [])) {
+    const url = String(typeof entry === 'string' ? entry : entry?.url || '').trim();
+    if (!url || seenUrls.has(url)) continue;
+    seenUrls.add(url);
+    const id = normalizeYoutubeVideoId(url);
+    if (id && ctx.usedVideoIds.has(id)) continue;
+    list.push(entry);
+    if (list.length >= 6) break;
+  }
   const jobForGate = { title: ctx.job?.title || '', topicTag: ctx.topicTag || '' };
   for (let k = 0; k < list.length; k += 1) {
     const entry = list[k];
@@ -1341,7 +1527,10 @@ async function fetchStillPdf(query, destStem, ctx) {
   for (const cand of candidates) {
     const url = String(cand?.url || '').trim();
     if (!url) continue;
-    if (!isRelatedImageCandidate({ url, title: cand.title }, job)) continue;
+    // The gate reads url + title + alt: the still result's description
+    // is the engine's own account of the image, so it rides as alt —
+    // without it the gate only ever sees the URL.
+    if (!isRelatedImageCandidate({ url, title: cand.title, alt: cand.description || '' }, job)) continue;
     const urlKey = normalizeImageUrl(url);
     if (imageRegistry.usedUrls.has(urlKey)) continue;
     imageRegistry.usedUrls.add(urlKey);
@@ -1421,6 +1610,32 @@ function simplifyQuery(query) {
   return words.slice(0, 5).join(' ');
 }
 
+// Motion guarantee for stills standing in for planned clips (5-min
+// GTA VI test, defect 3). Pure: (shots, mediaResults) -> overrides
+// by shot index: { animated: true, motion: 'diagonal_drift' } for
+// every shot whose plan said kind=video but whose final asset is an
+// image with motion 'static', plus the closing shot unconditionally
+// when it is a still with motion 'static'. A deliberate calm still
+// (planned kind=image, motion static) is untouched — only the
+// fallback case is fixed, where the plan expected moving footage.
+// Exported for tests.
+const CLOSING_STILL_MOTION = 'diagonal_drift';
+function ensureVideoPlannedStillsMove(shots, mediaResults) {
+  const out = {};
+  const list = Array.isArray(shots) ? shots : [];
+  for (let i = 0; i < list.length; i += 1) {
+    const shot = list[i] || {};
+    const result = (Array.isArray(mediaResults) ? mediaResults : [])[i] || {};
+    if (result.assetType !== 'image') continue;
+    if (shot.motion !== 'static') continue;
+    const isClosing = i === list.length - 1;
+    if (shot.kind === 'video' || isClosing) {
+      out[i] = { animated: true, motion: CLOSING_STILL_MOTION };
+    }
+  }
+  return out;
+}
+
 // --- PDF media resolution (replaces the old lanes) ----------------------
 // Sequential, one shot at a time (PDF discipline — low volume by
 // design, no parallel lanes, no egress pool). Per shot:
@@ -1444,7 +1659,12 @@ async function resolveDocumentaryMedia({
   const mediaStartedAtMs = Date.now();
   const mediaCheckpoints = savedCheckpoints ? { ...savedCheckpoints } : {};
   const mediaPlan = loadMediaPlan(workDir, overrides);
-  const stoppedSources = new Set();
+  // A 429 / bot-check pauses a source until the cool-down expires
+  // (budgets.sourceCooldownMs), it does not kill it for the build:
+  // the 5-min GTA VI test stopped YouTube at shot 4 and 11 planned
+  // IDs were never attempted. Pass 2 runs minutes later, so the
+  // pause has usually expired by then and the rung retries.
+  const stoppedUntil = new Map();
   const usedVideoIds = new Set();
   const usedMediaUrls = new Set();
   const usedAssetPaths = new Set();
@@ -1489,7 +1709,7 @@ async function resolveDocumentaryMedia({
   const ctx = {
     signal, pythonBin, job, topicTag, projectDir, workDir,
     renderWidth, renderHeight, budgets, overrides,
-    stoppedSources, usedVideoIds, usedMediaUrls, imageRegistry,
+    stoppedUntil, usedVideoIds, usedMediaUrls, imageRegistry,
   };
 
   const acceptAsset = (i, asset, { reused = false, reusedFromShot = null } = {}) => {
@@ -1526,15 +1746,19 @@ async function resolveDocumentaryMedia({
     onProgress(pct(), `[documentary] Fetching media for shot ${i + 1}/${shots.length}: ${shot.query.slice(0, 60)}`, true);
 
     // Rung 1 — Wikimedia Commons (direct URLs, plain yt-dlp).
-    if (!stoppedSources.has('wikimedia')) {
+    if (!isPdfSourcePaused(stoppedUntil, 'wikimedia')) {
+      if (stoppedUntil.has('wikimedia')) {
+        stoppedUntil.delete('wikimedia');
+        log.info('[documentary] Wikimedia re-opened after the cool-down — retrying the rung');
+      }
       try {
         const commonsFn = overrides.commonsClipFn || fetchCommonsClipPdf;
         const fetched = await commonsFn(query, clipFile, rawStem, clipDur, ctx);
         if (fetched) return { assetType: 'video', assetPath: `footage/shot-${i + 1}.mp4`, source: fetched.source, videoId: fetched.videoId || '' };
       } catch (error) {
         if (error?.pdfSourceStopped === 'wikimedia') {
-          stoppedSources.add('wikimedia');
-          log.info('[documentary] Wikimedia STOPPED for this build (one 429 = stop) — remaining shots skip Commons');
+          stoppedUntil.set('wikimedia', Date.now() + budgets.sourceCooldownMs);
+          log.info(`[documentary] Wikimedia PAUSED for this build (one 429 = pause ${Math.round(budgets.sourceCooldownMs / 1000)}s) — remaining shots skip Commons until the cool-down expires`);
         } else {
           log.info(`[documentary] Commons clip failed for shot ${i + 1}: ${error.message}`);
         }
@@ -1542,7 +1766,11 @@ async function resolveDocumentaryMedia({
     }
     // Rung 2 — YouTube direct URLs from the agent's media plan.
     // Never searched from code (PDF §3).
-    if (!stoppedSources.has('youtube')) {
+    if (!isPdfSourcePaused(stoppedUntil, 'youtube')) {
+      if (stoppedUntil.has('youtube')) {
+        stoppedUntil.delete('youtube');
+        log.info('[documentary] YouTube re-opened after the cool-down — retrying the rung');
+      }
       const planUrls = [
         ...(mediaPlan.youtubeByShot.get(String(i)) || []),
         ...mediaPlan.youtubeUrls,
@@ -1554,8 +1782,8 @@ async function resolveDocumentaryMedia({
           if (fetched) return { assetType: 'video', assetPath: `footage/shot-${i + 1}.mp4`, source: fetched.source, videoId: fetched.videoId || '' };
         } catch (error) {
           if (error?.pdfSourceStopped === 'youtube') {
-            stoppedSources.add('youtube');
-            log.info('[documentary] YouTube STOPPED for this build (one 429 = stop) — remaining shots skip YouTube');
+            stoppedUntil.set('youtube', Date.now() + budgets.sourceCooldownMs);
+            log.info(`[documentary] YouTube PAUSED for this build (one 429 = pause ${Math.round(budgets.sourceCooldownMs / 1000)}s) — remaining shots skip YouTube until the cool-down expires`);
           } else {
             log.info(`[documentary] YouTube direct clip failed for shot ${i + 1}: ${error.message}`);
           }
@@ -1662,8 +1890,21 @@ async function resolveDocumentaryMedia({
   }
 
   const resolvedShots = [];
+  // A still standing in for a planned clip must MOVE (5-min GTA VI
+  // test: 24 shots were planned kind=video with motion static; the
+  // ones that fell back to stills froze for up to 7.3s, and the
+  // closing shot — planned as a Vice City clip — held static to the
+  // end). A planned clip needs no camera motion because the footage
+  // moves; a still in its place inherits "static" and reads as a
+  // freeze. So every video-planned shot that landed as an image gets
+  // a substantial motion treatment, and the closing shot gets it
+  // unconditionally when it is a still — a closing still never holds
+  // static. diagonal_drift moves on two axes (zoom + pan), so it
+  // cannot read as frozen the way a flat push can. Pure helper below,
+  // exported for tests.
+  const moved = ensureVideoPlannedStillsMove(shots, mediaResults);
   for (let i = 0; i < shots.length; i += 1) {
-    resolvedShots.push({ ...shots[i], ...mediaResults[i] });
+    resolvedShots.push({ ...shots[i], ...mediaResults[i], ...(moved[i] || {}) });
   }
   log.info(`[documentary] PDF media done in ${Math.round((Date.now() - mediaStartedAtMs) / 1000)}s (${videoShotCount} video, ${imageShotCount} image, 0 graphic; ${mediaReport.filter((r) => r.reused).length} reuse(s))`);
   return {
@@ -1920,6 +2161,26 @@ async function renderDocumentaryWithCheckpoints({
   let reusedChunks = 0;
   let totalAttempts = 0;
 
+  // Frame-streaming (Dec 2, step 4): one webpack bundle for the whole job,
+  // shared by every streamed Remotion section; disposed in the finally
+  // below. Kill-switch MUSE_REMOTION_STREAM=0 restores pure CLI renders.
+  const streamEnabled = process.env.MUSE_REMOTION_STREAM !== '0';
+  // Test injection (same pattern as runProcessFn/verifyChunkFn below):
+  // production uses lib/remotionStream; tests pass a stub.
+  const streamImpl = typeof options.remotionStream === 'object' && options.remotionStream !== null
+    ? options.remotionStream
+    : remotionStream;
+  let streamBundlePromise = null;
+  const getStreamBundle = () => {
+    if (!streamBundlePromise) {
+      streamBundlePromise = streamImpl.createRemotionBundle({ projectDir }).catch((error) => {
+        streamBundlePromise = null;
+        throw error;
+      });
+    }
+    return streamBundlePromise;
+  };
+  try {
   for (const section of sections) {
     const chunkName = `chunk_${String(section.index).padStart(4, '0')}.mp4`;
     const chunkPath = path.join(chunksDir, chunkName);
@@ -1953,6 +2214,7 @@ async function renderDocumentaryWithCheckpoints({
             captionsEnabled: options.hybrid?.captionsEnabled !== false,
             width: options.hybrid?.width || WIDTH,
             height: options.hybrid?.height || HEIGHT,
+            grade: options.hybrid?.grade || '',
             inactivityTimeoutMs,
             onProgress: (globalFrame) => reportFrame(globalFrame, totalFrames),
           });
@@ -1975,6 +2237,38 @@ async function renderDocumentaryWithCheckpoints({
           log.warn(`[documentary] Job ${jobId}: ffmpeg section ${section.index + 1}/${sections.length} failed (${error.message}); falling back to Remotion for this section`);
           hybridSummary.ffmpegFallbacks.push({ section: section.index, reason: String(error.message || '').slice(0, 200) });
           sectionMode = 'remotion';
+        }
+      }
+
+      // Frame-streaming (Dec 2, step 4): first attempt only. Renders this
+      // Remotion section by piping frame buffers straight into ffmpeg —
+      // no per-frame files — reusing the job's shared bundle. Any failure
+      // falls through to the CLI render below in the same attempt.
+      let streamedOk = false;
+      if (attempt === 0 && streamEnabled && sectionMode === 'remotion') {
+        try {
+          const bundle = await getStreamBundle();
+          const streamResult = await streamImpl.renderRemotionSectionStreamed({
+            projectDir,
+            serveUrl: bundle.serveUrl,
+            compositionId: 'Documentary',
+            start: section.start,
+            end: section.end,
+            outputPath: partPath,
+            ffmpegBin,
+            browserExec,
+            concurrency: adaptiveRemotionConcurrency({ attempt }),
+            imageFormat: 'jpeg',
+            jpegQuality: 80,
+            timeoutMs: delayRenderTimeoutMs,
+            signal,
+            onProgress: (done) => reportFrame(Math.min(totalFrames, section.start + done), totalFrames),
+          });
+          log.info(`[documentary] Job ${jobId}: streamed Remotion section ${section.index + 1}/${sections.length} in ${Math.round((streamResult.ms || 0) / 1000)}s (${section.frameCount} frames)`);
+          streamedOk = true;
+        } catch (error) {
+          log.warn(`[documentary] Job ${jobId}: streamed Remotion section ${section.index + 1}/${sections.length} failed (${error.message}); falling back to CLI render`);
+          try { fs.rmSync(partPath, { force: true }); } catch { /* ignore */ }
         }
       }
 
@@ -2013,15 +2307,17 @@ async function renderDocumentaryWithCheckpoints({
       };
 
       try {
-        await runProcessFn(npxBin, args, {
-          cwd: projectDir,
-          timeoutMs: null,
-          inactivityTimeoutMs,
-          signal,
-          label: `Remotion chunk ${section.index + 1}/${sections.length}`,
-          onStdoutLine: onChunkLine,
-          onStderrLine: onChunkLine,
-        });
+        if (!streamedOk) {
+          await runProcessFn(npxBin, args, {
+            cwd: projectDir,
+            timeoutMs: null,
+            inactivityTimeoutMs,
+            signal,
+            label: `Remotion chunk ${section.index + 1}/${sections.length}`,
+            onStdoutLine: onChunkLine,
+            onStderrLine: onChunkLine,
+          });
+        }
         const verifyOut = await verifyChunkFn(partPath, section.frameCount, FPS);
         if (!verifyOut?.ok) {
           throw Object.assign(
@@ -2058,6 +2354,11 @@ async function renderDocumentaryWithCheckpoints({
     if (chunkError) throw chunkError;
     chunkPaths.push(chunkPath);
     reportFrame(section.end + 1, totalFrames);
+  }
+  } finally {
+    if (streamBundlePromise) {
+      streamBundlePromise.then((b) => b.dispose()).catch(() => {});
+    }
   }
 
   onProgress(95, `[documentary] Joining ${chunkPaths.length} rendered section(s) with uninterrupted audio`, true);
@@ -2267,6 +2568,33 @@ async function render(job, scriptText, workDir, options = {}) {
   });
   const editorialShots = planEditorialShots(resolvedShots, visualDNA);
 
+  // Pre-grade (Dec 2, render-speed step 3): bake the video's grade into
+  // the Remotion stills once, now, so the Composition renders them with
+  // no per-frame CSS filter (~40% of Remotion's per-frame cost). The
+  // ffmpeg path is untouched — it reads shot.assetPath (the original)
+  // and grades in its own filtergraph. Best-effort: any failure here
+  // leaves the shots ungraded and the Composition keeps the old
+  // per-frame filter. Kill-switch: MUSE_PREGRAD=0.
+  if (process.env.MUSE_PREGRAD !== '0' && visualDNA.grade) {
+    try {
+      const pregrade = require('../lib/pregrade');
+      const pregradeFfmpegBin = await ffmpeg.resolveBinary('ffmpeg');
+      const pregradeSummary = await pregrade.pregradeShotAssets(editorialShots, {
+        projectDir,
+        grade: visualDNA.grade,
+        ffmpegBin: pregradeFfmpegBin,
+      });
+      log.info(`[documentary] Job ${job.jobId}: pre-grade finished — ${pregradeSummary.graded} still(s) graded (${pregradeSummary.cached} cached), ${pregradeSummary.skipped} skipped (kept CSS filter)`);
+      for (const r of pregradeSummary.results) {
+        if (!r.gradedAssetPath && r.reason !== 'video asset') {
+          log.warn(`[documentary] Job ${job.jobId}: pre-grade skipped ${r.assetPath || '(no asset)'} (${r.reason}); Remotion keeps the CSS filter for this shot`);
+        }
+      }
+    } catch (error) {
+      log.warn(`[documentary] Job ${job.jobId}: pre-grade failed (${error.message}); Remotion keeps the per-frame CSS filter`);
+    }
+  }
+
   log.info(`[documentary] Job ${job.jobId}: building Remotion project (${videoShotCount} video, ${imageShotCount} image, ${graphicShotCount} graphic shots, theme=${visualDNA.themeId}, opener=${visualDNA.openerGrammar})`);
   onProgress(64, `[documentary] Writing bespoke Remotion composition (theme=${visualDNA.themeId}, opener=${visualDNA.openerGrammar})`, true);
   // Nov 29 VE017 regression: the composition was regenerated from current
@@ -2277,7 +2605,7 @@ async function render(job, scriptText, workDir, options = {}) {
   // reproduce it. Only a genuinely changed input regenerates it.
   const compositionPath = path.join(projectDir, 'src', 'Composition.tsx');
   const rootPath = path.join(projectDir, 'src', 'RemotionRoot.tsx');
-  const shotAssets = editorialShots.map((s) => ({ assetPath: s.assetPath, from: s.from, dur: s.dur }));
+  const shotAssets = editorialShots.map((s) => ({ assetPath: s.assetPath, gradedAssetPath: s.gradedAssetPath || null, from: s.from, dur: s.dur }));
   const composeDigest = (tsx, root) => crypto.createHash('sha256').update(JSON.stringify({
     compositionTsx: tsx,
     rootTsx: root,
@@ -2331,6 +2659,10 @@ async function render(job, scriptText, workDir, options = {}) {
         width: renderWidth,
         height: renderHeight,
         pythonBin,
+        // The ffmpeg path must grade with the video's own MEDIA_GRADE
+        // (visualDNA.grade); without it every video got crisp_natural's
+        // eq regardless of theme.
+        grade: visualDNA.grade || '',
       }
     : null;
   log.info(`[documentary] Job ${job.jobId}: starting ${hybridForRender ? 'hybrid ffmpeg/Remotion' : 'Remotion'} render (${renderWidth}x${renderHeight}@${FPS}fps, ${totalFrames} frames, no wall-clock timeout)`);
@@ -2449,6 +2781,13 @@ module.exports = {
   pickLeastUsedFallback,
   isRelatedClipCandidate,
   isRelatedImageCandidate,
+  detectFranchise,
+  franchiseInSignal,
+  isPdfSourcePaused,
+  ensureVideoPlannedStillsMove,
+  CLOSING_STILL_MOTION,
+  MAX_COMMONS_CLIP_DURATION_SEC,
+  MAX_CLIP_DURATION_SEC,
   createImageRegistry,
   registerImageAsset,
   normalizeImageUrl,
