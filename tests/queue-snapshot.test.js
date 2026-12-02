@@ -1,0 +1,126 @@
+'use strict';
+
+/**
+ * CMS queue snapshot tests.
+ *
+ * Hermetic: temp work roots with fake job dirs (including one corrupt
+ * dir), and a fake CMS client that records calls and throws for one job.
+ */
+
+const assert = require('node:assert/strict');
+const fs = require('node:fs');
+const os = require('node:os');
+const path = require('node:path');
+const { test } = require('node:test');
+
+const { buildQueueSnapshot, syncQueueToCms } = require('../lib/queueSnapshot');
+
+function makeWorkRoot(t) {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'queue-snapshot-'));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  return root;
+}
+
+function jobDir(root, name, job, progress) {
+  const dir = path.join(root, name);
+  fs.mkdirSync(dir, { recursive: true });
+  if (job !== undefined) {
+    fs.writeFileSync(path.join(dir, 'job.json'), typeof job === 'string' ? job : JSON.stringify(job));
+  }
+  if (progress !== undefined) {
+    fs.writeFileSync(path.join(dir, 'progress.json'), typeof progress === 'string' ? progress : JSON.stringify(progress));
+  }
+  return dir;
+}
+
+test('active job first, rest by updatedAt desc; corrupt and empty dirs skipped', (t) => {
+  const root = makeWorkRoot(t);
+  jobDir(root, 'job-a', { job: { jobId: 'job-a', title: 'Alpha' } },
+    { stage: 'video', progress: 42, updatedAt: '2026-11-29T10:00:00.000Z' });
+  jobDir(root, 'job-b', { jobId: 'job-b', title: 'Beta' },
+    { stage: 'media', progress: 10, updatedAt: '2026-11-29T12:00:00.000Z' });
+  jobDir(root, 'job-c', { job: { jobId: 'job-c' } });
+  jobDir(root, 'job-corrupt', '{not json');
+  fs.mkdirSync(path.join(root, 'job-empty'));
+
+  const snapshot = buildQueueSnapshot(root, 'job-a');
+
+  assert.equal(snapshot.active.jobId, 'job-a');
+  assert.deepEqual(snapshot.jobs.map((job) => job.jobId), ['job-a', 'job-b', 'job-c']);
+  assert.deepEqual(snapshot.jobs[0], {
+    jobId: 'job-a', title: 'Alpha', channel: '', stage: 'video', progress: 42, updatedAt: '2026-11-29T10:00:00.000Z'
+  });
+  assert.equal(snapshot.jobs[2].title, 'job-c'); // title falls back to jobId
+  assert.equal(snapshot.jobs[2].stage, '');
+  assert.equal(snapshot.jobs[2].progress, null);
+  assert.equal(snapshot.jobs[2].updatedAt, '');
+});
+
+test('without an active job the list is purely updatedAt desc', (t) => {
+  const root = makeWorkRoot(t);
+  jobDir(root, 'job-old', { job: { jobId: 'job-old', title: 'Old' } },
+    { stage: 'video', progress: 90, updatedAt: '2026-11-28T10:00:00.000Z' });
+  jobDir(root, 'job-new', { job: { jobId: 'job-new', title: 'New' } },
+    { stage: 'script', progress: 5, updatedAt: '2026-11-29T10:00:00.000Z' });
+
+  const snapshot = buildQueueSnapshot(root, '');
+
+  assert.equal(snapshot.active, null);
+  assert.deepEqual(snapshot.jobs.map((job) => job.jobId), ['job-new', 'job-old']);
+});
+
+test('caps at 50 jobs with the active job first', (t) => {
+  const root = makeWorkRoot(t);
+  jobDir(root, 'job-active', { job: { jobId: 'job-active', title: 'Active' } },
+    { stage: 'video', progress: 50, updatedAt: '2026-11-29T00:30:00.000Z' });
+  for (let i = 0; i < 55; i += 1) {
+    const updatedAt = new Date(Date.UTC(2026, 10, 29, 0, i, 0)).toISOString();
+    jobDir(root, `job-${String(i).padStart(2, '0')}`, { job: { jobId: `job-${String(i).padStart(2, '0')}`, title: `Job ${i}` } },
+      { stage: 'video', progress: i, updatedAt });
+  }
+
+  const snapshot = buildQueueSnapshot(root, 'job-active');
+
+  assert.equal(snapshot.jobs.length, 50);
+  assert.equal(snapshot.jobs[0].jobId, 'job-active');
+  // The 49 kept non-active jobs are the most recently updated ones.
+  assert.equal(snapshot.jobs[1].jobId, 'job-54');
+  assert.equal(snapshot.jobs[49].jobId, 'job-06');
+});
+
+test('never throws on a missing work root', () => {
+  assert.deepEqual(buildQueueSnapshot('/nonexistent/work/root', 'job-a'), { active: null, jobs: [], channels: [] });
+});
+
+test('syncQueueToCms syncs every job and never throws when one fails', async () => {
+  const calls = [];
+  const client = {
+    sync: async (jobId, body) => {
+      calls.push({ jobId, body });
+      if (jobId === 'job-b') throw new Error('boom');
+    }
+  };
+  const snapshot = {
+    active: { jobId: 'job-a', title: 'Alpha', stage: 'video', progress: 42, updatedAt: '2026-11-29T10:00:00.000Z' },
+    jobs: [
+      { jobId: 'job-a', title: 'Alpha', stage: 'video', progress: 42, updatedAt: '2026-11-29T10:00:00.000Z' },
+      { jobId: 'job-b', title: 'Beta', stage: 'media', progress: 10, updatedAt: '2026-11-29T12:00:00.000Z' },
+      { jobId: 'job-c', title: 'job-c', stage: '', progress: null, updatedAt: '' }
+    ]
+  };
+
+  const result = await syncQueueToCms(client, snapshot);
+
+  assert.deepEqual(result, { synced: 2, failed: 1 });
+  assert.deepEqual(calls.map((call) => call.jobId), ['job-a', 'job-b', 'job-c']);
+  assert.deepEqual(calls[0].body, {
+    latest: { stage: 'video', progress: 42, detail: '', reportedAt: '2026-11-29T10:00:00.000Z' },
+    logs: []
+  });
+});
+
+test('syncQueueToCms with an empty snapshot returns zero counts', async () => {
+  const client = { sync: async () => { throw new Error('should not be called'); } };
+  assert.deepEqual(await syncQueueToCms(client, { active: null, jobs: [] }), { synced: 0, failed: 0 });
+  assert.deepEqual(await syncQueueToCms(null, null), { synced: 0, failed: 0 });
+});
