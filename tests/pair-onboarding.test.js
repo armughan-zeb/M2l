@@ -423,3 +423,65 @@ test('performHeartbeat retries transient network failures once but aborts immedi
   );
   assert.equal(authCalls, 1, '401 must not retry');
 });
+
+test('processRemoteUpdateRequest defers while busy and triggers update/restart status when idle', async () => {
+  const { processRemoteUpdateRequest } = require('../muse-agent');
+  const events = [];
+  const fakeClient = {
+    async reportUpdateStatus(payload) {
+      events.push(payload);
+      return { ok: true };
+    }
+  };
+  const cmd = {
+    id: 'upd_bridge_1',
+    repoUrl: 'https://github.com/armughan-zeb/M2l.git',
+    branch: 'main',
+    instruction: 'Clone/pull main cleanly.'
+  };
+
+  // Busy worker defers without running syncFn
+  let syncCalls = 0;
+  const deferred = await processRemoteUpdateRequest({
+    client: fakeClient,
+    request: cmd,
+    isBusy: () => true,
+    syncFn: async () => { syncCalls += 1; return { updated: false }; }
+  });
+  assert.equal(deferred.deferred, true);
+  assert.equal(syncCalls, 0);
+  assert.equal(events.at(-1).status, 'waiting_idle');
+
+  // Idle worker runs sync, notifies restarting, marks handled, and invokes restart callback
+  const handled = new Set();
+  let restarted = false;
+  const done = await processRemoteUpdateRequest({
+    client: fakeClient,
+    request: cmd,
+    repoRoot: REPO_ROOT,
+    isBusy: () => false,
+    handledIds: handled,
+    syncFn: async () => ({
+      updated: true,
+      status: 'updated',
+      branch: 'main',
+      commit: 'c17c6f89c2cc27ad8e61862d88f7c2a22a88a376',
+      previousCommit: '1111111',
+      message: 'Synced main'
+    }),
+    onRestart: async () => { restarted = true; }
+  });
+  assert.equal(done.updated, true);
+  assert.equal(done.restarting, true);
+  assert.equal(restarted, true);
+  assert.equal(handled.has('upd_bridge_1'), true);
+  assert.deepEqual(events.slice(-2).map(e => e.status), ['updating', 'restarting']);
+
+  // Duplicate ID skips cleanly
+  const dup = await processRemoteUpdateRequest({
+    client: fakeClient,
+    request: cmd,
+    handledIds: handled
+  });
+  assert.equal(dup.duplicate, true);
+});
