@@ -226,3 +226,47 @@ test('createRepoUpdateCoordinator defers while busy and pulls/restarts once idle
   assert.deepEqual(statusUpdates.map(s => s.status), ['waiting_idle', 'updating', 'restarting']);
   assert.equal(statusUpdates.at(-1).commit, incomingSha);
 });
+
+test('heartbeat delivery queues updates and replays a lost completion receipt without applying twice', async () => {
+  let applications = 0;
+  const reports = [];
+  const updater = createRepoUpdateCoordinator({
+    client: { async updateStatus(payload) {
+      reports.push(payload.status);
+      if (reports.length === 2) throw new Error('connection lost');
+    } },
+    readMetaFn: async () => ({ branch: 'main', commit: 'abc1234' }),
+    applyUpdateFn: async () => {
+      applications++;
+      return { status: 'up_to_date', commit: 'abc1234', branch: 'main' };
+    }
+  });
+  const request = { id: 'test-command', branch: 'main' };
+  await updater.queue(request);
+  await updater.queue(request);
+  assert.equal(applications, 0);
+  await updater.flushPending();
+  await updater.queue(request);
+  await updater.flushPending();
+  assert.equal(applications, 1);
+  assert.deepEqual(reports, ['updating', 'up_to_date', 'up_to_date']);
+});
+
+test('CMS pull fetches the requested branch from a local Git bundle and repeats cleanly', async t => {
+  const { root, origin } = makeOrigin(t);
+  const bundle = path.join(root, 'worker.bundle');
+  const work = path.join(root, 'worker');
+  fs.mkdirSync(work);
+  git(origin, 'bundle', 'create', bundle, BRANCH);
+  git(work, 'init');
+  git(work, 'remote', 'add', 'origin', bundle);
+  git(work, 'fetch', 'origin', BRANCH);
+  git(work, 'checkout', '-B', BRANCH, 'FETCH_HEAD');
+  const sha = commitIn(origin, 'worker.js', 'worker update\n', 'advance worker');
+  git(origin, 'bundle', 'create', bundle, BRANCH);
+  const pull = () => applyRemoteRepoUpdate({ repoRoot: work, branch: BRANCH, logger: () => {} });
+  const applied = await pull();
+  assert.equal(applied.status, 'updated', applied.message);
+  assert.equal(applied.commit, sha);
+  assert.equal((await pull()).status, 'up_to_date');
+});

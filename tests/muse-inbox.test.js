@@ -505,3 +505,24 @@ test('startup probe unavailability or newer worker heartbeat recovers claims imm
     assert.equal(probes, 0);
   } finally { stop(); }
 });
+
+test('expiry recovery verifies a fresh inference answer and returns the idle worker to claiming', async t => {
+  resetResidentLivenessForTests();
+  const root = fixture(t);
+  const { probeInbox } = require('../lib/museInbox');
+  const stop = startResidentInbox({ root, pollMs: 10, logger, answer: async request => {
+    assert.equal(request.operation, 'muse.inference_check');
+    const question = request.messages[0].content;
+    const match = /What is (\d+) plus (\d+)/.exec(question);
+    return String(Number(match[1]) + Number(match[2]));
+  } });
+  try {
+    const ready = createInboxReadiness({
+      probe: ({ needsFreshProof }) => probeInbox({ MUSE_BRIDGE_ROOT: root }, {
+        checkInference: needsFreshProof, timeoutMs: 4000, pollMs: 10
+      }), onReady() {}, onFailure() {}
+    });
+    ready.invalidate();
+    assert.equal(await ready(), true);
+  } finally { stop(); }
+});

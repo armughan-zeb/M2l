@@ -737,12 +737,6 @@ async function startCommand(args) {
   // takes effect on the next daemon restart. Never throws, never delays
   // startup more than ~90s, never restarts or re-execs the daemon.
   const { selfUpdateRepo, createRepoUpdateCoordinator } = require('./lib/selfUpdate');
-  try {
-    const update = await selfUpdateRepo({ repoRoot: __dirname, logger: log });
-    log.info(`[self-update] ${update.updated ? `updated (${(update.commits || []).join(', ')})` : `skipped: ${update.skipped}`}`);
-  } catch (error) {
-    log.warn('[self-update] skipped: ' + String((error && error.message) || error));
-  }
   let repoUpdater = null;
   // CMS queue snapshot (lib/queueSnapshot.js): built once at startup,
   // refreshed when the active job changes or every 15th heartbeat, and
@@ -764,7 +758,10 @@ async function startCommand(args) {
   const abort = new AbortController();
   const probeTimeoutMs = Math.max(5000, Number(process.env.MUSE_INBOX_PROBE_MS) || 15000);
   const refreshInboxHealth = createInboxReadiness({
-    probe: () => probeInbox(process.env, { timeoutMs: probeTimeoutMs, signal: abort.signal }),
+    probe: ({ needsFreshProof }) => probeInbox(process.env, {
+      timeoutMs: needsFreshProof && transport ? Math.max(probeTimeoutMs, 60000) : probeTimeoutMs,
+      checkInference: Boolean(needsFreshProof && transport), signal: abort.signal
+    }),
     onReady: proof => log.info(`Muse inbox probe answered in ${proof.elapsedMs}ms`),
     onFailure: error => {
       if (!abort.signal.aborted) log.warn('Muse claims paused: ' + error.message);
@@ -800,6 +797,7 @@ async function startCommand(args) {
   }
   let current = null;
   let stopping = false;
+  let restartRequested = false;
   let fatal = null;
   const once = args.once === true;
   const heartbeatMs = Math.max(10000, Number(process.env.MUSE_HEARTBEAT_MS) || 20000);
@@ -810,6 +808,7 @@ async function startCommand(args) {
   let inactiveWarnTick = 0;
   let timer = null;
   let cmsWasOffline = false;
+  let pollRetryWake = null;
   // Expedited CMS re-probe while offline (Dec 3, 2026): one timer only,
   // so a recovered CMS is noticed within seconds, not on the next 20s
   // heartbeat tick.
@@ -856,25 +855,35 @@ async function startCommand(args) {
     } catch { /* non-fatal; retry on next heartbeat */ }
   };
 
-  const tryDriveCloudQueuePass = async (reasonLabel) => {
-    if (args['no-drive-fallback'] === true || stopping || abort.signal.aborted) return false;
+  let driveScan = null;
+  let driveCandidate = null;
+  const discoverDriveCandidate = async () => {
     const savedDrive = driveClient.loadSavedDriveConfig();
     const creds = (savedDrive.clientId && savedDrive.clientSecret && savedDrive.refreshToken)
       ? savedDrive
       : await driveClient.resolveDriveCredentials({ cmsClient: null }).catch(() => null);
     const rootId = driveClient.extractDriveId(args['root-folder'] || creds?.rootFolderId || '');
     if (!creds?.clientId || !creds?.refreshToken || !rootId) return false;
+    const drive = driveClient.createDriveClient(creds);
+    const nextCand = await driveQueue.selectNextRootChannelCandidate(drive, rootId, {
+      retryUncompleted: true, queuedOnly: true, workerName: saved.agentName || 'Muse Worker'
+    });
+    return nextCand ? { drive, rootId, creds, nextCand } : null;
+  };
+
+  const tryDriveCloudQueuePass = async (reasonLabel) => {
+    if (args['no-drive-fallback'] === true || stopping || abort.signal.aborted) return false;
+    if (!driveCandidate && !driveScan) {
+      driveScan = discoverDriveCandidate()
+        .then(candidate => { driveCandidate = candidate; })
+        .catch(error => log.warn('Drive queue scan failed: ' + error.message))
+        .finally(() => { driveScan = null; });
+    }
+    if (once && driveScan) await driveScan;
+    if (!driveCandidate || stopping || abort.signal.aborted) return false;
+    const { drive, rootId, creds, nextCand } = driveCandidate;
+    driveCandidate = null;
     try {
-      const drive = driveClient.createDriveClient(creds);
-      const nextCand = await driveQueue.selectNextRootChannelCandidate(drive, rootId, {
-        retryUncompleted: true,
-        queuedOnly: true,
-        // TC010 resume (Nov 30, 2026): our own live lease must count as
-        // a candidate, or a channel whose only unfinished row is ours
-        // is never even selected for the resume scan.
-        workerName: saved.agentName || 'Muse Worker'
-      });
-      if (!nextCand) return false;
       log.info(`${reasonLabel}: picking next Drive Cloud Queue job from "${nextCand.channelName}"`);
       const res = await driveQueue.runOfflineDriveQueue({
         drive,
@@ -969,10 +978,6 @@ async function startCommand(args) {
             queueSnapshotSynced = true;
           }
         }
-        if (repoUpdater) {
-          if (response.updateRequest) await repoUpdater.handle(response.updateRequest).catch(() => {});
-          else await repoUpdater.flushPending().catch(() => {});
-        }
       })
       .finally(() => {
         postHeartbeatSyncBusy = false;
@@ -1038,6 +1043,7 @@ async function startCommand(args) {
       }
       if (cmsWasOffline) {
         cmsWasOffline = false;
+        pollRetryWake?.abort();
         // Honest wording (Dec 3, 2026): the old line claimed the sync
         // had landed, but for drv_ jobs the /sync it triggers 404s and
         // the error was swallowed — the CMS never saw it. The heartbeat
@@ -1045,6 +1051,9 @@ async function startCommand(args) {
         // logs its own outcome separately.
         if (jobId) log.info(`CMS reconnected; replayed ${driveOutboxEvents.length} queued progress event(s) and buffered logs for ${jobId} on the heartbeat`);
         else log.info('CMS reconnected');
+      }
+      if (response.updateRequest) {
+        repoUpdater.queue(response.updateRequest).catch(error => log.warn('Update acknowledgement failed: ' + error.message));
       }
       schedulePostHeartbeatSync(response, active, jobId);
       if (response.active === false) {
@@ -1119,17 +1128,26 @@ async function startCommand(args) {
     onRestart: () => {
       log.info('Restarting Muse daemon onto pulled commits...');
       shutdown();
-      if (!once) {
-        const exitTimer = setTimeout(() => process.exit(0), 250);
-        exitTimer.unref?.();
-      }
+      restartRequested = !once;
     }
   });
   await repoUpdater.refreshMeta();
 
   log.info(`Muse worker ${VERSION} starting for "${saved.agentName || 'Muse agent'}" at ${config.cmsUrl(saved)}`);
+  timer = setInterval(() => { heartbeat(); }, heartbeatMs);
+  timer.unref?.();
   await heartbeat();
-  if (fatal) throw fatal;
+  if (fatal) {
+    shutdown();
+    throw fatal;
+  }
+
+  try {
+    const update = await selfUpdateRepo({ repoRoot: __dirname, logger: log });
+    log.info(`[self-update] ${update.updated ? `updated (${(update.commits || []).join(', ')})` : `skipped: ${update.skipped}`}`);
+  } catch (error) {
+    log.warn('[self-update] skipped: ' + String((error && error.message) || error));
+  }
 
   // A saved job no longer waits on the CMS: resumeActiveJob probes twice
   // and then runs locally from the saved checkpoint if the CMS is
@@ -1169,8 +1187,6 @@ async function startCommand(args) {
     current = null;
   }
 
-  timer = setInterval(() => { heartbeat(); }, heartbeatMs);
-  timer.unref?.();
 
   // Exponential backoff state for the two polling paths. Both reset on
   // success, so a brief blip costs seconds and a hours-long outage
@@ -1241,7 +1257,7 @@ async function startCommand(args) {
     }
 
     if (repoUpdater) {
-      await repoUpdater.flushPending().catch(() => {});
+      await repoUpdater.flushPending();
       if (stopping || abort.signal.aborted) break;
     }
 
@@ -1272,7 +1288,11 @@ async function startCommand(args) {
       }
       const delay = retryDelayMs(pollFailures - 1, { baseMs: pollMs, maxMs: retryOptions.maxMs });
       log.warn(`Muse job poll failed (attempt ${pollFailures}, ${error.message}); retrying in ${Math.round(delay / 1000)}s`);
-      await sleep(delay, abort.signal);
+      if (cmsWasOffline) {
+        pollRetryWake = new AbortController();
+        await sleep(delay, AbortSignal.any([abort.signal, pollRetryWake.signal]));
+        pollRetryWake = null;
+      }
       continue;
     }
 
@@ -1345,6 +1365,35 @@ async function startCommand(args) {
   process.removeListener('SIGINT', interrupt);
   process.removeListener('SIGTERM', interrupt);
   if (fatal) throw fatal;
+  return restartRequested;
+}
+
+// Keep the foreground launcher alive across repo updates. Service managers
+// still own ordinary restarts and observe their child's real exit status.
+async function restartUpdatedDaemon(argv = process.argv.slice(1)) {
+  if (process.env.INVOCATION_ID) process.exit(0); // shipped systemd units use Restart=always
+  const restartCode = 75;
+  if (process.env.MUSE_UPDATE_SUPERVISED === '1') process.exit(restartCode);
+  const { spawn } = require('node:child_process');
+  let code;
+  do {
+    const child = spawn(process.execPath, argv, {
+      stdio: 'inherit', env: { ...process.env, MUSE_UPDATE_SUPERVISED: '1' }
+    });
+    const stopChild = () => child.kill('SIGTERM');
+    process.once('SIGINT', stopChild);
+    process.once('SIGTERM', stopChild);
+    try {
+      code = await new Promise((resolve, reject) => {
+        child.once('error', reject);
+        child.once('exit', (status, signal) => resolve(status ?? (signal === 'SIGTERM' ? 0 : 1)));
+      });
+    } finally {
+      process.removeListener('SIGINT', stopChild);
+      process.removeListener('SIGTERM', stopChild);
+    }
+  } while (code === restartCode);
+  process.exitCode = code;
 }
 
 async function unpairCommand() {
@@ -1516,7 +1565,9 @@ async function main() {
   switch (command) {
     case 'pair': await pairCommand(args); break;
     case 'configure': configureCommand(args); break;
-    case 'start': await startCommand(args); break;
+    case 'start':
+      if (await startCommand(args)) await restartUpdatedDaemon();
+      break;
     case 'status': await statusCommand(); break;
     case 'doctor': await doctorCommand(); break;
     case 'claim': await claimCommand(args); break;
@@ -1546,4 +1597,4 @@ if (require.main === module) {
   });
 }
 
-module.exports = { capabilities, applyEarlyWorkerDir, performHeartbeat, buildHeartbeatLogs };
+module.exports = { startCommand, restartUpdatedDaemon, capabilities, applyEarlyWorkerDir, performHeartbeat, buildHeartbeatLogs };

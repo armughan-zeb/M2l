@@ -231,6 +231,9 @@ query plans expired while still queued behind it).
   like any structured answer. Note: the request's own messages already
   carry these instructions, so answer from them even if this brief section
   is older than the operation.
+- For `muse.inference_check`, solve the arithmetic question and return the numeric
+  answer as plain text. The daemon uses this after repeated request expiries to
+  verify that inference has recovered before claiming another video.
 - Diagnostic probes (`operation: 'muse.inbox_probe'`): do NOT answer
   these and do NOT echo the token — token echo is refused by policy,
   and probes are not a liveness signal (the daemon gates on real
