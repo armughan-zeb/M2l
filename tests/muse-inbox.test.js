@@ -472,3 +472,36 @@ test('invalidate after expiries requires fresh proof even with a live pool heart
     assert.equal(probes, 1, 'after invalidate the gate needs a fresh proof, not heartbeat optimism');
   } finally { stop(); }
 });
+
+test('startup probe unavailability or newer worker heartbeat recovers claims immediately without 5-min lockout', async t => {
+  resetResidentLivenessForTests();
+  const root = fixture(t);
+  const spool = path.join(root, 'spool');
+  fs.mkdirSync(spool);
+  const row = request(root, 1);
+  let calls = 0;
+  const stop = startResidentInbox({
+    root, pollMs: 10, logger,
+    answer: async () => {
+      calls += 1;
+      throw Object.assign(new Error('MUSE_TRANSPORT_UNAVAILABLE: booting workers'), { code: 3 });
+    }
+  });
+  try {
+    await until(() => calls >= 1);
+    await until(() => JSON.parse(fs.readFileSync(path.join(root, row.id, 'request.json'))).state === 'pending', 8000);
+    // Simulate workers finishing boot AFTER transportDeadAt was recorded
+    await sleep(20);
+    fs.writeFileSync(path.join(spool, 'worker-alive-worker-1.json'), JSON.stringify({
+      updatedAt: Date.now(), worker: 'resident-inference', workerId: 'worker-1', pending: 0, answered: 0
+    }));
+    let probes = 0;
+    const ready = createInboxReadiness({
+      spoolDir: spool,
+      probe: async () => { probes += 1; throw new Error('probe refused'); },
+      onReady() {}, onFailure() {}
+    });
+    assert.equal(await ready(), true, 'newer worker heartbeat must reopen claims immediately');
+    assert.equal(probes, 0);
+  } finally { stop(); }
+});

@@ -112,7 +112,9 @@ async function performHeartbeat(client, info, { isStopping = () => false, signal
   try {
     return await client.heartbeat(info);
   } catch (error) {
-    if (error && error.status === 401) throw error;
+    if (error && (error.status === 401 || error.code === 'CIRCUIT_OPEN')) throw error;
+    // Do not burn a second circuit-breaker slot on timeouts or 5xx when CMS is slow.
+    if (/did not answer in time/i.test(String(error?.message || ''))) throw error;
     if (isStopping() || signal?.aborted) throw error;
     await sleep(Math.max(10, Number(retryDelayMs) || 1200), signal);
     return await client.heartbeat(info);
@@ -735,8 +737,9 @@ async function startCommand(args) {
   };
   refreshQueueSnapshot('');
   const abort = new AbortController();
+  const probeTimeoutMs = Math.max(5000, Number(process.env.MUSE_INBOX_PROBE_MS) || 15000);
   const refreshInboxHealth = createInboxReadiness({
-    probe: () => probeInbox(process.env, { signal: abort.signal }),
+    probe: () => probeInbox(process.env, { timeoutMs: probeTimeoutMs, signal: abort.signal }),
     onReady: proof => log.info(`Muse inbox probe answered in ${proof.elapsedMs}ms`),
     onFailure: error => {
       if (!abort.signal.aborted) log.warn('Muse claims paused: ' + error.message);
