@@ -787,12 +787,15 @@ async function startCommand(args) {
     if (Date.now() - lastDriveCredentialSync < 10 * 60 * 1000) return;
     try {
       const localExisting = driveClient.loadSavedDriveConfig();
+      const res = await client.driveCredentials();
+      const d = res?.drive || res;
       if (localExisting.clientId && localExisting.source && localExisting.source !== 'cms') {
+        if (Array.isArray(d?.channelDefaults)) {
+          driveClient.saveDriveConfig({ channelDefaults: d.channelDefaults });
+        }
         lastDriveCredentialSync = Date.now();
         return;
       }
-      const res = await client.driveCredentials();
-      const d = res?.drive || res;
       if (d && d.enabled && d.clientId && d.clientSecret && d.refreshToken) {
         driveClient.saveDriveConfig({
           source: 'cms',
@@ -801,7 +804,8 @@ async function startCommand(args) {
           refreshToken: d.refreshToken,
           rootFolderId: driveClient.extractDriveId(d.rootFolderId || ''),
           rootFolderName: d.rootFolderName || '',
-          connectedEmail: d.connectedEmail || ''
+          connectedEmail: d.connectedEmail || '',
+          channelDefaults: Array.isArray(d.channelDefaults) ? d.channelDefaults : (localExisting.channelDefaults || [])
         });
         lastDriveCredentialSync = Date.now();
       }
@@ -837,9 +841,10 @@ async function startCommand(args) {
         // the next selected row and a reconnected CMS can distribute its queue.
         count: 1,
         queuedOnly: true,
-        engine: String(args.engine || 'vidzeo'),
-        durationMinutes: Number(args.duration) || 8,
-        voice: String(args.voice || ''),
+        engine: String(args.engine || '').trim(),
+        durationMinutes: Number(args.duration) || 0,
+        voice: String(args.voice || '').trim(),
+        channelDefaults: Array.isArray(creds?.channelDefaults) ? creds.channelDefaults : [],
         retryUncompleted: true,
         workerName: saved.agentName || 'Muse Worker',
         onProgress: (job, detail) => {

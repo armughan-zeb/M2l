@@ -1040,4 +1040,38 @@ test('low-memory resilience: MEMORY_PRESSURE_WAIT & OOM errors preserve checkpoi
   assert.equal(reclaimCalls, 1);
   assert.equal(seenCalls.length, 2);
   assert.equal(fs.readFileSync(rawVideo, 'utf8'), 'concat-final');
+
+  // 6. buildOfflineDriveJob inherits channelDefaults (voice, durationMinutes, engine) when omitted
+  const { target: defTarget, row: defRow } = (() => {
+    const tObj = {
+      sheetFile: { id: 'sheet_vi_explainers', webViewLink: 'https://docs.google.com/spreadsheets/d/sheet_vi_explainers/edit' },
+      channelFolder: { id: 'folder_vi_explainers', name: 'VI Explainers', webViewLink: 'https://drive.google.com/drive/folders/folder_vi_explainers' },
+      videosFolder: { id: 'vid_vi_explainers', webViewLink: 'https://drive.google.com/drive/folders/vid_vi_explainers' }
+    };
+    const rObj = { taskId: 'VE099', title: 'Channel Defaults Offline Test', rowNumber: 12 };
+    return { target: tObj, row: rObj };
+  })();
+  const jobWithDefaults = driveQueue.buildOfflineDriveJob({
+    target: defTarget,
+    row: defRow,
+    channelName: 'VI Explainers',
+    channelDefaults: [
+      { channelName: 'VI Explainers', driveFolderId: 'folder_vi_explainers', avgVideoLength: 10, voice: 'en-US-ChristopherNeural', productionEngine: 'vidzeo' }
+    ]
+  });
+  assert.equal(jobWithDefaults.targetDurationMinutes, 10);
+  assert.equal(jobWithDefaults.voice, 'en-US-ChristopherNeural');
+  assert.equal(jobWithDefaults.channel.videoOptions.voice, 'en-US-ChristopherNeural');
+  const jobOverridden = driveQueue.buildOfflineDriveJob({
+    target: defTarget,
+    row: defRow,
+    channelName: 'VI Explainers',
+    durationMinutes: 6,
+    voice: 'en-US-AndrewNeural',
+    channelDefaults: [
+      { channelName: 'VI Explainers', driveFolderId: 'folder_vi_explainers', avgVideoLength: 10, voice: 'en-US-ChristopherNeural', productionEngine: 'vidzeo' }
+    ]
+  });
+  assert.equal(jobOverridden.targetDurationMinutes, 6);
+  assert.equal(jobOverridden.voice, 'en-US-AndrewNeural');
 });
