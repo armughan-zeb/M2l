@@ -33,6 +33,20 @@ const config = require('../lib/config');
 
 const sleep = ms => new Promise(r => setTimeout(r, ms));
 
+test('paired daemon claims Sheet submissions without claiming planner inventory or CMS-owned rows', async () => {
+  const { sheetId, sheetValues, mockDrive } = createMockDriveState();
+  sheetValues.set(sheetId, [
+    driveClient.TITLE_SHEET_HEADERS,
+    sheetRow('AD901', 'Planner idea', 'planned', 'PENDING'),
+    sheetRow('AD902', 'Waiting at CMS', 'IN_PROGRESS', 'IN_PROGRESS', { museAction: 'CMS_OWNED' }),
+    sheetRow('AD903', 'Selected for Sheets', 'QUEUED', 'PENDING')
+  ]);
+  const options = { spreadsheetId: sheetId, workerName: 'Pool worker', queuedOnly: true, jitterMs: 0 };
+  const claimed = await driveClient.claimNextSheetRow(mockDrive, options);
+  assert.equal(claimed.row.taskId, 'AD903');
+  assert.equal((await driveClient.claimNextSheetRow(mockDrive, options)).claimed, false);
+});
+
 function sha256File(file) {
   return crypto.createHash('sha256').update(fs.readFileSync(file)).digest('hex');
 }
@@ -833,4 +847,77 @@ test('(iv) startup resume from a Drive marker completes the job without probing 
   const finalRow = finalSheet.rows.find(r => r.taskId === 'TC010');
   assert.equal(finalRow.status, 'COMPLETED');
   assert.equal(finalRow.claimTime, claimTime, 'the resume must NOT re-claim: claimTime unchanged');
+});
+
+test('(x) resumeActiveJob forwards Drive progress callbacks and waitForMemoryWindow triggers reclaimFn', async t => {
+  const { waitForMemoryWindow } = require('../adapters/documentary');
+  let avail = 1100;
+  let reclaimed = 0;
+  const finalFree = await waitForMemoryWindow({
+    freeMbFn: () => avail,
+    reclaimFn: () => { reclaimed += 1; avail = 1650; },
+    thresholdMb: 1500,
+    waitMs: 1000,
+    pollMs: 10,
+    jobId: 'mem_reclaim_test'
+  });
+  assert.equal(reclaimed, 1);
+  assert.equal(finalFree, 1650);
+
+  const memFromProc = require('../lib/memoryJanitor').availableMemoryMb({
+    readMeminfo: () => 'MemTotal:        8000000 kB\nMemFree:          900000 kB\nMemAvailable:    2457600 kB\n'
+  });
+  assert.equal(memFromProc, 2400);
+
+  const workRoot = config.WORK_ROOT;
+  const claimTime = new Date(Date.now() - 60_000).toISOString();
+  const leaseExpiry = new Date(Date.now() + 30 * 60_000).toISOString();
+  const { chFolderId, videosFolderId, sheetId, sheetValues, mockDrive } = createMockDriveState();
+  const origUpload = mockDrive.uploadFileResumable.bind(mockDrive);
+  mockDrive.uploadFileResumable = async (opts) => {
+    opts.onProgress?.({ uploadedBytes: 100, totalBytes: 100, percent: 100 });
+    return origUpload(opts);
+  };
+  sheetValues.set(sheetId, [
+    driveClient.TITLE_SHEET_HEADERS,
+    sheetRowWithProgress('TC099', 'Drive Resume Progress', 'PROCESSING', 'IN_PROGRESS', {
+      worker: 'QueueWorker', claimTime, leaseExpiry, progress: '55% · Rendering #456def'
+    })
+  ]);
+  const parsed = driveClient.parseSheetRows(sheetValues.get(sheetId));
+  const row = parsed.rows.find(r => r.taskId === 'TC099');
+  const target = {
+    sheetFile: { id: sheetId, webViewLink: `https://docs.google.com/spreadsheets/d/${sheetId}/edit` },
+    channelFolder: { id: chFolderId, name: 'After Death', webViewLink: `https://drive.google.com/drive/folders/${chFolderId}` },
+    videosFolder: { id: videosFolderId, webViewLink: `https://drive.google.com/drive/folders/${videosFolderId}` }
+  };
+  const payload = driveQueue.buildOfflineDriveJob({
+    target, row, channelName: 'After Death', engine: 'vidzeo', durationMinutes: 8, voice: '', rootFolderId: ''
+  });
+  config.writeActiveJob({
+    jobId: payload.jobId,
+    payload,
+    attempt: 1,
+    digest: driveQueue.driveClaimDigest(payload),
+    startedAt: new Date().toISOString(),
+    executorPid: 999998,
+    driveClaim: { spreadsheetId: sheetId, channelFolderId: chFolderId, videosFolderId, rowNumber: row.rowNumber, taskId: 'TC099', claimTime, leaseExpiry, nonce: '456def', worker: 'QueueWorker' }
+  });
+  t.after(() => {
+    config.clearActiveJob();
+    fs.rmSync(path.join(workRoot, payload.jobId), { recursive: true, force: true });
+  });
+  const seenBusy = [];
+  const res = await jobRunner.resumeActiveJob({
+    client: {},
+    driveOverride: mockDrive,
+    onBusy: (jobId, stage, pct, detail) => seenBusy.push({ jobId, stage, pct, detail }),
+    executeOfflineRender: async (job, dir) => {
+      const dest = path.join(dir, 'video.mp4');
+      fakeMp4(dest);
+      return { videoPath: dest };
+    }
+  });
+  assert.equal(res?.ok, true);
+  assert.ok(seenBusy.some(b => b.jobId === payload.jobId && b.stage === 'Drive' && /Uploading/.test(b.detail)));
 });

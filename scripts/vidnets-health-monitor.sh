@@ -149,13 +149,18 @@ if daemon_is_running; then
   daemon_ok=1
   report "NOTE daemon: running ($DAEMON_HEALTH_VIA)"
 else
-  if has_active_job; then
-    mark_problem 'daemon: NOT RUNNING; saved job checkpoint exists — restart with: systemctl start muse-daemon (the monitor only starts it right after restoring a wiped unit on a fresh VM)'
+  if ! any_muse_agent_running && ! live_render_child >/dev/null 2>&1 && [ "$DRY_RUN" != 1 ] && command -v systemctl >/dev/null 2>&1 && systemctl start muse-daemon 2>/dev/null; then
+    daemon_ok=1
+    report "NOTE daemon: auto-started muse-daemon service after unexpected stop/reboot"
   else
-    mark_problem 'daemon: NOT RUNNING; restart with: systemctl start muse-daemon (the monitor only starts it right after restoring a wiped unit on a fresh VM)'
-  fi
-  if live_render_child; then
-    report 'NOTE render: a live ffmpeg/remotion render child is still running (orphaned); a daemon restart reattaches by job ID'
+    if has_active_job; then
+      mark_problem 'daemon: NOT RUNNING; saved job checkpoint exists — restart with: systemctl start muse-daemon'
+    else
+      mark_problem 'daemon: NOT RUNNING; restart with: systemctl start muse-daemon'
+    fi
+    if live_render_child; then
+      report 'NOTE render: a live ffmpeg/remotion render child is still running (orphaned); a daemon restart reattaches by job ID'
+    fi
   fi
 fi
 

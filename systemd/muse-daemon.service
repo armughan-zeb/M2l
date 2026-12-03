@@ -10,6 +10,11 @@ WorkingDirectory=/home/hatch/workspace/M2l
 ExecStart=/home/hatch/workspace/M2l/start-daemon.sh
 Restart=always
 RestartSec=10
+StartLimitIntervalSec=0
+KillMode=mixed
+TimeoutStopSec=30
+Environment=MUSE_RENDER_MIN_FREE_MB=1024
+Environment=MUSE_AUTO_DRIVE_QUEUE=1
 StandardOutput=append:/home/hatch/workspace/M2l/daemon.log
 StandardError=append:/home/hatch/workspace/M2l/daemon.log
 Environment=HTTP_PROXY=http://hatch-egress-proxy:3128

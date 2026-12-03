@@ -119,7 +119,7 @@ async function performHeartbeat(client, info, { isStopping = () => false, signal
   }
 }
 
-function heartbeatInfo(currentJobId = '', current = null, queueSnapshot = null) {
+function heartbeatInfo(currentJobId = '', current = null, queueSnapshot = null, { logs = null, activePayload = null } = {}) {
   // The heartbeat is the second live channel to the CMS (every 20s):
   // besides status/currentJobId it now carries the job's current stage,
   // percent and detail, so the CMS can show live progress even if a
@@ -137,6 +137,17 @@ function heartbeatInfo(currentJobId = '', current = null, queueSnapshot = null) 
     info.currentStage = current.stage;
     info.currentProgress = current.progress;
     info.currentDetail = current.detail;
+  }
+  if (currentJobId && activePayload && typeof activePayload === 'object') {
+    if (activePayload.taskId) info.taskId = activePayload.taskId;
+    if (activePayload.title) info.title = activePayload.title;
+    const chName = activePayload.channel?.name || activePayload.drive?.channelName || activePayload.channelName || '';
+    const chId = activePayload.channel?.id || activePayload.drive?.channelId || activePayload.channelId || '';
+    if (chName) info.channelName = chName;
+    if (chId) info.channelId = chId;
+  }
+  if (currentJobId && Array.isArray(logs) && logs.length) {
+    info.logs = logs;
   }
   if (queueSnapshot) {
     // Local queue snapshot (lib/queueSnapshot.js): the whole known queue
@@ -774,10 +785,12 @@ async function startCommand(args) {
   let lastDriveCredentialSync = 0;
   const syncDriveCredentialsFromCms = async () => {
     if (Date.now() - lastDriveCredentialSync < 10 * 60 * 1000) return;
-    lastDriveCredentialSync = Date.now();
     try {
       const localExisting = driveClient.loadSavedDriveConfig();
-      if (localExisting.clientId && localExisting.source && localExisting.source !== 'cms') return;
+      if (localExisting.clientId && localExisting.source && localExisting.source !== 'cms') {
+        lastDriveCredentialSync = Date.now();
+        return;
+      }
       const res = await client.driveCredentials();
       const d = res?.drive || res;
       if (d && d.enabled && d.clientId && d.clientSecret && d.refreshToken) {
@@ -790,8 +803,9 @@ async function startCommand(args) {
           rootFolderName: d.rootFolderName || '',
           connectedEmail: d.connectedEmail || ''
         });
+        lastDriveCredentialSync = Date.now();
       }
-    } catch { /* non-fatal */ }
+    } catch { /* non-fatal; retry on next heartbeat */ }
   };
 
   const tryDriveCloudQueuePass = async (reasonLabel) => {
@@ -805,7 +819,8 @@ async function startCommand(args) {
     try {
       const drive = driveClient.createDriveClient(creds);
       const nextCand = await driveQueue.selectNextRootChannelCandidate(drive, rootId, {
-        retryUncompleted: args['retry-uncompleted'] === true,
+        retryUncompleted: true,
+        queuedOnly: true,
         // TC010 resume (Nov 30, 2026): our own live lease must count as
         // a candidate, or a channel whose only unfinished row is ours
         // is never even selected for the resume scan.
@@ -818,24 +833,29 @@ async function startCommand(args) {
         rootFolderId: rootId,
         channelFolderId: nextCand.channelFolderId,
         channelName: nextCand.channelName,
-        // QUEUE + RESILIENCE (Nov 30, 2026): process the WHOLE Drive
-        // queue in one pass, in order, and retry videos that failed
-        // transiently — never drop a selected video after one pass.
-        count: 50,
+        // Poll CMS again after each Sheet job so another idle worker can claim
+        // the next selected row and a reconnected CMS can distribute its queue.
+        count: 1,
+        queuedOnly: true,
         engine: String(args.engine || 'vidzeo'),
         durationMinutes: Number(args.duration) || 8,
         voice: String(args.voice || ''),
         retryUncompleted: true,
         workerName: saved.agentName || 'Muse Worker',
+        onProgress: (job, detail) => {
+          current = { jobId: job.jobId, stage: 'Drive', progress: Number(detail.match(/(\d{1,3})%/)?.[1]) || 0, detail };
+        },
         signal: abort.signal
       });
       if (res.completedCount > 0) {
         log.info(`Drive Cloud Queue finished ${res.completedCount} video(s) while ${reasonLabel.toLowerCase()}`);
       }
-      return true;
+      return res.completedCount > 0 || res.failedCount > 0;
     } catch (driveErr) {
       log.warn(`Drive Cloud Queue check skipped: ${driveErr.message}`);
       return false;
+    } finally {
+      current = null;
     }
   };
 
@@ -884,10 +904,25 @@ async function startCommand(args) {
       if (!queueSnapshot || jobId !== queueSnapshotJobId || heartbeatCount % 15 === 0) {
         refreshQueueSnapshot(jobId);
       }
-      const response = await performHeartbeat(client, heartbeatInfo(jobId, progress, queueSnapshot), {
-        isStopping: () => stopping,
-        signal: abort.signal
-      });
+      const driveJob = active?.driveClaim && active.jobId === jobId ? active.payload : null;
+      const effectiveProgress = progress || (driveJob ? { stage: 'Drive', progress: 0, detail: '' } : null);
+      const reportedQueue = driveJob ? { ...queueSnapshot, active: {
+        jobId, title: driveJob.title, channel: driveJob.channel?.name || driveJob.drive?.channelName,
+        channelId: driveJob.drive?.channelId || '',
+        channelFolderId: driveJob.drive?.channelFolderId, taskId: driveJob.taskId,
+        stage: effectiveProgress?.stage || 'Drive',
+        progress: effectiveProgress?.progress ?? 0,
+        detail: effectiveProgress?.detail || ''
+      } } : queueSnapshot;
+      const includeHbLogs = Boolean(jobId && (active?.driveClaim || String(jobId).startsWith('drv_')));
+      const response = await performHeartbeat(
+        client,
+        heartbeatInfo(jobId, effectiveProgress, reportedQueue, {
+          logs: includeHbLogs ? log.recentLines(30) : null,
+          activePayload: driveJob || (active?.jobId === jobId ? active.payload : null)
+        }),
+        { isStopping: () => stopping, signal: abort.signal }
+      );
       schedulePostHeartbeatSync(response, active, jobId);
       if (response.active === false) {
         if (lastActiveState !== false || inactiveWarnTick % 15 === 0) {
@@ -1071,7 +1106,8 @@ async function startCommand(args) {
     }
 
     if (!claim.job) {
-      if (args['drive-queue'] === true) {
+      if (claim.reason === 'idle' && lastActiveState !== false &&
+          (args['drive-queue'] === true || claim.driveQueuePending === true || process.env.MUSE_AUTO_DRIVE_QUEUE === '1')) {
         const ranIdleDrive = await tryDriveCloudQueuePass('CMS queue idle (Drive Cloud Queue)');
         if (ranIdleDrive) {
           if (once) break;

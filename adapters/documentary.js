@@ -2383,10 +2383,17 @@ async function renderDocumentaryWithCheckpoints({
 // partition there is no room for an extension at all — extensions
 // only fire when the shot budget is raised above the partition.
 // Pure: (nowMs, shotDeadlineMs, budgets, extensionsUsed) -> boolean.
-async function waitForMemoryWindow({ freeMbFn, thresholdMb, waitMs, pollMs, log: logger = log, signal, jobId = '' }) {
+async function waitForMemoryWindow({ freeMbFn, thresholdMb, waitMs, pollMs, reclaimFn = null, log: logger = log, signal, jobId = '' }) {
   const startedAt = Date.now();
   let freeMb = Math.floor(Number(freeMbFn()) || 0);
   while (freeMb < thresholdMb) {
+    if (typeof reclaimFn === 'function') {
+      try {
+        reclaimFn();
+        freeMb = Math.floor(Number(freeMbFn()) || 0);
+        if (freeMb >= thresholdMb) break;
+      } catch { /* reclaim is best-effort */ }
+    }
     const waitedMs = Date.now() - startedAt;
     if (waitedMs >= waitMs) {
       throw new Error(`Documentary job ${jobId} BLOCKED: only ${freeMb} MB available memory after waiting ${Math.round(waitedMs / 1000)}s (threshold ${thresholdMb} MB) — refusing to start the render. Media, voiceover and plan checkpoints are preserved; retry when memory frees up.`);
@@ -2683,14 +2690,19 @@ async function render(job, scriptText, workDir, options = {}) {
   // 30s for up to 15 min and logs what it waits on. Never starts a
   // render below safe memory; throws only if the window never comes.
   const renderBudgets = mediaBudgets();
-  let freeMb = Math.floor(os.freemem() / 1024 / 1024);
+  const readAvailMb = () => memoryJanitor.availableMemoryMb();
+  let freeMb = readAvailMb();
   if (freeMb < renderBudgets.renderMinFreeMb) {
-    try {
-      const janitorReport = memoryJanitor.runMemoryJanitor({ minFreeMb: renderBudgets.renderMinFreeMb });
-      log.info(`[documentary] Job ${job.jobId}: memory janitor ran before render — freed ${janitorReport.freedMb} MB, removed ${janitorReport.deleted.length} stale tmp entries`);
-    } catch { /* janitor is best-effort */ }
+    const tryReclaim = () => {
+      try {
+        const janitorReport = memoryJanitor.runMemoryJanitor({ minFreeMb: renderBudgets.renderMinFreeMb, activeJobIds: [job.jobId] });
+        log.info(`[documentary] Job ${job.jobId}: memory janitor ran before render — freed ${janitorReport.freedMb} MB, removed ${janitorReport.deleted.length} stale tmp entries`);
+      } catch { /* janitor is best-effort */ }
+    };
+    tryReclaim();
     freeMb = await waitForMemoryWindow({
-      freeMbFn: () => Math.floor(os.freemem() / 1024 / 1024),
+      freeMbFn: readAvailMb,
+      reclaimFn: tryReclaim,
       thresholdMb: renderBudgets.renderMinFreeMb,
       waitMs: renderBudgets.renderMemWaitMs,
       pollMs: renderBudgets.renderMemWaitPollMs,
