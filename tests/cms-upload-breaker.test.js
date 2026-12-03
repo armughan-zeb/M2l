@@ -132,3 +132,56 @@ test('cms upload 4xx failure never counts toward the breaker', async t => {
   assert.equal(state.state, 'closed', 'a 4xx is an answer from a live CMS, not a host failure');
   assert.equal(state.failures, 0);
 });
+
+test('half-open trial receiving 404/409 closes the breaker instead of wedging trialInFlight', async t => {
+  const { createCircuitBreaker } = require('../lib/circuitBreaker');
+  let nowMs = 1000;
+  const breaker = createCircuitBreaker({ failureThreshold: 3, openMs: 1000, maxOpenMs: 5000, now: () => nowMs });
+  let mode = '502';
+  const { server, port } = await startCountingServer((req, res) => {
+    if (mode === '502') {
+      res.writeHead(502, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ error: 'bad gateway' }));
+    } else if (mode === '404') {
+      res.writeHead(404, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ error: 'Muse job not found' }));
+    } else if (mode === '429') {
+      res.writeHead(429, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ error: 'rate limited' }));
+    } else {
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ ok: true }));
+    }
+  });
+  t.after(() => server.close());
+
+  const client = cms.createClient({ baseUrl: `http://127.0.0.1:${port}`, token: 'stub-token', breaker });
+  for (let i = 0; i < 3; i += 1) {
+    await assert.rejects(client.heartbeat({}), error => error.status === 502);
+  }
+  assert.equal(breaker.state('127.0.0.1').state, 'open');
+
+  // Window expires -> half-open trial hits 404 (e.g. Drive job sync) -> must close breaker.
+  nowMs += 1000;
+  mode = '404';
+  await assert.rejects(client.sync('drv_missing_1', {}), error => error.status === 404);
+  assert.equal(breaker.state('127.0.0.1').state, 'closed', '404 proves CMS is alive and clears trialInFlight');
+
+  mode = '200';
+  const hb = await client.heartbeat({});
+  assert.equal(hb.ok, true, 'subsequent heartbeat must succeed instead of locking out');
+
+  // Re-trip and prove 429 during half-open re-opens rather than wedging trialInFlight.
+  mode = '502';
+  for (let i = 0; i < 3; i += 1) {
+    await assert.rejects(client.heartbeat({}), error => error.status === 502);
+  }
+  nowMs += 2000;
+  mode = '429';
+  await assert.rejects(client.heartbeat({}), error => error.status === 429);
+  assert.equal(breaker.state('127.0.0.1').state, 'open', '429 during half-open must re-open cleanly');
+  nowMs += 4000;
+  mode = '200';
+  const recovered = await client.heartbeat({});
+  assert.equal(recovered.ok, true);
+});

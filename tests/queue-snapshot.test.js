@@ -119,6 +119,24 @@ test('syncQueueToCms syncs every job and never throws when one fails', async () 
   });
 });
 
+test('syncQueueToCms stops early when the CMS circuit breaker opens', async () => {
+  const calls = [];
+  const client = {
+    sync: async (jobId) => {
+      calls.push(jobId);
+      throw Object.assign(new Error('Could not reach the CMS: circuit open'), { code: 'CIRCUIT_OPEN' });
+    }
+  };
+  const result = await syncQueueToCms(client, {
+    jobs: [
+      { jobId: 'job-1', title: '1', stage: '', progress: null, updatedAt: '' },
+      { jobId: 'job-2', title: '2', stage: '', progress: null, updatedAt: '' }
+    ]
+  });
+  assert.deepEqual(result, { synced: 0, failed: 1 });
+  assert.deepEqual(calls, ['job-1']);
+});
+
 test('syncQueueToCms with an empty snapshot returns zero counts', async () => {
   const client = { sync: async () => { throw new Error('should not be called'); } };
   assert.deepEqual(await syncQueueToCms(client, { active: null, jobs: [] }), { synced: 0, failed: 0 });

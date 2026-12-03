@@ -873,15 +873,6 @@ async function startCommand(args) {
     postHeartbeatSyncBusy = true;
     Promise.resolve()
       .then(async () => {
-        if (!queueSnapshotSynced) {
-          queueSnapshotSynced = true;
-          await syncQueueToCms(client, queueSnapshot).catch(() => {});
-        }
-        if (response.syncRequest) {
-          await jobRunner.syncSavedProgress(client, response.syncRequest, activeSnapshot).catch(() => {});
-        }
-        await jobRunner.flushCompletedReceipts(client).catch(() => {});
-        await syncDriveCredentialsFromCms().catch(() => {});
         if (jobIdSnapshot && activeSnapshot) {
           await jobRunner.flushProgressOutbox(
             client,
@@ -889,6 +880,20 @@ async function startCommand(args) {
             jobIdSnapshot,
             { attempt: activeSnapshot.attempt || 1, force: true }
           ).catch(() => {});
+        }
+        if (response.syncRequest) {
+          await jobRunner.syncSavedProgress(client, response.syncRequest, activeSnapshot).catch(() => {});
+        }
+        await jobRunner.flushCompletedReceipts(client).catch(() => {});
+        await syncDriveCredentialsFromCms().catch(() => {});
+        if (!queueSnapshotSynced) {
+          queueSnapshotSynced = true;
+          const cmsJobsSnapshot = queueSnapshot && Array.isArray(queueSnapshot.jobs)
+            ? { ...queueSnapshot, jobs: queueSnapshot.jobs.filter(j => !String(j.jobId || '').startsWith('drv_')) }
+            : queueSnapshot;
+          if (cmsJobsSnapshot?.jobs?.length) {
+            await syncQueueToCms(client, cmsJobsSnapshot).catch(() => {});
+          }
         }
       })
       .finally(() => {
