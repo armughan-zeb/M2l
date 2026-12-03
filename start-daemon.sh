@@ -7,7 +7,7 @@ export MUSE_AUTO_LOOP=1
 export MUSE_AUTO_DRIVE_QUEUE="${MUSE_AUTO_DRIVE_QUEUE:-1}"
 export MUSE_INFERENCE_COMPULSORY=1
 export MUSE_RENDER_MAX_RETRIES="${MUSE_RENDER_MAX_RETRIES:-5}"
-export MUSE_RENDER_MIN_FREE_MB="${MUSE_RENDER_MIN_FREE_MB:-1024}"
+export MUSE_RENDER_MIN_FREE_MB="${MUSE_RENDER_MIN_FREE_MB:-256}"
 # npx lives in /opt/hatch-image/bin, which is NOT on systemd's default
 # PATH: without this the documentary render's `npx remotion render`
 # spawn fails with ENOENT on every daemon run (Nov 28, 2026 — the

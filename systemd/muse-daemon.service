@@ -13,7 +13,7 @@ RestartSec=10
 StartLimitIntervalSec=0
 KillMode=mixed
 TimeoutStopSec=30
-Environment=MUSE_RENDER_MIN_FREE_MB=1024
+Environment=MUSE_RENDER_MIN_FREE_MB=256
 Environment=MUSE_AUTO_DRIVE_QUEUE=1
 StandardOutput=append:/home/hatch/workspace/M2l/daemon.log
 StandardError=append:/home/hatch/workspace/M2l/daemon.log

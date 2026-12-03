@@ -77,10 +77,10 @@ function mediaBudgets(env = process.env) {
     stillSearchTimeoutMs: envInt('MUSE_PDF_STILL_SEARCH_TIMEOUT_MS', 30000, env),
     stillDownloadTimeoutMs: envInt('MUSE_PDF_STILL_DOWNLOAD_TIMEOUT_MS', 30000, env),
     sourceCooldownMs: envInt('MUSE_PDF_SOURCE_COOLDOWN_MS', 10 * 60 * 1000, env),
-    // Render memory gate (unchanged — render, not media): a render
-    // needs this much available memory to start; the gate WAITS for
-    // a window instead of throwing on a transient dip.
-    renderMinFreeMb: envInt('MUSE_RENDER_MIN_FREE_MB', 1500, env),
+    // Render memory gate (Dec 3 low-memory update): default 256 MB (override
+    // via MUSE_RENDER_MIN_FREE_MB) so low-RAM VMs can start chunked renders
+    // cleanly while WAITING for a memory window if memory drops critically.
+    renderMinFreeMb: envInt('MUSE_RENDER_MIN_FREE_MB', 256, env),
     renderMemWaitMs: envInt('MUSE_RENDER_MEM_WAIT_MS', 900000, env),
     renderMemWaitPollMs: envInt('MUSE_RENDER_MEM_WAIT_POLL_MS', 30000, env),
   };
@@ -2018,7 +2018,26 @@ async function renderDocumentaryWithCheckpoints({
   const chunkFrames = options.forceSinglePass
     ? 0
     : (options.chunkFrames !== undefined ? Math.max(0, Number(options.chunkFrames) || 0) : (Number(process.env.MUSE_REMOTION_CHUNK_FRAMES) || 900));
-  const cacheBytes = Math.max(64 * 1024 * 1024, Number(process.env.MUSE_REMOTION_CACHE_BYTES) || 268435456);
+  const readAvailMbFn = typeof options.readAvailMbFn === 'function'
+    ? options.readAvailMbFn
+    : () => memoryJanitor.availableMemoryMb();
+  const availMbNow = Number(readAvailMbFn());
+  const envCacheBytes = Number(process.env.MUSE_REMOTION_CACHE_BYTES);
+  const optCacheBytes = Number(options.cacheBytes);
+  const lowMemCacheDefault = (Number.isFinite(availMbNow) && availMbNow > 0 && availMbNow < 1024)
+    ? 64 * 1024 * 1024
+    : 268435456;
+  const cacheBytes = Math.max(
+    64 * 1024 * 1024,
+    (Number.isFinite(optCacheBytes) && optCacheBytes > 0)
+      ? optCacheBytes
+      : ((Number.isFinite(envCacheBytes) && envCacheBytes > 0) ? envCacheBytes : lowMemCacheDefault)
+  );
+  const sectionConcurrency = ({ attempt: att = 0 } = {}) => {
+    const base = adaptiveRemotionConcurrency({ attempt: att });
+    const freeNow = Number(readAvailMbFn());
+    return (Number.isFinite(freeNow) && freeNow > 0 && freeNow < 1024) ? 1 : base;
+  };
   const delayRenderTimeoutMs = Math.max(30000, Number(process.env.MUSE_REMOTION_DELAY_TIMEOUT_MS) || 120000);
   const ffmpegBin = typeof options.concatChunksFn === 'function' ? 'mock-ffmpeg' : await ffmpeg.resolveBinary('ffmpeg');
   const useChunked = chunkFrames > 0 && Boolean(ffmpegBin);
@@ -2033,7 +2052,7 @@ async function renderDocumentaryWithCheckpoints({
   if (!useChunked) {
     let lastError = null;
     for (let attempt = 0; attempt < maxRenderRetries; attempt += 1) {
-      const concurrency = adaptiveRemotionConcurrency({ attempt });
+      const concurrency = sectionConcurrency({ attempt });
       const renderArgs = [
         'remotion', 'render', 'src/index.ts', 'Documentary',
         `--output=${rawVideo}`, '--codec=h264',
@@ -2257,7 +2276,7 @@ async function renderDocumentaryWithCheckpoints({
             outputPath: partPath,
             ffmpegBin,
             browserExec,
-            concurrency: adaptiveRemotionConcurrency({ attempt }),
+            concurrency: sectionConcurrency({ attempt }),
             imageFormat: 'jpeg',
             jpegQuality: 80,
             timeoutMs: delayRenderTimeoutMs,
@@ -2272,7 +2291,7 @@ async function renderDocumentaryWithCheckpoints({
         }
       }
 
-      const concurrency = adaptiveRemotionConcurrency({ attempt });
+      const concurrency = sectionConcurrency({ attempt });
       const args = [
         'remotion', 'render', 'src/index.ts', 'Documentary',
         `--output=${partPath}`, '--codec=h264',
@@ -2340,6 +2359,13 @@ async function renderDocumentaryWithCheckpoints({
       } catch (error) {
         chunkError = Object.assign(error, { retryable: error.retryable !== false });
         try { fs.rmSync(partPath, { force: true }); } catch { /* ignore */ }
+        try {
+          if (typeof options.reclaimMemoryFn === 'function') {
+            options.reclaimMemoryFn({ jobId, sectionIndex: section.index, attempt });
+          } else {
+            memoryJanitor.runMemoryJanitor({ minFreeMb: mediaBudgets().renderMinFreeMb, activeJobIds: [jobId] });
+          }
+        } catch { /* janitor is best-effort */ }
         if (signal?.aborted || attempt >= maxRenderRetries - 1) break;
         const waitMs = Math.max(0, Number(retryDelayFn(attempt)) || 0);
         log.warn(`[documentary] Job ${jobId}: chunk ${section.index + 1}/${sections.length} attempt ${attempt + 1}/${maxRenderRetries} failed (${error.message}); retrying with reduced concurrency in ${Math.round(waitMs / 1000)}s`);
@@ -2396,7 +2422,10 @@ async function waitForMemoryWindow({ freeMbFn, thresholdMb, waitMs, pollMs, recl
     }
     const waitedMs = Date.now() - startedAt;
     if (waitedMs >= waitMs) {
-      throw new Error(`Documentary job ${jobId} BLOCKED: only ${freeMb} MB available memory after waiting ${Math.round(waitedMs / 1000)}s (threshold ${thresholdMb} MB) — refusing to start the render. Media, voiceover and plan checkpoints are preserved; retry when memory frees up.`);
+      const err = new Error(`Documentary job ${jobId} BLOCKED: only ${freeMb} MB available memory after waiting ${Math.round(waitedMs / 1000)}s (threshold ${thresholdMb} MB) — refusing to start the render. Media, voiceover and plan checkpoints are preserved; retry when memory frees up.`);
+      err.retryable = true;
+      err.code = 'MEMORY_PRESSURE_WAIT';
+      throw err;
     }
     logger?.info?.(`[documentary] Job ${jobId}: render memory check — ${freeMb} MB available (threshold ${thresholdMb} MB), waiting for a window (${Math.round(waitedMs / 1000)}s waited, up to ${Math.round(waitMs / 1000)}s)`);
     await new Promise((resolve) => {

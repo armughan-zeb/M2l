@@ -921,3 +921,123 @@ test('(x) resumeActiveJob forwards Drive progress callbacks and waitForMemoryWin
   assert.equal(res?.ok, true);
   assert.ok(seenBusy.some(b => b.jobId === payload.jobId && b.stage === 'Drive' && /Uploading/.test(b.detail)));
 });
+
+test('low-memory resilience: MEMORY_PRESSURE_WAIT & OOM errors preserve checkpoints, scale cache/concurrency, and resume exact chunk', async (t) => {
+  const documentary = require('../adapters/documentary');
+
+  // 1. mediaBudgets defaults to low-memory threshold (256 MB) unless overridden.
+  assert.equal(documentary.mediaBudgets({}).renderMinFreeMb, 256);
+  assert.equal(documentary.mediaBudgets({ MUSE_RENDER_MIN_FREE_MB: '400' }).renderMinFreeMb, 400);
+
+  // 2. waitForMemoryWindow timeout error is marked retryable with MEMORY_PRESSURE_WAIT code.
+  await assert.rejects(
+    () => documentary.waitForMemoryWindow({
+      freeMbFn: () => 120,
+      thresholdMb: 400,
+      waitMs: 0,
+      pollMs: 1,
+      jobId: 'mem_block_test'
+    }),
+    (err) => err && err.retryable === true && err.code === 'MEMORY_PRESSURE_WAIT' && /BLOCKED: only 120 MB available memory/.test(err.message)
+  );
+
+  // 3. isRetryableExecutionError classifies OOM / exit code 137 / MEMORY_PRESSURE_WAIT as retryable
+  // and keeps active job + render checkpoints instead of discarding work.
+  assert.equal(jobRunner.isRetryableExecutionError(new Error('Remotion exited with exit code 137')), true);
+  assert.equal(jobRunner.isRetryableExecutionError(new Error('Cannot allocate memory')), true);
+  assert.equal(jobRunner.isRetryableExecutionError(Object.assign(new Error('blocked'), { code: 'MEMORY_PRESSURE_WAIT' })), true);
+
+  // 4. executeDriveJob re-queues drv_* job to QUEUED on OOM / MEMORY_PRESSURE_WAIT (resuming saved checkpoints)
+  const { chFolderId, videosFolderId, sheetId, sheetValues, mockDrive } = createMockDriveState();
+  sheetValues.set(sheetId, [
+    driveClient.TITLE_SHEET_HEADERS,
+    sheetRow('TC088', 'Low-Memory Resume Title', 'QUEUED', 'PENDING')
+  ]);
+  const drvTarget = {
+    sheetFile: { id: sheetId, webViewLink: `https://docs.google.com/spreadsheets/d/${sheetId}/edit` },
+    channelFolder: { id: chFolderId, name: 'After Death', webViewLink: `https://drive.google.com/drive/folders/${chFolderId}` },
+    videosFolder: { id: videosFolderId, webViewLink: `https://drive.google.com/drive/folders/${videosFolderId}` }
+  };
+  const parsedRows = driveClient.parseSheetRows(sheetValues.get(sheetId));
+  const row = parsedRows.rows.find(r => r.taskId === 'TC088');
+  const drvJob = driveQueue.buildOfflineDriveJob({
+    target: drvTarget, row, channelName: 'After Death', engine: 'vidzeo', durationMinutes: 8, voice: '', rootFolderId: ''
+  });
+  const drvWorkDir = fs.mkdtempSync(path.join(os.tmpdir(), 'drv-lowmem-'));
+  t.after(() => fs.rmSync(drvWorkDir, { recursive: true, force: true }));
+  const drvRes = await driveQueue.executeDriveJob({
+    drive: mockDrive,
+    target: drvTarget,
+    row,
+    job: drvJob,
+    workDir: drvWorkDir,
+    workerName: 'LowMemWorker',
+    executeOfflineRender: async () => {
+      const e = new Error('Remotion chunk failed: Cannot allocate memory (exit code 137)');
+      e.retryable = true;
+      throw e;
+    }
+  });
+  assert.equal(drvRes.failed?.transient, true);
+  const afterSheet = driveClient.parseSheetRows(sheetValues.get(sheetId));
+  const updatedRow = afterSheet.rows.find(r => r.taskId === 'TC088');
+  assert.equal(updatedRow.status, 'QUEUED');
+  assert.match(updatedRow.progress, /resuming from checkpoint/i);
+
+  // 5. renderDocumentaryWithCheckpoints scales cacheBytes to 64 MB + concurrency=1 under <1024 MB free RAM,
+  // invokes reclaimMemoryFn on OOM failure, leaves completed chunk_0000 intact, and resumes exact chunk_0001.
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'lowmem-ckpt-'));
+  t.after(() => fs.rmSync(tmpDir, { recursive: true, force: true }));
+  const projectDir = path.join(tmpDir, 'documentary-project');
+  fs.mkdirSync(path.join(projectDir, 'render-chunks'), { recursive: true });
+  const rawVideo = path.join(tmpDir, 'video.mp4');
+  // Pre-seed completed chunk 0 (frames 0..899) and its checkpoint digest
+  const chunk0 = path.join(projectDir, 'render-chunks', 'chunk_0000.mp4');
+  fs.writeFileSync(chunk0, 'valid-chunk-0');
+  fs.writeFileSync(path.join(projectDir, 'render-chunks', 'render-checkpoint.json'), JSON.stringify({
+    digest: 'digest-lowmem-1',
+    renderPlanDigest: '',
+    totalFrames: 1200,
+    chunkFrames: 900,
+    completed: { 'chunk_0000.mp4': { start: 0, end: 899, mode: 'remotion' } }
+  }));
+  const seenCalls = [];
+  let reclaimCalls = 0;
+  let chunk1Attempt = 0;
+  await documentary.renderDocumentaryWithCheckpoints({
+    jobId: 'lowmem_ckpt_test',
+    projectDir,
+    rawVideo,
+    totalFrames: 1200,
+    compositionDigest: 'digest-lowmem-1',
+    npxBin: 'npx',
+    options: {
+      chunkFrames: 900,
+      streamRemotion: false,
+      readAvailMbFn: () => 434,
+      retryDelayFn: () => 0,
+      reclaimMemoryFn: () => { reclaimCalls += 1; },
+      verifyChunkFn: async (file) => ({ ok: fs.existsSync(file), reason: 'ok' }),
+      concatChunksFn: async ({ chunkPaths, outputPath }) => {
+        assert.equal(chunkPaths.length, 2);
+        fs.writeFileSync(outputPath, 'concat-final');
+      },
+      runProcessFn: async (_bin, args) => {
+        seenCalls.push(args);
+        const outArg = args.find(a => a.startsWith('--output=')).slice('--output='.length);
+        const framesArg = args.find(a => a.startsWith('--frames=')).slice('--frames='.length);
+        assert.equal(framesArg, '900-1199');
+        assert.ok(args.includes('--concurrency=1'), 'low memory (<1024 MB) must force concurrency=1');
+        assert.ok(args.includes(`--offthreadvideo-cache-size-in-bytes=${64 * 1024 * 1024}`), 'low memory must use 64 MB cacheBytes');
+        chunk1Attempt += 1;
+        if (chunk1Attempt === 1) {
+          throw new Error('Cannot allocate memory (exit code 137)');
+        }
+        fs.writeFileSync(outArg, 'valid-chunk-1');
+      }
+    }
+  });
+  assert.equal(reclaimCalls, 1);
+  assert.equal(seenCalls.length, 2);
+  assert.equal(fs.readFileSync(rawVideo, 'utf8'), 'concat-final');
+});
