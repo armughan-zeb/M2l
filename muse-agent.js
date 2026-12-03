@@ -781,6 +781,7 @@ async function startCommand(args) {
   let lastActiveState = null;
   let inactiveWarnTick = 0;
   let timer = null;
+  let cmsWasOffline = false;
 
   let lastDriveCredentialSync = 0;
   const syncDriveCredentialsFromCms = async () => {
@@ -920,14 +921,19 @@ async function startCommand(args) {
         detail: effectiveProgress?.detail || ''
       } } : queueSnapshot;
       const includeHbLogs = Boolean(jobId && (active?.driveClaim || String(jobId).startsWith('drv_')));
+      const hbLogCount = cmsWasOffline ? log.RING_SIZE : 50;
       const response = await performHeartbeat(
         client,
         heartbeatInfo(jobId, effectiveProgress, reportedQueue, {
-          logs: includeHbLogs ? log.recentLines(30) : null,
+          logs: includeHbLogs ? log.recentLines(hbLogCount) : null,
           activePayload: driveJob || (active?.jobId === jobId ? active.payload : null)
         }),
         { isStopping: () => stopping, signal: abort.signal }
       );
+      if (cmsWasOffline) {
+        cmsWasOffline = false;
+        if (jobId) log.info(`CMS reconnected; synced active job ${jobId} progress and buffered logs`);
+      }
       schedulePostHeartbeatSync(response, active, jobId);
       if (response.active === false) {
         if (lastActiveState !== false || inactiveWarnTick % 15 === 0) {
@@ -943,6 +949,7 @@ async function startCommand(args) {
         fatal = new Error('This worker credential was revoked or replaced on the CMS. Run "node muse-agent.js pair" with a fresh code (and --expect "<worker name>").');
         abort.abort();
       } else {
+        cmsWasOffline = true;
         log.warn('Heartbeat failed; the worker keeps its saved state: ' + error.message);
       }
     } finally {
@@ -1097,6 +1104,7 @@ async function startCommand(args) {
         break;
       }
       pollFailures += 1;
+      cmsWasOffline = true;
       if (pollFailures >= 2 && args['no-drive-fallback'] !== true) {
         const ranDrive = await tryDriveCloudQueuePass('CMS offline (Cloud Drive continuation)');
         if (ranDrive) {

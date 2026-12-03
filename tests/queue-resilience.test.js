@@ -1074,4 +1074,49 @@ test('low-memory resilience: MEMORY_PRESSURE_WAIT & OOM errors preserve checkpoi
   });
   assert.equal(jobOverridden.targetDurationMinutes, 6);
   assert.equal(jobOverridden.voice, 'en-US-AndrewNeural');
+
+  // 7. buildOfflineDriveJob propagates channelId & executeDriveJob writes progress-checkpoint.json with fine-grained %
+  const jobWithChanId = driveQueue.buildOfflineDriveJob({
+    target: defTarget,
+    row: defRow,
+    channelName: 'VI Explainers',
+    channelDefaults: [
+      { channelId: 'c_mwm5dfw9zhrssk', channelName: 'VI Explainers', driveFolderId: 'folder_vi_explainers', avgVideoLength: 10, voice: 'en-US-ChristopherNeural' }
+    ]
+  });
+  assert.equal(jobWithChanId.drive.channelId, 'c_mwm5dfw9zhrssk');
+  assert.equal(jobWithChanId.channel.id, 'c_mwm5dfw9zhrssk');
+
+  const ckptDir = fs.mkdtempSync(path.join(os.tmpdir(), 'drv-prog-ckpt-'));
+  t.after(() => fs.rmSync(ckptDir, { recursive: true, force: true }));
+  const { videosFolderId: vf2, sheetId: sh2, sheetValues: sv2, mockDrive: md2 } = createMockDriveState();
+  sv2.set(sh2, [driveClient.TITLE_SHEET_HEADERS, sheetRow('VE077', 'Offline Progress Checkpoint', 'QUEUED', 'PENDING')]);
+  const pRow = driveClient.parseSheetRows(sv2.get(sh2)).rows[0];
+  const pTarget = {
+    sheetFile: { id: sh2, webViewLink: `https://docs.google.com/spreadsheets/d/${sh2}/edit` },
+    channelFolder: { id: 'folder_vi_explainers', name: 'VI Explainers', webViewLink: 'https://drive.google.com/drive/folders/folder_vi_explainers' },
+    videosFolder: { id: vf2, webViewLink: `https://drive.google.com/drive/folders/${vf2}` }
+  };
+  const pJob = driveQueue.buildOfflineDriveJob({ target: pTarget, row: pRow, channelName: 'VI Explainers', channelDefaults: [{ channelId: 'c_vi', channelName: 'VI Explainers', driveFolderId: 'folder_vi_explainers' }] });
+  const reportedTexts = [];
+  await driveQueue.executeDriveJob({
+    drive: md2,
+    target: pTarget,
+    row: pRow,
+    job: pJob,
+    workDir: ckptDir,
+    workerName: 'OfflineRig',
+    onProgress: (_j, txt) => reportedTexts.push(txt),
+    executeOfflineRender: async (_j, dir, { reportProgress }) => {
+      await reportProgress('74% · Rendered frame 1332/1800', false);
+      const ckpt = JSON.parse(fs.readFileSync(path.join(dir, 'progress-checkpoint.json'), 'utf8'));
+      assert.equal(ckpt.stage, 'Drive');
+      assert.equal(ckpt.progress, 74);
+      assert.match(ckpt.detail, /Rendered frame 1332\/1800/);
+      const out = path.join(dir, 'video.mp4');
+      fakeMp4(out);
+      return { videoPath: out };
+    }
+  });
+  assert.ok(reportedTexts.some(t => /74% · Rendered frame 1332\/1800/.test(t)));
 });
