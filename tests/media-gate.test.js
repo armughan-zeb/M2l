@@ -78,7 +78,7 @@ test('gate: other franchises are rejected for a GTA job, by URL, title and alt',
   assert.equal(documentary.isRelatedImageCandidate({ url: 'https://example.com/vs.jpg', title: 'GTA 6 vs Tomb Raider graphics' }, gtaJob), true);
 });
 
-test('gate: legitimate GTA VI stills still pass, and no-signal still passes', () => {
+test('gate: legitimate GTA VI stills still pass; a still with no niche signal is rejected for a niche job', () => {
   const passing = [
     'https://example.com/gta-vi-lucia-jason-poster.jpg',
     'https://example.com/GTA_VI_key_art.png',
@@ -86,13 +86,52 @@ test('gate: legitimate GTA VI stills still pass, and no-signal still passes', ()
     'https://example.com/Leonida_infrastructure.jpg',
     'https://example.com/miami-beach-sunrise.jpg',
     'https://example.com/florida-everglades-aerial.jpg',
-    'https://example.com/untitled-48291.jpg',
   ];
   for (const url of passing) {
     assert.equal(documentary.isRelatedImageCandidate({ url, title: '' }, gtaJob), true, `${url} must pass`);
   }
   assert.equal(documentary.isRelatedImageCandidate({ url: '', title: '', alt: '' }, gtaJob), true, 'empty signal passes');
-  assert.equal(documentary.isRelatedImageCandidate({ url: 'https://example.com/photo.jpg' }, gtaJob), true, 'no signal passes');
+  // Dec 3 strict rule: a non-empty signal with no niche token is
+  // generic stock, not this video's media — even when it names no
+  // wrong game. An untitled hash file is not verifiable as GTA VI.
+  assert.equal(documentary.isRelatedImageCandidate({ url: 'https://example.com/untitled-48291.jpg', title: '' }, gtaJob), false);
+  assert.equal(documentary.isRelatedImageCandidate({ url: 'https://example.com/photo.jpg' }, gtaJob), false);
+  // The same no-signal still passes for a job with no niche.
+  const panama = { title: 'The Panama Canal: The Shortcut That Changed the World', topicTag: 'panama' };
+  assert.equal(documentary.isRelatedImageCandidate({ url: 'https://example.com/untitled-48291.jpg', title: '' }, panama), true);
+});
+
+test('gate: the VE023 generic stills are rejected (exact offender URLs from the delivered job)', () => {
+  const offenders = [
+    // TMDB movie still ("bank robbers walking calmly inside bank lobby")
+    'https://image.tmdb.org/t/p/w780/n2bwgzPiPD834xqmN1PaD2RGQis.jpg',
+    // Stock-photo agency ("bank teller glancing up from computer screen")
+    'https://vcg02.cfp.cn/creative/vcg/800/new/VCG41114854641.jpg',
+    // Generic urban-night stock ("empty quiet street night neon sign glow")
+    'https://www.getpromptatlas.com/_next/image?url=%2Fimages%2Fkeywords%2Furban-nighttime-mood.png&w=828&q=75',
+    // Press-agency car photo ("car engine idling night street getaway car")
+    'https://berliner-zeitung.imgix.net/2023/03/17/3ff3b34a-b825-44e7-b0cf-3a722f975de6.jpeg?auto=format&fit=max&w=640&auto=compress&rect=18,0,3380,2253',
+    // Security-company website photo ("CCTV security camera sweeping bank lobby")
+    'https://apbsecurity.com/images/industries/banks.jpg',
+  ];
+  for (const url of offenders) {
+    assert.equal(documentary.isRelatedImageCandidate({ url, title: '' }, gtaJob), false, `${url} must be rejected`);
+  }
+  // The one genuinely GTA-sourced VE023 still passes.
+  assert.equal(documentary.isRelatedImageCandidate({ url: 'https://www.rockstarmag.fr/wp-content/uploads/2026/10/gta-6-trailer-de-lancement-analyse-ultra-detaillee-031-768x432.jpg', title: '' }, gtaJob), true);
+  // A VE023-style job whose title never says "GTA" is still tagged
+  // by the plan's queries, so the same offenders fail there too.
+  const ve023job = {
+    title: 'Can You Rob a Bank Without Getting Caught?',
+    topicTag: 'BANK HEIST',
+    niche: documentary.deriveNicheAnchors(
+      { title: 'Can You Rob a Bank Without Getting Caught?', topicTag: 'BANK HEIST' },
+      'GTA 6 Vice City bank vault door closing',
+    ),
+  };
+  for (const url of offenders) {
+    assert.equal(documentary.isRelatedImageCandidate({ url, title: '' }, ve023job), false, `${url} must be rejected for the VE023 job too`);
+  }
 });
 
 test('gate: a job with no known franchise passes everything (no false rejects for documentaries)', () => {
@@ -105,6 +144,12 @@ test('gate: the clip gate rejects cross-franchise titles too (Commons rung)', ()
   assert.equal(documentary.isRelatedClipCandidate({ title: 'Tomb Raider gameplay walkthrough' }, gtaJob), false);
   assert.equal(documentary.isRelatedClipCandidate({ title: 'GTA VI official trailer 2' }, gtaJob), true);
   assert.equal(documentary.isRelatedClipCandidate({ title: 'Miami beach aerial 4K' }, gtaJob), true, 'a non-game B-roll title passes');
+  // Dec 3 strict rule: a generic title with no niche signal is
+  // rejected, even though it names no wrong game.
+  assert.equal(documentary.isRelatedClipCandidate({ title: 'Bank heist scene' }, gtaJob), false);
+  assert.equal(documentary.isRelatedClipCandidate({ title: 'empty quiet street night neon sign' }, gtaJob), false);
+  // A bare plan URL (no title) still passes — it cannot be judged.
+  assert.equal(documentary.isRelatedClipCandidate({ title: '' }, gtaJob), true);
   assert.equal(documentary.detectFranchise('GTA VI: Inside Leonida'), 'gta');
   assert.equal(documentary.detectFranchise('Tomb Raider: Lara Croft'), 'tomb-raider');
   assert.equal(documentary.detectFranchise('The Panama Canal'), '');
@@ -223,8 +268,8 @@ test('fetchCommonsClipPdf: closest duration first, simplified query retried when
           searched.push(q);
           if (searched.length === 1) return [];
           return [
-            { url: 'https://upload.wikimedia.org/long.webm', title: 'Long clip', duration: 120, source: 'https://commons.wikimedia.org/wiki/File:Long.webm' },
-            { url: 'https://upload.wikimedia.org/short.webm', title: 'Short clip', duration: 8, source: 'https://commons.wikimedia.org/wiki/File:Short.webm' },
+            { url: 'https://upload.wikimedia.org/long.webm', title: 'Long Miami street clip', duration: 120, source: 'https://commons.wikimedia.org/wiki/File:Long.webm' },
+            { url: 'https://upload.wikimedia.org/short.webm', title: 'Short Miami street clip', duration: 8, source: 'https://commons.wikimedia.org/wiki/File:Short.webm' },
           ];
         },
         downloadClipFn: async (url) => { downloaded.push(url); return raw; },
@@ -327,11 +372,14 @@ test('cool-down: a 429 re-opens the source once the cool-down expires (pass 1 an
       },
     });
     // Call 1 throws (429) on shot 1; call 2 re-opens for shot 2 in
-    // pass 1; call 3 for shot 3 in pass 1; call 4 for shot 1 in pass 2.
-    assert.equal(calls.commons, 4, 'Commons retried after the cool-down expired');
-    assert.equal(result.videoShotCount, 3, 'all three shots land a Commons clip once the source re-opens');
+    // pass 1; shot 3 lands YouTube first, so Commons is never tried
+    // for it; call 3 for shot 1 in pass 2.
+    assert.equal(calls.commons, 3, 'Commons retried after the cool-down expired');
+    assert.equal(calls.youtube, 4, 'YouTube is rung 1: tried for every shot in pass 1 and again for shot 1 in pass 2');
+    assert.equal(result.videoShotCount, 3, 'all three shots land a clip once the source re-opens');
     assert.equal(result.mediaReport[1].source, 'https://commons.wikimedia.org/wiki/File:Miami.webm');
     assert.equal(result.mediaReport[0].source, 'https://commons.wikimedia.org/wiki/File:Miami.webm', 'shot 1 lands its clip in pass 2');
+    assert.equal(result.mediaReport[2].source, 'https://www.youtube.com/watch?v=dQw4w9WgXcQ', 'shot 3 lands YouTube first');
     assert.deepEqual(result.mediaMisses, []);
   } finally {
     fs.rmSync(dir, { recursive: true, force: true });
@@ -355,7 +403,10 @@ test('cool-down: inside the window the source stays paused for the rest of the j
           err.pdfSourceStopped = 'wikimedia';
           throw err;
         },
-        youtube: async () => ({ source: 'https://www.youtube.com/watch?v=dQw4w9WgXcQ', videoId: 'dQw4w9WgXcQ' }),
+        // YouTube is rung 1 now: it lands shot 2, so Commons is only
+        // reached for shot 1 — where the 429 pauses it for the whole
+        // (long) cool-down. Shot 1 then resolves via disclosed reuse.
+        youtube: async (planUrls, clipFile) => (clipFile.includes('shot-2') ? { source: 'https://www.youtube.com/watch?v=dQw4w9WgXcQ', videoId: 'dQw4w9WgXcQ' } : null),
       },
     });
     assert.equal(commonsCalls, 1, 'Commons tried once, then paused for the whole (long) cool-down');

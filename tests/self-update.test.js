@@ -15,7 +15,7 @@ const os = require('node:os');
 const path = require('node:path');
 const { test } = require('node:test');
 
-const { selfUpdateRepo } = require('../lib/selfUpdate');
+const { selfUpdateRepo, readGitMeta, applyRemoteRepoUpdate, createRepoUpdateCoordinator } = require('../lib/selfUpdate');
 
 const BRANCH = 'fix/media-round14';
 
@@ -44,7 +44,8 @@ function makeOrigin(t) {
 
 function cloneWork(origin, root) {
   const work = path.join(root, 'work');
-  git(root, 'clone', origin, work);
+  git(root, '-c', 'core.autocrlf=false', 'clone', origin, work);
+  git(work, 'config', 'core.autocrlf', 'false');
   git(work, 'config', 'user.email', 'test@example.com');
   git(work, 'config', 'user.name', 'Self Update Test');
   return work;
@@ -161,4 +162,67 @@ test('never throws on a directory that is not a git repo', async () => {
   } finally {
     fs.rmSync(dir, { recursive: true, force: true });
   }
+});
+
+test('applyRemoteRepoUpdate fast-forwards cleanly and reports up_to_date on repeat', async (t) => {
+  delete process.env.MUSE_AUTO_UPDATE;
+  const { root, origin } = makeOrigin(t);
+  const work = cloneWork(origin, root);
+  const prevMeta = await readGitMeta({ repoRoot: work });
+  const incomingSha = commitIn(origin, 'c.txt', 'gamma\n', 'remote update');
+
+  const applied = await applyRemoteRepoUpdate({ repoRoot: work, branch: BRANCH, logger: () => {} });
+  assert.equal(applied.ok, true);
+  assert.equal(applied.updated, true);
+  assert.equal(applied.status, 'updated');
+  assert.equal(applied.branch, BRANCH);
+  assert.equal(applied.commit, incomingSha);
+  assert.equal(applied.previousCommit, prevMeta.commit);
+  assert.equal(fs.readFileSync(path.join(work, 'c.txt'), 'utf8'), 'gamma\n');
+
+  const again = await applyRemoteRepoUpdate({ repoRoot: work, branch: BRANCH, logger: () => {} });
+  assert.equal(again.ok, true);
+  assert.equal(again.updated, false);
+  assert.equal(again.status, 'up_to_date');
+  assert.equal(again.commit, incomingSha);
+});
+
+test('createRepoUpdateCoordinator defers while busy and pulls/restarts once idle', async (t) => {
+  delete process.env.MUSE_AUTO_UPDATE;
+  const { root, origin } = makeOrigin(t);
+  const work = cloneWork(origin, root);
+  const incomingSha = commitIn(origin, 'd.txt', 'delta\n', 'cms-triggered update');
+
+  let busy = true;
+  let restarted = 0;
+  const statusUpdates = [];
+  const client = {
+    async updateStatus(payload) {
+      statusUpdates.push(payload);
+      return { ok: true };
+    }
+  };
+  const coordinator = createRepoUpdateCoordinator({
+    repoRoot: work,
+    client,
+    isBusy: () => busy,
+    onRestart: () => { restarted += 1; }
+  });
+  await coordinator.refreshMeta();
+
+  const req = { id: 'upd_test_1', repoUrl: origin, branch: BRANCH, strategy: 'clone_or_reset' };
+  const first = await coordinator.handle(req);
+  assert.equal(first.deferred, true);
+  // Duplicate heartbeat dispatch while still busy must not spam waiting_idle.
+  const second = await coordinator.handle(req);
+  assert.equal(second.deferred, true);
+  assert.equal(restarted, 0);
+  assert.deepEqual(statusUpdates.map(s => s.status), ['waiting_idle']);
+
+  busy = false;
+  const flushed = await coordinator.flushPending();
+  assert.equal(flushed.restarting, true);
+  assert.equal(restarted, 1);
+  assert.deepEqual(statusUpdates.map(s => s.status), ['waiting_idle', 'updating', 'restarting']);
+  assert.equal(statusUpdates.at(-1).commit, incomingSha);
 });

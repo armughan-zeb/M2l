@@ -3,7 +3,7 @@
 // ONLY the pipeline in ~/workspace/user/files/media-retrieval-pipeline.pdf
 // (one_minute_documentary manual). Beat-first planning; tools are
 // browser.search (agent-side) + image-search CLI + yt-dlp direct URLs
-// (Commons first, YouTube plan second) + curl + ffprobe + ffmpeg trim.
+// (YouTube first, Commons second) + curl + ffprobe + ffmpeg trim.
 // Forbidden: ytsearch, impersonation, curl-cffi, engine walks, egress
 // pool, agent-recovery bridge, ledger, fuse, graphics-as-scene.
 const assert = require('node:assert/strict');
@@ -88,6 +88,7 @@ test('PDF pipeline: deleted media-lane exports are gone, new PDF exports exist',
     'trimDownloadedClip', 'probeClipFrames', 'isRelatedClipCandidate',
     'isRelatedImageCandidate', 'createImageRegistry', 'registerImageAsset',
     'detectFranchise', 'franchiseInSignal', 'isPdfSourcePaused',
+    'deriveNicheAnchors', 'hasNicheSignal', 'anchorQuery',
     'ensureVideoPlannedStillsMove',
   ];
   for (const name of present) assert.equal(typeof documentary[name], 'function', `${name} must exist`);
@@ -467,7 +468,7 @@ async function resolveWithStubs(dir, shots, { job, stubs, mediaPlan } = {}) {
   return { result, calls, projectDir, checkpointPath };
 }
 
-test('resolveDocumentaryMedia: ladder Commons -> YouTube plan -> still, provenance per shot', async () => {
+test('resolveDocumentaryMedia: ladder YouTube plan -> Commons -> still, provenance per shot', async () => {
   const dir = tmp();
   try {
     const { result, calls, checkpointPath } = await resolveWithStubs(dir, [
@@ -492,7 +493,9 @@ test('resolveDocumentaryMedia: ladder Commons -> YouTube plan -> still, provenan
     assert.equal(result.mediaSources.length, 3);
     assert.deepEqual(result.clipIndices, [0, 1]);
     assert.deepEqual(result.heroIndices, [0, 1]);
-    assert.deepEqual(calls, { commons: 3, youtube: 2, still: 1, youtubeUrls: ['https://www.youtube.com/watch?v=dQw4w9WgXcQ', 'https://www.youtube.com/watch?v=dQw4w9WgXcQ'] });
+    // YouTube is rung 1 now: tried for all 3 shots (lands shot 2);
+    // Commons is rung 2: tried only where YouTube missed (shots 1, 3).
+    assert.deepEqual(calls, { commons: 2, youtube: 3, still: 1, youtubeUrls: ['https://www.youtube.com/watch?v=dQw4w9WgXcQ', 'https://www.youtube.com/watch?v=dQw4w9WgXcQ', 'https://www.youtube.com/watch?v=dQw4w9WgXcQ'] });
     assert.equal(result.mediaReport.length, 3);
     assert.equal(result.mediaReport[0].source, 'https://commons.wikimedia.org/wiki/File:Leonida.webm');
     assert.equal(result.mediaReport[0].assetType, 'video');
@@ -525,10 +528,12 @@ test('resolveDocumentaryMedia: one 429 pauses Commons for the cool-down, YouTube
           err.pdfSourceStopped = 'wikimedia';
           throw err;
         },
-        youtube: async () => ({ source: 'https://www.youtube.com/watch?v=dQw4w9WgXcQ', videoId: 'dQw4w9WgXcQ' }),
+        // YouTube is rung 1 now: it lands shot 2, so Commons is only
+        // reached for shot 1 — where the 429 pauses it.
+        youtube: async (planUrls, clipFile) => (clipFile.includes('shot-2') ? { source: 'https://www.youtube.com/watch?v=dQw4w9WgXcQ', videoId: 'dQw4w9WgXcQ' } : null),
       },
     });
-    assert.equal(commonsCalls, 1, 'Commons tried once, then paused for the cool-down (no pass 2 here — both shots resolved)');
+    assert.equal(commonsCalls, 1, 'Commons tried once, then paused for the cool-down (shot 1 resolves in pass 2 via disclosed reuse)');
     assert.equal(result.videoShotCount, 2);
     assert.equal(result.graphicShotCount, 0);
   } finally {
@@ -644,4 +649,121 @@ test('resolveDocumentaryMedia: checkpoint reuse skips the ladder on rerun', asyn
   } finally {
     fs.rmSync(dir, { recursive: true, force: true });
   }
+});
+
+test('resolveDocumentaryMedia: YouTube direct is attempted BEFORE Commons for every shot', async () => {
+  const dir = tmp();
+  try {
+    const order = [];
+    const { result } = await resolveWithStubs(dir, [
+      shot(0, 'gta vi leonida map', 'hook'),
+      shot(1, 'gta vi streets', 'context'),
+    ], {
+      mediaPlan: { youtubeUrls: ['https://www.youtube.com/watch?v=dQw4w9WgXcQ'] },
+      stubs: {
+        commons: async () => { order.push('commons'); return { source: 'https://commons.wikimedia.org/wiki/File:Miami.webm', videoId: 'commons-miami' }; },
+        youtube: async () => { order.push('youtube'); return null; },
+      },
+    });
+    assert.deepEqual(order, ['youtube', 'commons', 'youtube', 'commons'], 'rung 1 (YouTube) runs before rung 2 (Commons) on every shot');
+    assert.equal(result.videoShotCount, 2);
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('resolveDocumentaryMedia: a shot sourceUrl feeds the YouTube rung with no media plan', async () => {
+  const dir = tmp();
+  try {
+    const seen = [];
+    const { result } = await resolveWithStubs(dir, [
+      { beat: 'hook', query: 'gta vi trailer leonida', dur: 8, index: 0, sourceUrl: 'https://www.youtube.com/watch?v=QdBZY2fkU-0' },
+      shot(1, 'gta vi streets', 'context'),
+    ], {
+      stubs: {
+        youtube: async (planUrls, clipFile) => {
+          seen.push([...planUrls]);
+          return clipFile.includes('shot-1') ? { source: 'https://www.youtube.com/watch?v=QdBZY2fkU-0', videoId: 'QdBZY2fkU-0' } : null;
+        },
+        still: async (query, imgStem) => {
+          const dest = `${imgStem}.jpg`;
+          fs.writeFileSync(dest, Buffer.alloc(2048, 6));
+          return { assetType: 'image', assetPath: `images/${path.basename(dest)}`, source: 'https://example.com/still.jpg' };
+        },
+      },
+    });
+    assert.equal(seen.length, 1, 'only shot 1 has a YouTube URL to try');
+    assert.equal(seen[0][0], 'https://www.youtube.com/watch?v=QdBZY2fkU-0', 'the shot sourceUrl is tried first, before any plan list');
+    assert.equal(result.mediaReport[0].assetType, 'video');
+    assert.equal(result.mediaReport[0].source, 'https://www.youtube.com/watch?v=QdBZY2fkU-0');
+    assert.equal(result.videoShotCount, 1);
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('deriveNicheAnchors + anchorQuery: niche from title, topicTag, queries and narration', () => {
+  // A GTA VI video whose title never says "GTA" (VE023) is still
+  // tagged by its own queries.
+  const ve023 = documentary.deriveNicheAnchors(
+    { title: 'Can You Rob a Bank Without Getting Caught?', topicTag: 'BANK HEIST' },
+    'GTA 6 Vice City bank vault door closing empty quiet street night neon sign glow',
+  );
+  assert.equal(ve023.franchise, 'gta');
+  assert.equal(ve023.label, 'GTA VI');
+  assert.equal(documentary.anchorQuery('empty quiet street night neon sign glow', ve023), 'GTA VI empty quiet street night neon sign glow');
+  assert.equal(documentary.anchorQuery('GTA 6 Vice City bank vault door closing', ve023), 'GTA 6 Vice City bank vault door closing', 'already-anchored query untouched');
+  assert.equal(documentary.anchorQuery('Jason Lucia GTA 6 standing wreckage', ve023), 'Jason Lucia GTA 6 standing wreckage');
+  // Setting/character words count as niche signal, so a Leonida query is anchored already.
+  assert.equal(documentary.anchorQuery('Leonida open highway dusk wide aerial view', ve023), 'Leonida open highway dusk wide aerial view');
+  // No franchise anywhere: null niche, queries untouched.
+  assert.equal(documentary.deriveNicheAnchors({ title: 'The Panama Canal: The Shortcut That Changed the World', topicTag: 'panama' }, 'panama canal locks ships'), null);
+  assert.equal(documentary.anchorQuery('panama canal locks', null), 'panama canal locks');
+  // A Tomb Raider job derives its own label, not GTA's.
+  const tr = documentary.deriveNicheAnchors({ title: 'Tomb Raider: Lara Croft', topicTag: 'tomb-raider' }, '');
+  assert.equal(tr.franchise, 'tomb-raider');
+  assert.equal(tr.label, 'Tomb Raider');
+  assert.equal(documentary.anchorQuery('jungle temple ruins', tr), 'Tomb Raider jungle temple ruins');
+  // hasNicheSignal: franchise name, setting token, and the negative.
+  assert.equal(documentary.hasNicheSignal('GTA VI official trailer 2', ve023), true);
+  assert.equal(documentary.hasNicheSignal('Miami beach aerial 4K', ve023), true, 'Miami is Leonida');
+  assert.equal(documentary.hasNicheSignal('Airboating in the Everglades', ve023), true, 'the Everglades are the Grassrivers');
+  assert.equal(documentary.hasNicheSignal('bank robbers walking calmly', ve023), false);
+  assert.equal(documentary.hasNicheSignal('', ve023), false);
+});
+
+test('normalizeShots anchors scene-only queries to the niche (VE023 case)', () => {
+  const shots = documentary.normalizeShots([
+    { beat: 'hook', kind: 'video', durationSec: 6, query: 'empty quiet street night neon sign glow', title: 'THE WAIT', sub: 'x', zoomIn: true, center: false },
+    { beat: 'background', kind: 'video', durationSec: 6, query: 'GTA 6 Vice City bank vault door closing', title: 'THE VAULT', sub: 'x', zoomIn: true, center: false },
+    { beat: 'development', kind: 'image', durationSec: 6, query: 'bank teller glancing up from computer screen', title: 'THE TELLER', sub: 'x', zoomIn: true, center: false },
+  ], 540, { title: 'Can You Rob a Bank Without Getting Caught?', topicTag: 'BANK HEIST' });
+  assert.equal(shots[0].query, 'GTA VI empty quiet street night neon sign glow');
+  assert.equal(shots[1].query, 'GTA 6 Vice City bank vault door closing');
+  assert.equal(shots[2].query, 'GTA VI bank teller glancing up from computer screen');
+});
+
+test('buildShotsPlanMessages: every query must name the niche, video shots must carry sourceUrl', () => {
+  const msgs = documentary.buildShotsPlanMessages({
+    title: 'GTA VI: Inside Leonida',
+    scriptText: 'Lucia and Jason drive through Leonida as the sun sets over Vice City.',
+    voiceDurationSec: 60,
+    targetDurationMinutes: 1,
+    channel: { name: 'VI Explainers' },
+  }).map((m) => m.content).join('\n');
+  assert.match(msgs, /NICHE ANCHOR IN EVERY QUERY/);
+  assert.match(msgs, /niche anchor for this video is "GTA VI"/);
+  assert.match(msgs, /NEVER write a scene-only query/);
+  assert.match(msgs, /VIDEO SHOTS CARRY THEIR CLIP URL \(`sourceUrl`\)/);
+  assert.match(msgs, /Official trailer\/source URLs first/);
+  // A non-niche video gets the generic rule, not a GTA anchor.
+  const panama = documentary.buildShotsPlanMessages({
+    title: 'The Panama Canal',
+    scriptText: 'Ships pass through the locks.',
+    voiceDurationSec: 60,
+    targetDurationMinutes: 1,
+    channel: {},
+  }).map((m) => m.content).join('\n');
+  assert.match(panama, /NICHE ANCHOR IN EVERY QUERY/);
+  assert.doesNotMatch(panama, /niche anchor for this video is/);
 });

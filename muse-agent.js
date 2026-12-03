@@ -121,7 +121,29 @@ async function performHeartbeat(client, info, { isStopping = () => false, signal
   }
 }
 
-function heartbeatInfo(currentJobId = '', current = null, queueSnapshot = null, { logs = null, activePayload = null } = {}) {
+// Heartbeat log assembly (Dec 3, 2026 — CMS reconnect fix): Drive-queue
+// jobs (drv_*) have no CMS job record — /progress and /sync 404 for
+// them — so the heartbeat's `logs` field is the ONLY channel their
+// progress trail reaches the CMS on. Merge the durable outbox events
+// (oldest first, in order — they survived the restart on disk) ahead of
+// the in-memory ring lines, capped at `limit` total lines. Returns the
+// lines to send plus the eventIds that fit, so the caller can
+// acknowledge exactly what the heartbeat carried. Pure: unit-tested.
+function formatDriveOutboxEvent(event) {
+  const at = String(event.reportedAt || '').slice(0, 19).replace('T', ' ') || 'unknown time';
+  return `[${at}] Drive ${Number(event.progress) || 0}% — ${String(event.detail || '').slice(0, 500)}`;
+}
+
+function buildHeartbeatLogs({ ringLines = [], outboxEvents = [], limit = 50 } = {}) {
+  const cap = Math.max(1, Math.floor(Number(limit) || 50));
+  const events = Array.isArray(outboxEvents) ? outboxEvents : [];
+  const outboxLines = events.map(formatDriveOutboxEvent);
+  const lines = [...outboxLines, ...(Array.isArray(ringLines) ? ringLines : [])].slice(0, cap);
+  const deliveredEventIds = events.slice(0, Math.min(outboxLines.length, cap)).map(e => e.eventId).filter(Boolean);
+  return { lines, deliveredEventIds };
+}
+
+function heartbeatInfo(currentJobId = '', current = null, queueSnapshot = null, { logs = null, activePayload = null, gitBranch = '', gitCommit = '' } = {}) {
   // The heartbeat is the second live channel to the CMS (every 20s):
   // besides status/currentJobId it now carries the job's current stage,
   // percent and detail, so the CMS can show live progress even if a
@@ -135,6 +157,8 @@ function heartbeatInfo(currentJobId = '', current = null, queueSnapshot = null, 
     platform: platform(),
     capabilities: capabilities()
   };
+  if (gitBranch) info.gitBranch = String(gitBranch);
+  if (gitCommit) info.gitCommit = String(gitCommit);
   if (currentJobId && current && typeof current.stage === 'string') {
     info.currentStage = current.stage;
     info.currentProgress = current.progress;
@@ -712,13 +736,14 @@ async function startCommand(args) {
   // running the code it loaded at start — the update lands on disk and
   // takes effect on the next daemon restart. Never throws, never delays
   // startup more than ~90s, never restarts or re-execs the daemon.
+  const { selfUpdateRepo, createRepoUpdateCoordinator } = require('./lib/selfUpdate');
   try {
-    const { selfUpdateRepo } = require('./lib/selfUpdate');
     const update = await selfUpdateRepo({ repoRoot: __dirname, logger: log });
     log.info(`[self-update] ${update.updated ? `updated (${(update.commits || []).join(', ')})` : `skipped: ${update.skipped}`}`);
   } catch (error) {
     log.warn('[self-update] skipped: ' + String((error && error.message) || error));
   }
+  let repoUpdater = null;
   // CMS queue snapshot (lib/queueSnapshot.js): built once at startup,
   // refreshed when the active job changes or every 15th heartbeat, and
   // carried on the heartbeat so the CMS can list the whole queue.
@@ -785,6 +810,21 @@ async function startCommand(args) {
   let inactiveWarnTick = 0;
   let timer = null;
   let cmsWasOffline = false;
+  // Expedited CMS re-probe while offline (Dec 3, 2026): one timer only,
+  // so a recovered CMS is noticed within seconds, not on the next 20s
+  // heartbeat tick.
+  const CMS_OFFLINE_PROBE_MS = Math.max(1000, Number(process.env.MUSE_CMS_OFFLINE_PROBE_MS) || 5000);
+  let offlineProbeTimer = null;
+  // Once-only note that a Drive job's progress travels on heartbeat +
+  // sheet only (the CMS has no record for drv_ ids).
+  let driveSyncSkipLogged = false;
+  let lastPostSyncWarnAt = 0;
+  const throttledPostSyncWarn = (message) => {
+    const now = Date.now();
+    if (now - lastPostSyncWarnAt < 60000) return;
+    lastPostSyncWarnAt = now;
+    log.warn(message);
+  };
 
   let lastDriveCredentialSync = 0;
   const syncDriveCredentialsFromCms = async () => {
@@ -873,27 +913,65 @@ async function startCommand(args) {
     postHeartbeatSyncBusy = true;
     Promise.resolve()
       .then(async () => {
-        if (jobIdSnapshot && activeSnapshot) {
-          await jobRunner.flushProgressOutbox(
-            client,
-            config.workDir(jobIdSnapshot),
-            jobIdSnapshot,
-            { attempt: activeSnapshot.attempt || 1, force: true }
-          ).catch(() => {});
-        }
-        if (response.syncRequest) {
-          await jobRunner.syncSavedProgress(client, response.syncRequest, activeSnapshot).catch(() => {});
+        // CMS reconnect fix (Dec 3, 2026): the CMS has no job record
+        // for Drive-queue jobs — /progress and /sync 404 for drv_ ids
+        // (proven live) — so flushing or syncing for one burns a call
+        // per heartbeat and hides the real channel. Drive-job progress
+        // travels on the heartbeat itself (outbox drained as log lines
+        // in heartbeat()) and the sheet row; skip both here.
+        const driveJobActive = Boolean(jobIdSnapshot && activeSnapshot && !jobRunner.cmsSyncSupportedForJob(activeSnapshot));
+        if (driveJobActive) {
+          if (!driveSyncSkipLogged) {
+            driveSyncSkipLogged = true;
+            log.info(`Drive job ${jobIdSnapshot} has no CMS job record; progress travels on heartbeat + sheet only (CMS /progress returns 404 for drv_ ids)`);
+          }
+        } else {
+          if (jobIdSnapshot && activeSnapshot) {
+            try {
+              const drained = await jobRunner.flushProgressOutbox(
+                client,
+                config.workDir(jobIdSnapshot),
+                jobIdSnapshot,
+                { attempt: activeSnapshot.attempt || 1, force: true }
+              );
+              if (drained.flushed > 0) log.info(`Replayed ${drained.flushed} queued progress event(s) for ${jobIdSnapshot} (${drained.remaining} remaining)`);
+            } catch (error) {
+              throttledPostSyncWarn(`Could not replay queued progress for ${jobIdSnapshot}: ${error.message}`);
+            }
+          }
+          if (response.syncRequest) {
+            try {
+              await jobRunner.syncSavedProgress(client, response.syncRequest, activeSnapshot);
+              log.info(`Synced saved progress for ${jobIdSnapshot || 'worker'} to CMS`);
+            } catch (error) {
+              // Honest logging (Dec 3, 2026): the old code swallowed
+              // this with .catch(() => {}) while the heartbeat had
+              // already claimed the sync landed — the operator saw a
+              // "synced" line for a sync that 404'd.
+              throttledPostSyncWarn(`Could not sync saved progress to CMS: ${error.message}`);
+            }
+          }
         }
         await jobRunner.flushCompletedReceipts(client).catch(() => {});
         await syncDriveCredentialsFromCms().catch(() => {});
         if (!queueSnapshotSynced) {
-          queueSnapshotSynced = true;
           const cmsJobsSnapshot = queueSnapshot && Array.isArray(queueSnapshot.jobs)
             ? { ...queueSnapshot, jobs: queueSnapshot.jobs.filter(j => !String(j.jobId || '').startsWith('drv_')) }
             : queueSnapshot;
           if (cmsJobsSnapshot?.jobs?.length) {
-            await syncQueueToCms(client, cmsJobsSnapshot).catch(() => {});
+            // Retry on a later heartbeat until it lands: marking it
+            // synced before the attempt meant a CMS outage at startup
+            // silently dropped the queue snapshot forever.
+            const res = await syncQueueToCms(client, cmsJobsSnapshot).catch(() => null);
+            if (res && res.failed === 0) queueSnapshotSynced = true;
+            else throttledPostSyncWarn('Could not sync the local queue snapshot to CMS; will retry on a later heartbeat');
+          } else {
+            queueSnapshotSynced = true;
           }
+        }
+        if (repoUpdater) {
+          if (response.updateRequest) await repoUpdater.handle(response.updateRequest).catch(() => {});
+          else await repoUpdater.flushPending().catch(() => {});
         }
       })
       .finally(() => {
@@ -930,17 +1008,43 @@ async function startCommand(args) {
       } } : queueSnapshot;
       const includeHbLogs = Boolean(jobId && (active?.driveClaim || String(jobId).startsWith('drv_')));
       const hbLogCount = cmsWasOffline ? log.RING_SIZE : 50;
+      // CMS reconnect fix (Dec 3, 2026): for a Drive job the heartbeat
+      // is the ONLY CMS channel (/progress and /sync 404 for drv_ ids),
+      // so drain its durable outbox here, in order, ahead of the
+      // in-memory ring lines — a restart or outage replays the trail
+      // instead of dropping it. CMS jobs keep the /progress replay in
+      // schedulePostHeartbeatSync; their outbox is never acked here.
+      const isDriveJob = Boolean(driveJob);
+      const driveOutboxEvents = (jobId && isDriveJob) ? jobRunner.readProgressOutbox(config.workDir(jobId)) : [];
+      const hbLogs = includeHbLogs
+        ? buildHeartbeatLogs({ ringLines: log.recentLines(hbLogCount), outboxEvents: driveOutboxEvents, limit: hbLogCount })
+        : { lines: [], deliveredEventIds: [] };
+      const gitMeta = repoUpdater ? repoUpdater.getMeta() : { branch: '', commit: '' };
       const response = await performHeartbeat(
         client,
         heartbeatInfo(jobId, effectiveProgress, reportedQueue, {
-          logs: includeHbLogs ? log.recentLines(hbLogCount) : null,
-          activePayload: driveJob || (active?.jobId === jobId ? active.payload : null)
+          logs: includeHbLogs ? hbLogs.lines : null,
+          activePayload: driveJob || (active?.jobId === jobId ? active.payload : null),
+          gitBranch: gitMeta.branch,
+          gitCommit: gitMeta.commit
         }),
         { isStopping: () => stopping, signal: abort.signal }
       );
+      // The heartbeat landed: acknowledge exactly the outbox events it
+      // carried, so they are never re-sent — and a failed heartbeat
+      // leaves them queued for the next attempt.
+      if (jobId && hbLogs.deliveredEventIds.length) {
+        try { jobRunner.acknowledgeProgressOutbox(config.workDir(jobId), hbLogs.deliveredEventIds); } catch { /* ack is best-effort */ }
+      }
       if (cmsWasOffline) {
         cmsWasOffline = false;
-        if (jobId) log.info(`CMS reconnected; synced active job ${jobId} progress and buffered logs`);
+        // Honest wording (Dec 3, 2026): the old line claimed the sync
+        // had landed, but for drv_ jobs the /sync it triggers 404s and
+        // the error was swallowed — the CMS never saw it. The heartbeat
+        // itself is the delivery here; the post-heartbeat sync below
+        // logs its own outcome separately.
+        if (jobId) log.info(`CMS reconnected; replayed ${driveOutboxEvents.length} queued progress event(s) and buffered logs for ${jobId} on the heartbeat`);
+        else log.info('CMS reconnected');
       }
       schedulePostHeartbeatSync(response, active, jobId);
       if (response.active === false) {
@@ -959,11 +1063,30 @@ async function startCommand(args) {
       } else {
         cmsWasOffline = true;
         log.warn('Heartbeat failed; the worker keeps its saved state: ' + error.message);
+        // CMS reconnect fix (Dec 3, 2026): do not wait out the full
+        // 20s heartbeat interval to notice the CMS is back — probe
+        // again in a few seconds while offline, so recovery is
+        // detected (and the queued trail replayed) within seconds.
+        // One outstanding timer only; the normal interval keeps
+        // running alongside, and heartbeatBusy prevents overlap.
+        if (!offlineProbeTimer && !stopping) {
+          offlineProbeTimer = setTimeout(() => {
+            offlineProbeTimer = null;
+            heartbeat();
+          }, CMS_OFFLINE_PROBE_MS);
+          offlineProbeTimer.unref?.();
+        }
       }
     } finally {
       heartbeatBusy = false;
     }
   };
+
+  // CMS reconnect fix (Dec 3, 2026): force an out-of-band heartbeat at
+  // once — used when a job is (re)started, so the CMS shows the worker
+  // connected with that job immediately instead of on the next 20s
+  // tick. Guarded by heartbeatBusy/stopping inside heartbeat().
+  const requestImmediateHeartbeat = () => { if (!stopping) heartbeat(); };
 
   const shutdown = () => {
     if (stopping) return;
@@ -988,6 +1111,22 @@ async function startCommand(args) {
   process.once('SIGINT', interrupt);
   process.once('SIGTERM', interrupt);
 
+  repoUpdater = createRepoUpdateCoordinator({
+    repoRoot: __dirname,
+    client,
+    isBusy: () => Boolean(current || config.readActiveJob()),
+    logger: log,
+    onRestart: () => {
+      log.info('Restarting Muse daemon onto pulled commits...');
+      shutdown();
+      if (!once) {
+        const exitTimer = setTimeout(() => process.exit(0), 250);
+        exitTimer.unref?.();
+      }
+    }
+  });
+  await repoUpdater.refreshMeta();
+
   log.info(`Muse worker ${VERSION} starting for "${saved.agentName || 'Muse agent'}" at ${config.cmsUrl(saved)}`);
   await heartbeat();
   if (fatal) throw fatal;
@@ -1003,7 +1142,10 @@ async function startCommand(args) {
     resumed = await jobRunner.resumeActiveJob({
       client,
       signal: abort.signal,
-      onBusy: (jobId, stage, progress, detail) => { current = { jobId, stage, progress, detail }; }
+      onBusy: (jobId, stage, progress, detail) => { current = { jobId, stage, progress, detail }; },
+      // CMS reconnect fix (Dec 3, 2026): the resumed job announces
+      // itself on an immediate heartbeat instead of the next 20s tick.
+      onResumed: () => requestImmediateHeartbeat()
     });
   } catch (error) {
     if (error.status === 401) {
@@ -1054,7 +1196,10 @@ async function startCommand(args) {
           client,
           signal: abort.signal,
           maxAttempts: 2,
-          onBusy: (jobId, stage, progress, detail) => { current = { jobId, stage, progress, detail }; }
+          onBusy: (jobId, stage, progress, detail) => { current = { jobId, stage, progress, detail }; },
+          // CMS reconnect fix (Dec 3, 2026): see the startup resume
+          // above — a resumed job announces itself at once.
+          onResumed: () => requestImmediateHeartbeat()
         });
       } catch (error) {
         if (error.status === 401) {
@@ -1093,6 +1238,11 @@ async function startCommand(args) {
       }
       // retry === null: the marker was cleared (409 / no checkpoint) —
       // fall through to normal queue polling below.
+    }
+
+    if (repoUpdater) {
+      await repoUpdater.flushPending().catch(() => {});
+      if (stopping || abort.signal.aborted) break;
     }
 
     if (!await refreshInboxHealth()) {
@@ -1396,4 +1546,4 @@ if (require.main === module) {
   });
 }
 
-module.exports = { capabilities, applyEarlyWorkerDir, performHeartbeat };
+module.exports = { capabilities, applyEarlyWorkerDir, performHeartbeat, buildHeartbeatLogs };

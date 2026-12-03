@@ -318,6 +318,11 @@ function buildShotsPlanMessages({ title, scriptText, voiceDurationSec, targetDur
       return `${i + 1}) ${b.id} (${start}-${end}%)`;
     }).join(', ');
   })();
+  // Niche anchor for this video (Dec 3): the narration names the
+  // niche even when the title does not (VE023's narration is all GTA
+  // VI; its title never says so). When known, the prompt names the
+  // anchor explicitly; otherwise the rule stays generic.
+  const planNiche = deriveNicheAnchors({ title, topicTag: '', channel: channel || {} }, scriptText);
   const sys = [
     'You are the Senior Documentary Film Editor & Motion Graphics Director (Vox / Fern / Lemmino editorial rigor).',
     `Plan a bespoke, original shot list covering the ENTIRE ${dur.toFixed(2)}s (~${targetMinutes}-minute) measured voiceover. Never repeat predictable openings, boxy lower-third bars, or generic AI templates.`,
@@ -356,6 +361,10 @@ function buildShotsPlanMessages({ title, scriptText, voiceDurationSec, targetDur
     '6. Keep `topicTag` (2-20 chars uppercase), `title` crisp (2-6 words), `sub` brief (<=10 words), and every `query` concrete and specific.',
     '7. Output valid JSON matching the schema ONLY.',
     '8. NEVER repeat a `query`: every shot gets a unique visual search query with different subject, angle, or setting words — two shots must never search the same thing.',
+    '9. NICHE ANCHOR IN EVERY QUERY (strict — a shot whose query does not name the niche returns generic stock, not this video\'s media, and is rejected downstream): every `query` MUST name this video\'s game/topic explicitly as its first words'
+      + (planNiche ? ` — the niche anchor for this video is "${planNiche.label}" (setting/character words such as ${planNiche.extraAnchors.slice(0, 4).join(', ') || 'its own names'} count too)` : ' (e.g. "GTA VI", "Leonida", "Lucia", "Jason" for a GTA VI video)')
+      + ' — plus viewpoint + entity words from the narration. NEVER write a scene-only query ("empty street at night", "bank teller glancing up"): a query with no niche anchor is useless.',
+    '10. VIDEO SHOTS CARRY THEIR CLIP URL (`sourceUrl`): every shot with `kind: "video"` MUST include `sourceUrl` — a direct YouTube watch URL (https://www.youtube.com/watch?v=...) for that shot\'s footage. Official trailer/source URLs first (for GTA VI: Rockstar\'s GTA VI Trailer 1/2). Never a search URL, never a channel/homepage/playlist/Shorts URL. A video shot with no `sourceUrl` has nothing for the YouTube rung to download.',
   ].filter(Boolean).join('\n');
 
   const refs = Array.isArray(channel?.scriptReferences)
@@ -442,6 +451,15 @@ function normalizeShots(rawShots, totalFrames, opts = {}) {
   const list = Array.isArray(rawShots) && rawShots.length
     ? rawShots
     : fallbackShotsForTitle(opts.title || 'Documentary', total);
+  // Niche anchor (Dec 3): every shot query must name the niche —
+  // the plan's own queries are the signal when the title does not
+  // name it (VE023's title never says "GTA", its queries do).
+  // anchorQuery is idempotent, so already-anchored queries pass
+  // through unchanged; un-niche-tagged jobs keep their queries.
+  const niche = deriveNicheAnchors(
+    { title: opts.title, topicTag: opts.topicTag, channel: opts.channel },
+    list.map((s) => s.query).join(' '),
+  );
 
   const weights = list.map((s) => Math.max(2, Number(s.durationSec) || 6));
   const weightSum = weights.reduce((acc, w) => acc + w, 0) || 1;
@@ -458,6 +476,7 @@ function normalizeShots(rawShots, totalFrames, opts = {}) {
     const from = cursor;
     cursor += dur;
     let query = String(shot.query || '').trim() || 'documentary archive';
+    query = anchorQuery(query, niche);
     const queryKey = query.toLowerCase().replace(/\s+/g, ' ');
     if (seenQueries.has(queryKey)) {
       const discriminator = String(shot.title || '').trim().toLowerCase();
@@ -698,13 +717,20 @@ function normalizeYoutubeVideoId(value) {
 // (no transcript, no metadata, no extra fetch): a candidate whose
 // title names a DIFFERENT game entry than the job's is dropped before
 // any download is spent on it, and the lane moves to the next
-// candidate. Pure: ({id,title}, job) -> boolean. Exported for tests
+// candidate. Pure: ({id,title}, job, niche?) -> boolean. Exported for tests
 // and for the agent-candidate path (validateOne).
 //
-// The gate only knows the GTA family: when the job is not a GTA job
-// (title/topicTag say nothing about Grand Theft Auto) every candidate
-// passes — other niches are never false-rejected by a list that does
-// not know them. Inside the family:
+// The gate is niche-generic (Dec 3): when the job names no known
+// franchise, every candidate passes — other niches are never
+// false-rejected by a list that does not know them. When the job IS
+// niche-tagged, a titled candidate must carry a signal of the niche
+// (hasNicheSignal: the franchise name, or a setting/character token
+// such as Leonida / Miami for GTA VI) — a generic title ("bank heist
+// scene", "night street") is rejected even though it names no wrong
+// game, because it is not this video's media. A bare plan URL with
+// no title cannot be judged and passes (the agent researched it for
+// the niche; rejecting it would kill the YouTube rung). Inside the
+// GTA family:
 //   - a title that names GTA 6 / VI is related (including "GTA 6 vs
 //     GTA 5" comparisons — they name the job's game);
 //   - a title that names another entry (San Andreas, GTA V/5, GTA
@@ -733,8 +759,8 @@ const WRONG_GAME_TITLE_PATTERNS = [
 function isRelatedClipCandidate(candidate, job) {
   const title = String(candidate?.title || '').trim();
   if (!title) return true;
-  const jobText = `${job?.title || ''} ${job?.topicTag || ''}`;
-  if (!/gta|grand theft auto/i.test(jobText)) return true;
+  const niche = job?.niche || deriveNicheAnchors(job);
+  if (!niche) return true;
   const lower = title.toLowerCase();
   if (/\bgta\s*(6|vi)\b/.test(lower) || /\bgrand theft auto\s*(6|vi)\b/.test(lower)) return true;
   if (/\bvice city\b/.test(lower) && /\b2002\b/.test(lower)) return false;
@@ -742,11 +768,17 @@ function isRelatedClipCandidate(candidate, job) {
   // video titled "Tomb Raider gameplay" has no GTA-family token, so
   // the patterns below cannot see it). When the job names a known
   // franchise, a title naming a different one is dropped.
-  const jobFranchise = detectFranchise(jobText);
+  const jobFranchise = niche.franchise;
   if (jobFranchise) {
     const signalFranchise = franchiseInSignal(lower);
     if (signalFranchise && signalFranchise !== jobFranchise) return false;
   }
+  // Strict niche rule (Dec 3): a titled candidate that carries no
+  // signal of the job's niche is not this video's media — a generic
+  // title ("bank heist scene") is rejected even though it names no
+  // wrong game. Setting-named B-roll ("Miami beach aerial 4K")
+  // passes via the setting tokens.
+  if (!hasNicheSignal(title, niche)) return false;
   return !WRONG_GAME_TITLE_PATTERNS.some((re) => re.test(lower));
 }
 
@@ -756,10 +788,16 @@ function isRelatedClipCandidate(candidate, job) {
 // relatedness check (the clip lane has both since a67d0fc). The gate
 // runs on the signals actually in hand for an image — source URL,
 // page title / alt text where the engine or the agent supplies one,
-// filename — never a fresh fetch. Where no signal exists, pass (do
-// not hard-reject on no evidence); where the signal names a different
-// game entry than the job's, reject. Pure: ({url,title,alt}, job)
-// -> boolean. Exported for tests and the agent-candidate path.
+// filename — never a fresh fetch. Where no signal exists at all,
+// pass (do not hard-reject on no evidence); where a signal exists
+// and the job is niche-tagged, it must carry a niche signal
+// (Dec 3 strict rule — a movie still or stock-agency photo with no
+// GTA token is not GTA VI media, even though it names no wrong
+// game); where the signal names a different game entry than the
+// job's, reject. Pure: ({url,title,alt}, job) -> boolean. Exported
+// for tests and the agent-candidate path. The media stage threads a
+// precomputed niche on job.niche (derived from the job + the plan's
+// queries); without it the gate derives the niche from the job text.
 const BLOCKED_IMAGE_URLS = [
   // Dec 1 offender: GTA V key art (Trevor, the blonde woman, the
   // dog) that filled 21/38 shots of the GTA VI video. Exact URL,
@@ -892,6 +930,71 @@ function franchiseInSignal(signal) {
   }
   return '';
 }
+
+// Niche anchors (Dec 3 2026, user order: strictly niche media in
+// niche videos — a GTA VI video must show GTA VI media, not generic
+// scene stock). A job is niche-tagged when its title / topicTag /
+// channel niche / shot queries name a known franchise. The anchor
+// set is the franchise's own names plus, for GTA, its setting and
+// characters (Leonida, Vice City, Lucia, Jason, Miami, Florida, the
+// Everglades / Grassrivers — Vice City IS Miami, Leonida IS Florida,
+// and the in-game Grassrivers ARE the Everglades, so real-world
+// location B-roll of those places is niche-relevant, while a random
+// neon street is not). The mechanism is generic: any franchise in
+// detectFranchise yields anchors from its own name tokens; only GTA
+// carries extra setting/character tokens today because it is the
+// only franchise with production media data. Jobs with no franchise
+// get null and keep the old behaviour (no positive requirement).
+// Pure: (job, extraText) -> null | { franchise, label, extraAnchors }.
+// extraText is extra job text to scan (the plan's shot queries, the
+// narration) — a GTA VI video whose title never says "GTA" (VE023:
+// "Can You Rob a Bank Without Getting Caught?", topicTag "BANK
+// HEIST") is still tagged by its own queries.
+const NICHE_SETTING_TOKENS = {
+  gta: ['leonida', 'vice city', 'lucia', 'jason', 'miami', 'florida', 'everglades', 'grassrivers'],
+};
+function nicheLabelFor(franchise, text) {
+  const raw = String(text || '');
+  if (franchise === 'gta') {
+    if (gameToken('gta[-_ ]?(6|vi)').test(raw) || gameToken('grand[-_ ]theft[-_ ]auto[-_ ]?(6|vi)').test(raw)) return 'GTA VI';
+    if (gameToken('gta[-_ ]?(5|v)').test(raw) || gameToken('grand[-_ ]theft[-_ ]auto[-_ ]?(5|v)').test(raw)) return 'GTA V';
+    return 'GTA';
+  }
+  return String(franchise || '').split('-').map((w) => (w ? w[0].toUpperCase() + w.slice(1) : w)).join(' ');
+}
+function deriveNicheAnchors(job, extraText = '') {
+  const jobText = [job?.title, job?.topicTag, job?.channel?.niche, job?.channel?.name, extraText]
+    .filter(Boolean).join(' ');
+  const franchise = detectFranchise(jobText);
+  if (!franchise) return null;
+  return {
+    franchise,
+    label: nicheLabelFor(franchise, jobText),
+    extraAnchors: NICHE_SETTING_TOKENS[franchise] || [],
+  };
+}
+// Does a text carry a signal of the job's niche: the franchise name
+// itself (any entry — entry discrimination stays with the
+// WRONG_GAME / cross-franchise layers) or a setting/character token.
+// Pure: (text, niche) -> boolean.
+function hasNicheSignal(text, niche) {
+  if (!niche) return false;
+  const signal = String(text || '');
+  if (!signal.trim()) return false;
+  if (franchiseInSignal(signal) === niche.franchise) return true;
+  const lower = signal.toLowerCase();
+  return (niche.extraAnchors || []).some((a) => gameToken(String(a).replace(/\s+/g, '[-_ ]')).test(lower));
+}
+// Anchor a shot query to the niche: a query that already names the
+// niche (or its setting/characters) is untouched; a scene-only query
+// gets the niche label prepended ("GTA VI empty quiet street night
+// neon sign glow"). Idempotent. Pure: (query, niche) -> query.
+function anchorQuery(query, niche) {
+  const q = String(query || '').trim();
+  if (!q || !niche) return q;
+  if (hasNicheSignal(q, niche)) return q;
+  return `${niche.label} ${q}`;
+}
 function normalizeImageUrl(url) {
   const raw = String(url || '').trim();
   if (!raw) return '';
@@ -905,8 +1008,8 @@ function isRelatedImageCandidate(candidate, job) {
   const signal = `${url} ${candidate?.title || ''} ${candidate?.alt || ''}`.trim();
   if (!signal) return true;
   if (BLOCKED_IMAGE_URLS.includes(normalizeImageUrl(url))) return false;
-  const jobText = `${job?.title || ''} ${job?.topicTag || ''}`;
-  if (!/gta|grand theft auto/i.test(jobText)) return true;
+  const niche = job?.niche || deriveNicheAnchors(job);
+  if (!niche) return true;
   const lower = signal.toLowerCase();
   // Dec 1 fix: the positive check uses gameToken too — "gta_vi" in a
   // filename must still read as GTA VI, not fall through to the
@@ -915,14 +1018,18 @@ function isRelatedImageCandidate(candidate, job) {
   if (gameToken('vice[-_ ]city').test(lower) && /(?:^|[^0-9])2002(?![0-9])/.test(lower)) return false;
   // Cross-franchise check (5-min GTA VI test, shot 30): a still whose
   // own signals name a DIFFERENT franchise than the job's is rejected
-  // — the GTA-family patterns above cannot see it. A job with no known
-  // franchise passes everything; a signal with no franchise passes
-  // (same no-signal rule as before).
-  const jobFranchise = detectFranchise(jobText);
+  // — the GTA-family patterns above cannot see it.
+  const jobFranchise = niche.franchise;
   if (jobFranchise) {
     const signalFranchise = franchiseInSignal(lower);
     if (signalFranchise && signalFranchise !== jobFranchise) return false;
   }
+  // Strict niche rule (Dec 3): a still whose own signals carry no
+  // niche signal is generic stock, not this video's media — VE023
+  // shipped TMDB movie stills and stock-agency photos on exactly
+  // this hole. Setting-named B-roll (a Miami beach sunrise for a
+  // GTA VI video) passes via the setting tokens.
+  if (!hasNicheSignal(signal, niche)) return false;
   return !WRONG_GAME_IMAGE_PATTERNS.some((re) => re.test(lower));
 }
 
@@ -1113,13 +1220,14 @@ async function ensureNodeModules(templateDir, projectDir, signal) {
 //     source page (the agent's tool; never the download itself).
 //   image-search CLI — stills only (JSON: URL + source page +
 //     description); curl downloads the pick; magic bytes verify.
-//   yt-dlp — direct URLs only: Wikimedia Commons file pages first
-//     (plain yt-dlp), YouTube second (direct URLs from the agent's
-//     media plan, CC/free-stock, max 720p, ONE attempt each).
+//   yt-dlp — direct URLs only: YouTube first (direct URLs from the
+//     plan's per-shot sourceUrl + the agent's media plan,
+//     CC/free-stock, max 720p, ONE attempt each), Wikimedia Commons
+//     file pages second (plain yt-dlp).
 //   ffprobe — verify every clip (video stream, sensible duration,
 //     real file size, frames present).
 //   ffmpeg — trim every clip to 8-12s, 1920x1080, 30fps, muted.
-// Order: Commons first, YouTube second and sparingly, Pexels last
+// Order: YouTube first, Commons second, Pexels last
 // (no API key exists on this VM, so the rung is skipped with one log
 // line; a hard block ends that source for the build). One 429 = STOP
 // that source for the build, do not retry; the verdict is per-day,
@@ -1136,12 +1244,14 @@ async function ensureNodeModules(templateDir, projectDir, signal) {
 // graphics-as-scene (never). The "Muse as brain" is the driver
 // process itself: it searches Commons directly (Commons API, not a
 // search engine), runs the image-search CLI, and takes YouTube URLs
-// only from the agent-researched media plan
-// (work/<jobId>/media-plan.json) — YouTube is never searched from code.
-// Per-shot fallback ladder: checkpoint -> Commons clip -> YouTube
-// direct (plan) -> image-search still -> Pass 2 (simplified query) ->
-// closest verified reuse (least-used, disclosed, never a graphic).
-// A shot with no verified asset anywhere in the job fails loudly.
+// only from the plan's per-shot sourceUrl and the agent-researched
+// media plan (work/<jobId>/media-plan.json) — YouTube is never
+// searched from code.
+// Per-shot fallback ladder: checkpoint -> YouTube direct (per-shot
+// sourceUrl, then plan) -> Commons clip -> image-search still ->
+// Pass 2 (simplified query) -> closest verified reuse (least-used,
+// disclosed, never a graphic). A shot with no verified asset anywhere
+// in the job fails loudly.
 
 const IMAGE_SEARCH_BIN = '/opt/hatch/bin/image-search';
 const CURL_BIN = 'curl';
@@ -1332,12 +1442,12 @@ async function verifyClipFile(filePath, minDur) {
   return { ok: true, duration, frames, width: Number(probe.width) || 0, height: Number(probe.height) || 0 };
 }
 
-// Rung 1 — Wikimedia Commons clip for one shot. Up to 3 related
+// Rung 2 — Wikimedia Commons clip for one shot. Up to 3 related
 // candidates, first verified trim wins. Returns { path, source,
 // videoId, title } or null.
 async function fetchCommonsClipPdf(query, destPath, rawStem, clipDur, ctx) {
   const { signal, job, topicTag, usedMediaUrls } = ctx;
-  const jobForGate = { title: job?.title || '', topicTag: topicTag || '' };
+  const jobForGate = { title: job?.title || '', topicTag: topicTag || '', niche: job?.niche };
   const searchRelated = async (q) => {
     let videos;
     try {
@@ -1416,13 +1526,15 @@ async function fetchCommonsClipPdf(query, destPath, rawStem, clipDur, ctx) {
   return null;
 }
 
-// Rung 2 — YouTube, direct URLs only, from the agent's media plan.
+// Rung 1 — YouTube, direct URLs only, from the shot's sourceUrl
+// and the agent's media plan.
 // One section per URL (start 10s), ffprobe after, first verified trim
 // wins. A 429 / bot-check pauses YouTube until the cool-down
 // expires (the resolver re-opens it in pass 2). Plan entries
 // are strings or { url, title } (title is relatedness-gated first).
-// The caller passes per-shot URLs first, then the global fallback
-// list — up to 6 are tried (3 per-shot + 3 global), deduped. The old
+// The caller passes the shot's sourceUrl first, then the media
+// plan's per-shot URLs, then the global fallback list — up to 6 are
+// tried (3 per-shot + 3 global), deduped. The old
 // slice(0, 3) silently cut the global list off: in the 5-min test
 // every shot's list was 3 rotations of the same 14 IDs, so the global
 // fallback never ran for any shot.
@@ -1447,7 +1559,7 @@ async function fetchYoutubeDirectClipPdf(urls, destPath, rawStem, clipDur, ctx) 
     list.push(entry);
     if (list.length >= 6) break;
   }
-  const jobForGate = { title: ctx.job?.title || '', topicTag: ctx.topicTag || '' };
+  const jobForGate = { title: ctx.job?.title || '', topicTag: ctx.topicTag || '', niche: ctx.job?.niche };
   for (let k = 0; k < list.length; k += 1) {
     const entry = list[k];
     const url = String(typeof entry === 'string' ? entry : entry?.url || '').trim();
@@ -1574,13 +1686,13 @@ async function fetchStillPdf(query, destStem, ctx) {
 
 // The media plan (agent research): work/<jobId>/media-plan.json, or
 // overrides.mediaPlan. YouTube is NEVER searched from code — its
-// direct URLs come only from here, researched by the agent with
-// browser.search. Shape:
+// direct URLs come only from here and from the plan's per-shot
+// sourceUrl, researched by the agent with browser.search. Shape:
 //   { "youtube": { "<shotIndex>": ["https://www.youtube.com/watch?v=...", ...] },
 //     "youtubeUrls": ["..."],            // global fallback list, any shot
 //     "commons":  { "<shotIndex>": ["https://commons.wikimedia.org/wiki/File:....", ...] } }
-// A missing plan is fine — the YouTube rung is skipped and the film
-// is built Commons-first + stills.
+// A missing plan is fine — the YouTube rung falls back to the shots'
+// own sourceUrl fields, and is skipped only when those are empty too.
 function loadMediaPlan(workDir, overrides = {}) {
   if (overrides && typeof overrides.mediaPlan === 'object' && overrides.mediaPlan) {
     return normalizeMediaPlan(overrides.mediaPlan);
@@ -1639,8 +1751,8 @@ function ensureVideoPlannedStillsMove(shots, mediaResults) {
 // --- PDF media resolution (replaces the old lanes) ----------------------
 // Sequential, one shot at a time (PDF discipline — low volume by
 // design, no parallel lanes, no egress pool). Per shot:
-//   checkpoint -> Commons clip -> YouTube direct (media plan) ->
-//   image-search still. Pass 2 re-runs still-missed shots once with a
+//   checkpoint -> YouTube direct (per-shot sourceUrl, then plan) ->
+//   Commons clip -> image-search still. Pass 2 re-runs still-missed shots once with a
 // simplified query. Last resort is the closest verified reuse
 // (least-used, disclosed in the manifest and the report — never a
 // graphic). A job with zero verified assets anywhere fails loudly.
@@ -1659,6 +1771,15 @@ async function resolveDocumentaryMedia({
   const mediaStartedAtMs = Date.now();
   const mediaCheckpoints = savedCheckpoints ? { ...savedCheckpoints } : {};
   const mediaPlan = loadMediaPlan(workDir, overrides);
+  // Niche for the whole media stage (Dec 3 strict rule): derived
+  // once from the job + the plan's own queries — a GTA VI video
+  // whose title never says "GTA" (VE023: "Can You Rob a Bank
+  // Without Getting Caught?", topicTag "BANK HEIST") is still tagged
+  // by its queries. Threaded to the gates via job.niche (the gates
+  // read job.niche first, else derive it from the job text).
+  const niche = deriveNicheAnchors(job, shots.map((s) => s.query).join(' '));
+  const jobWithNiche = niche ? { ...job, niche } : job;
+  if (niche) log.info(`[documentary] PDF media niche: ${niche.franchise} (anchor "${niche.label}") — stills and clips must carry a niche signal`);
   // A 429 / bot-check pauses a source until the cool-down expires
   // (budgets.sourceCooldownMs), it does not kill it for the build:
   // the 5-min GTA VI test stopped YouTube at shot 4 and 11 planned
@@ -1688,12 +1809,12 @@ async function resolveDocumentaryMedia({
 
   // Beat-first plan (PDF §1): one search need per beat/shot, written
   // BEFORE any search — the shopping list the whole stage works from.
-  log.info(`[documentary] PDF media plan: ${shots.length} shot(s), Commons first, YouTube direct (plan) second, image-search stills third; one 429 stops a source for the build`);
+  log.info(`[documentary] PDF media plan: ${shots.length} shot(s), YouTube direct first (per-shot sourceUrl, then plan), Commons second, image-search stills third; one 429 stops a source for the build`);
   for (let i = 0; i < shots.length; i += 1) {
     log.info(`[documentary] PDF need ${i + 1}/${shots.length} (${shots[i].beat}): "${shots[i].query}"`);
   }
-  if (!mediaPlan.youtubeUrls.length && ![...mediaPlan.youtubeByShot.values()].some((l) => l.length)) {
-    log.info('[documentary] No media plan with YouTube URLs found (work/<jobId>/media-plan.json) — the YouTube rung is skipped; the film is built Commons-first + stills');
+  if (!mediaPlan.youtubeUrls.length && ![...mediaPlan.youtubeByShot.values()].some((l) => l.length) && !shots.some((s) => String(s.sourceUrl || '').trim())) {
+    log.info('[documentary] No media plan with YouTube URLs and no per-shot sourceUrl found — the YouTube rung is skipped; the film is built from Commons clips + stills');
   }
 
   const writeMediaCheckpoint = () => {
@@ -1707,7 +1828,7 @@ async function resolveDocumentaryMedia({
   };
 
   const ctx = {
-    signal, pythonBin, job, topicTag, projectDir, workDir,
+    signal, pythonBin, job: jobWithNiche, topicTag, projectDir, workDir,
     renderWidth, renderHeight, budgets, overrides,
     stoppedUntil, usedVideoIds, usedMediaUrls, imageRegistry,
   };
@@ -1745,33 +1866,18 @@ async function resolveDocumentaryMedia({
     log.info(`[documentary] Shot ${i + 1}/${shots.length} (${shot.beat}, pass ${pass}): "${query}"`);
     onProgress(pct(), `[documentary] Fetching media for shot ${i + 1}/${shots.length}: ${shot.query.slice(0, 60)}`, true);
 
-    // Rung 1 — Wikimedia Commons (direct URLs, plain yt-dlp).
-    if (!isPdfSourcePaused(stoppedUntil, 'wikimedia')) {
-      if (stoppedUntil.has('wikimedia')) {
-        stoppedUntil.delete('wikimedia');
-        log.info('[documentary] Wikimedia re-opened after the cool-down — retrying the rung');
-      }
-      try {
-        const commonsFn = overrides.commonsClipFn || fetchCommonsClipPdf;
-        const fetched = await commonsFn(query, clipFile, rawStem, clipDur, ctx);
-        if (fetched) return { assetType: 'video', assetPath: `footage/shot-${i + 1}.mp4`, source: fetched.source, videoId: fetched.videoId || '' };
-      } catch (error) {
-        if (error?.pdfSourceStopped === 'wikimedia') {
-          stoppedUntil.set('wikimedia', Date.now() + budgets.sourceCooldownMs);
-          log.info(`[documentary] Wikimedia PAUSED for this build (one 429 = pause ${Math.round(budgets.sourceCooldownMs / 1000)}s) — remaining shots skip Commons until the cool-down expires`);
-        } else {
-          log.info(`[documentary] Commons clip failed for shot ${i + 1}: ${error.message}`);
-        }
-      }
-    }
-    // Rung 2 — YouTube direct URLs from the agent's media plan.
-    // Never searched from code (PDF §3).
+    // Rung 1 — YouTube direct URLs: the shot's own sourceUrl first
+    // (the plan's per-shot clip URL, official trailer/source first),
+    // then the media plan's per-shot list, then the global fallback.
+    // Never searched from code (PDF §3). A non-YouTube sourceUrl is
+    // not a clip URL for this rung and is skipped here.
     if (!isPdfSourcePaused(stoppedUntil, 'youtube')) {
       if (stoppedUntil.has('youtube')) {
         stoppedUntil.delete('youtube');
         log.info('[documentary] YouTube re-opened after the cool-down — retrying the rung');
       }
       const planUrls = [
+        ...(normalizeYoutubeVideoId(shot.sourceUrl || '') ? [String(shot.sourceUrl).trim()] : []),
         ...(mediaPlan.youtubeByShot.get(String(i)) || []),
         ...mediaPlan.youtubeUrls,
       ];
@@ -1787,6 +1893,25 @@ async function resolveDocumentaryMedia({
           } else {
             log.info(`[documentary] YouTube direct clip failed for shot ${i + 1}: ${error.message}`);
           }
+        }
+      }
+    }
+    // Rung 2 — Wikimedia Commons (direct URLs, plain yt-dlp).
+    if (!isPdfSourcePaused(stoppedUntil, 'wikimedia')) {
+      if (stoppedUntil.has('wikimedia')) {
+        stoppedUntil.delete('wikimedia');
+        log.info('[documentary] Wikimedia re-opened after the cool-down — retrying the rung');
+      }
+      try {
+        const commonsFn = overrides.commonsClipFn || fetchCommonsClipPdf;
+        const fetched = await commonsFn(query, clipFile, rawStem, clipDur, ctx);
+        if (fetched) return { assetType: 'video', assetPath: `footage/shot-${i + 1}.mp4`, source: fetched.source, videoId: fetched.videoId || '' };
+      } catch (error) {
+        if (error?.pdfSourceStopped === 'wikimedia') {
+          stoppedUntil.set('wikimedia', Date.now() + budgets.sourceCooldownMs);
+          log.info(`[documentary] Wikimedia PAUSED for this build (one 429 = pause ${Math.round(budgets.sourceCooldownMs / 1000)}s) — remaining shots skip Commons until the cool-down expires`);
+        } else {
+          log.info(`[documentary] Commons clip failed for shot ${i + 1}: ${error.message}`);
         }
       }
     }
@@ -1814,7 +1939,7 @@ async function resolveDocumentaryMedia({
           const candidate = { assetType: cachedShot.assetType, assetPath: cachedShot.assetPath, source: cachedShot.source || 'checkpoint', videoId: cachedShot.videoId || '' };
           let ok = true;
           if (candidate.assetType === 'image') {
-            if (candidate.source !== 'checkpoint' && !isRelatedImageCandidate({ url: candidate.source }, job)) {
+            if (candidate.source !== 'checkpoint' && !isRelatedImageCandidate({ url: candidate.source }, jobWithNiche)) {
               log.info(`[documentary] Shot ${i + 1}/${shots.length} checkpoint image rejected by the relatedness gate — re-fetching for a distinct image`);
               ok = false;
             } else if (!registerImageAsset(candidate, projectDir, imageRegistry)) {
@@ -1835,11 +1960,11 @@ async function resolveDocumentaryMedia({
     if (asset) {
       acceptAsset(i, asset);
     } else {
-      mediaMisses.push({ shotIndex: i, cause: 'ladder missed (Commons, YouTube plan, still)' });
+      mediaMisses.push({ shotIndex: i, cause: 'ladder missed (YouTube plan, Commons, still)' });
       reportUpsert({
         shot: i + 1, beat: shot.beat, query: shot.query,
         assetType: '', assetPath: '', source: '',
-        reused: false, reusedFromShot: null, missed: true, cause: 'ladder missed (Commons, YouTube plan, still)',
+        reused: false, reusedFromShot: null, missed: true, cause: 'ladder missed (YouTube plan, Commons, still)',
       });
     }
   }
@@ -2555,7 +2680,7 @@ async function render(job, scriptText, workDir, options = {}) {
   }
   writeStageCheckpoint(checkpointPath, inputDigest, { shotsPlan: { count: plan.shots.length, topicTag: plan.topicTag || '' } });
 
-  const normalizedShots = normalizeShots(plan.shots, totalFrames, { title: job.title || 'Documentary' });
+  const normalizedShots = normalizeShots(plan.shots, totalFrames, { title: job.title || 'Documentary', topicTag: plan.topicTag || '', channel: job.channel || {} });
   let savedMediaCheckpoint = null;
   try {
     const parsedMedia = JSON.parse(fs.readFileSync(mediaCheckpointPath, 'utf8'));
@@ -2824,6 +2949,9 @@ module.exports = {
   isRelatedImageCandidate,
   detectFranchise,
   franchiseInSignal,
+  deriveNicheAnchors,
+  hasNicheSignal,
+  anchorQuery,
   isPdfSourcePaused,
   ensureVideoPlannedStillsMove,
   CLOSING_STILL_MOTION,
