@@ -826,8 +826,8 @@ async function startCommand(args) {
   };
 
   let lastDriveCredentialSync = 0;
-  const syncDriveCredentialsFromCms = async () => {
-    if (Date.now() - lastDriveCredentialSync < 10 * 60 * 1000) return;
+  const syncDriveCredentialsFromCms = async ({ force = false } = {}) => {
+    if (!force && Date.now() - lastDriveCredentialSync < 10 * 60 * 1000) return;
     try {
       const localExisting = driveClient.loadSavedDriveConfig();
       const res = await client.driveCredentials();
@@ -858,10 +858,14 @@ async function startCommand(args) {
   let driveScan = null;
   let driveCandidate = null;
   const discoverDriveCandidate = async () => {
-    const savedDrive = driveClient.loadSavedDriveConfig();
+    let savedDrive = driveClient.loadSavedDriveConfig();
+    if (!savedDrive.clientId || !savedDrive.refreshToken) {
+      await syncDriveCredentialsFromCms({ force: true }).catch(() => {});
+      savedDrive = driveClient.loadSavedDriveConfig();
+    }
     const creds = (savedDrive.clientId && savedDrive.clientSecret && savedDrive.refreshToken)
       ? savedDrive
-      : await driveClient.resolveDriveCredentials({ cmsClient: null }).catch(() => null);
+      : await driveClient.resolveDriveCredentials({ cmsClient: client }).catch(() => null);
     const rootId = driveClient.extractDriveId(args['root-folder'] || creds?.rootFolderId || '');
     if (!creds?.clientId || !creds?.refreshToken || !rootId) return false;
     const drive = driveClient.createDriveClient(creds);
