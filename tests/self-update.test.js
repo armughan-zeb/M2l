@@ -15,7 +15,7 @@ const os = require('node:os');
 const path = require('node:path');
 const { test } = require('node:test');
 
-const { selfUpdateRepo, readGitMeta, applyRemoteRepoUpdate, createRepoUpdateCoordinator } = require('../lib/selfUpdate');
+const { selfUpdateRepo, readGitMeta, applyRemoteRepoUpdate, checkRemoteAhead, createRepoUpdateCoordinator } = require('../lib/selfUpdate');
 
 const BRANCH = 'fix/media-round14';
 
@@ -269,4 +269,37 @@ test('CMS pull fetches the requested branch from a local Git bundle and repeats 
   assert.equal(applied.status, 'updated', applied.message);
   assert.equal(applied.commit, sha);
   assert.equal((await pull()).status, 'up_to_date');
+});
+
+
+test('continuous idle auto-update skips when busy and applies once idle when origin advances', async (t) => {
+  delete process.env.MUSE_AUTO_UPDATE;
+  const { root, origin } = makeOrigin(t);
+  const work = cloneWork(origin, root);
+  const sha = commitIn(origin, 'auto.txt', 'auto-content\n', 'continuous idle push');
+
+  let busy = true;
+  let restarted = 0;
+  const coordinator = createRepoUpdateCoordinator({
+    repoRoot: work,
+    client: { async updateStatus() { return { ok: true }; } },
+    isBusy: () => busy,
+    onRestart: () => { restarted += 1; }
+  });
+  await coordinator.refreshMeta();
+
+  const whileBusy = await coordinator.checkAndApplyAutoUpdate({ branch: BRANCH, force: true });
+  assert.equal(whileBusy.checked, false);
+  assert.equal(restarted, 0);
+
+  busy = false;
+  const ahead = await checkRemoteAhead({ repoRoot: work, branch: BRANCH });
+  assert.equal(ahead.ahead, true);
+  assert.equal(ahead.aheadCount, 1);
+
+  const applied = await coordinator.checkAndApplyAutoUpdate({ branch: BRANCH, force: true });
+  assert.equal(applied.restarting, true);
+  assert.equal(restarted, 1);
+  assert.equal(applied.commit, sha);
+  assert.equal(fs.readFileSync(path.join(work, 'auto.txt'), 'utf8'), 'auto-content\n');
 });

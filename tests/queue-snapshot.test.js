@@ -142,3 +142,21 @@ test('syncQueueToCms with an empty snapshot returns zero counts', async () => {
   assert.deepEqual(await syncQueueToCms(client, { active: null, jobs: [] }), { synced: 0, failed: 0 });
   assert.deepEqual(await syncQueueToCms(null, null), { synced: 0, failed: 0 });
 });
+
+test('buildChannelSummaries excludes terminal and local scratch folders from queued counts', (t) => {
+  const { buildChannelSummaries } = require('../lib/queueSnapshot');
+  const summaries = buildChannelSummaries([
+    { jobId: 'r_active', title: 'Live', channel: 'VI Explainers', stage: 'video', progress: 40 },
+    { jobId: 'r_done', title: 'Done', channel: 'VI Explainers', stage: 'video', progress: 100 },
+    { jobId: 'r_fail', title: 'Failed', channel: 'VI Explainers', stage: 'failed', progress: 20 },
+    { jobId: 'local_dev_scratch', title: 'Scratch', channel: 'VI Explainers', stage: 'script', progress: 5 },
+    { jobId: 'r_real_wait', title: 'Queued', channel: 'VI Explainers', stage: 'script', progress: 0 }
+  ], 'r_active');
+  assert.deepEqual(summaries, [{
+    name: 'VI Explainers',
+    queued: 1,
+    processing: 1,
+    processingJobId: 'r_active',
+    processingTitle: 'Live'
+  }]);
+});

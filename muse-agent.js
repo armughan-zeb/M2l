@@ -47,7 +47,7 @@ applyEarlyWorkerDir();
 
 const config = require('./lib/config');
 const log = require('./lib/log');
-const { createClient, publicStatus } = require('./lib/cms');
+const { createClient, publicStatus, resetCmsBreaker } = require('./lib/cms');
 const jobRunner = require('./lib/jobRunner');
 const { sleep } = require('./lib/sleep');
 const { retryDelayMs, cmsRetryOptions } = require('./lib/cmsRetry');
@@ -807,8 +807,13 @@ async function startCommand(args) {
   let lastActiveState = null;
   let inactiveWarnTick = 0;
   let timer = null;
+  let watchdogTimer = null;
   let cmsWasOffline = false;
   let pollRetryWake = null;
+  let lastPollAttemptAt = Date.now();
+  let lastPollSuccessAt = Date.now();
+  let pendingResumeClaimsReqId = '';
+  let pollFailures = 0;
   // Expedited CMS re-probe while offline (Dec 3, 2026): one timer only,
   // so a recovered CMS is noticed within seconds, not on the next 20s
   // heartbeat tick.
@@ -1059,6 +1064,16 @@ async function startCommand(args) {
       if (response.updateRequest) {
         repoUpdater.queue(response.updateRequest).catch(error => log.warn('Update acknowledgement failed: ' + error.message));
       }
+      if (response.resumeClaimsRequest?.id) {
+        pendingResumeClaimsReqId = String(response.resumeClaimsRequest.id);
+        resetCmsBreaker();
+        pollFailures = 0;
+        log.info(`CMS requested resume-claims (${pendingResumeClaimsReqId}); waking poll loop`);
+        pollRetryWake?.abort();
+      } else if (pollFailures > 0 || (!current && !config.readActiveJob() && (Date.now() - lastPollAttemptAt) > 35_000)) {
+        resetCmsBreaker();
+        pollRetryWake?.abort();
+      }
       schedulePostHeartbeatSync(response, active, jobId);
       if (response.active === false) {
         if (lastActiveState !== false || inactiveWarnTick % 15 === 0) {
@@ -1105,6 +1120,8 @@ async function startCommand(args) {
     if (stopping) return;
     stopping = true;
     clearInterval(timer);
+    clearInterval(watchdogTimer);
+    if (offlineProbeTimer) clearTimeout(offlineProbeTimer);
     abort.abort();
     stopInbox?.();
     if (current?.jobId) {
@@ -1140,6 +1157,36 @@ async function startCommand(args) {
   log.info(`Muse worker ${VERSION} starting for "${saved.agentName || 'Muse agent'}" at ${config.cmsUrl(saved)}`);
   timer = setInterval(() => { heartbeat(); }, heartbeatMs);
   timer.unref?.();
+  // Continuous CMS connection & poll watchdog: detects recovered CMS connections
+  // immediately and restarts if an idle poll loop wedges >120s.
+  const WATCHDOG_MS = Math.max(5000, Number(process.env.MUSE_WATCHDOG_MS) || 10000);
+  const IDLE_STALL_RESTART_MS = Math.max(60000, Number(process.env.MUSE_IDLE_STALL_RESTART_MS) || 120000);
+  watchdogTimer = setInterval(async () => {
+    if (stopping || once) return;
+    const isIdle = !current && !config.readActiveJob();
+    const pollAgeMs = Date.now() - Math.max(lastPollAttemptAt, lastPollSuccessAt);
+    if (cmsWasOffline || (isIdle && pollAgeMs > 30_000)) {
+      const probe = typeof client.probeHealth === 'function'
+        ? await client.probeHealth().catch(() => ({ ok: false }))
+        : { ok: false };
+      if (probe.ok) {
+        if (cmsWasOffline) {
+          log.info('[watchdog] CMS connection detected online; waking heartbeat & poll loop');
+          cmsWasOffline = false;
+          pollFailures = 0;
+          requestImmediateHeartbeat();
+          pollRetryWake?.abort();
+        } else if (isIdle && pollAgeMs > IDLE_STALL_RESTART_MS) {
+          log.warn(`[watchdog] Idle poll loop stalled for ${Math.round(pollAgeMs / 1000)}s while CMS is reachable; restarting cleanly to resume claims`);
+          shutdown();
+          restartRequested = true;
+        } else if (isIdle && pollAgeMs > 30_000) {
+          pollRetryWake?.abort();
+        }
+      }
+    }
+  }, WATCHDOG_MS);
+  watchdogTimer.unref?.();
   await heartbeat();
   if (fatal) {
     shutdown();
@@ -1147,8 +1194,18 @@ async function startCommand(args) {
   }
 
   try {
-    const update = await selfUpdateRepo({ repoRoot: __dirname, logger: log });
+    const update = await selfUpdateRepo({
+      repoRoot: __dirname,
+      branch: repoUpdater.getMeta().branch || 'main',
+      logger: log
+    });
     log.info(`[self-update] ${update.updated ? `updated (${(update.commits || []).join(', ')})` : `skipped: ${update.skipped}`}`);
+    if (update.updated && !once && process.env.MUSE_SELF_UPDATED_BOOT !== '1') {
+      process.env.MUSE_SELF_UPDATED_BOOT = '1';
+      log.info('[self-update] Restarting worker onto freshly pulled commits...');
+      shutdown();
+      return true;
+    }
   } catch (error) {
     log.warn('[self-update] skipped: ' + String((error && error.message) || error));
   }
@@ -1196,7 +1253,6 @@ async function startCommand(args) {
   // success, so a brief blip costs seconds and a hours-long outage
   // settles at one probe a minute instead of hammering a down CMS.
   const retryOptions = cmsRetryOptions();
-  let pollFailures = 0;
   let resumeFailures = 0;
 
   while (!stopping) {
@@ -1263,6 +1319,13 @@ async function startCommand(args) {
     if (repoUpdater) {
       await repoUpdater.flushPending();
       if (stopping || abort.signal.aborted) break;
+      if (!once) {
+        await repoUpdater.checkAndApplyAutoUpdate({
+          branch: repoUpdater.getMeta().branch || 'main',
+          minIntervalMs: Math.max(60_000, Number(process.env.MUSE_AUTO_UPDATE_INTERVAL_MS) || 5 * 60 * 1000)
+        }).catch(() => {});
+        if (stopping || abort.signal.aborted) break;
+      }
     }
 
     if (!await refreshInboxHealth()) {
@@ -1271,9 +1334,13 @@ async function startCommand(args) {
       continue;
     }
     if (abort.signal.aborted) break;
+    lastPollAttemptAt = Date.now();
     let claim;
     try {
-      claim = await client.nextJob({ recoverClaim: true });
+      const ackReqId = pendingResumeClaimsReqId;
+      claim = await client.nextJob({ recoverClaim: true, resumeClaimsRequestId: ackReqId });
+      if (ackReqId && pendingResumeClaimsReqId === ackReqId) pendingResumeClaimsReqId = '';
+      lastPollSuccessAt = Date.now();
       pollFailures = 0;
     } catch (error) {
       if (error.status === 401) {
