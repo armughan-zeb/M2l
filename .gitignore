@@ -1,0 +1,60 @@
+# Dependencies
+node_modules/
+.pnp
+.pnp.js
+
+# Testing and cache
+.cache/
+cache/
+!scriptit/src/cache/
+scriptit/src/cache/*
+!scriptit/src/cache/cache.js
+.pytest_cache/
+__pycache__/
+*.py[cod]
+*$py.class
+.nyc_output/
+coverage/
+
+# Production output & runs
+output/
+artifacts/
+temp/
+logs/
+*.log
+
+# Linux Remotion render project (built artefacts; source is committed)
+remotion-linux/node_modules/
+remotion-linux/out/
+
+# Muse worker state (never commit: contains the worker bearer token)
+.muse-agent.json
+.muse-agent.json.*
+.muse-drive.json
+.muse-drive.json.*
+work/
+2d-stickman/node_modules/
+2d-stickman/data/voice_cache/
+2d-stickman/renders/*.mp4
+run/
+*.pid
+
+# Sensitive credentials & environment
+.env
+.env.local
+.env.*.local
+cookies.txt
+cookies.json
+test_cookies.txt
+test_cookies.json
+!cookies.example.json
+youtube-session-meta.json
+.vidzeo_*
+*.pem
+*.key
+
+# OS & Editor
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/

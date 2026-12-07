@@ -1,0 +1,975 @@
+'use strict';
+// PDF media pipeline tests (Dec 1 2026, user order): the media lane is
+// ONLY the pipeline in ~/workspace/user/files/media-retrieval-pipeline.pdf
+// (one_minute_documentary manual). Beat-first planning; tools are
+// browser.search (agent-side) + image-search CLI + yt-dlp direct URLs
+// (Commons first, YouTube second — PDF §5) + curl + ffprobe + ffmpeg trim.
+// Forbidden: ytsearch, impersonation, curl-cffi, engine walks, egress
+// pool, agent-recovery bridge, ledger, fuse, graphics-as-scene.
+const assert = require('node:assert/strict');
+const { test } = require('node:test');
+const fs = require('node:fs');
+const os = require('node:os');
+const path = require('node:path');
+const http = require('node:http');
+const { execFile } = require('node:child_process');
+const { promisify } = require('node:util');
+const execFileAsync = promisify(execFile);
+
+const documentary = require('../adapters/documentary');
+const ffmpeg = require('../lib/ffmpeg');
+
+const tmp = () => fs.mkdtempSync(path.join(os.tmpdir(), 'pdf-media-'));
+const shot = (i, query, beat = 'hook', dur = 8) => ({ beat, query, dur, index: i });
+
+function makeWork(dir) {
+  const projectDir = path.join(dir, 'documentary-project');
+  fs.mkdirSync(path.join(projectDir, 'public', 'footage'), { recursive: true });
+  fs.mkdirSync(path.join(projectDir, 'public', 'images'), { recursive: true });
+  fs.mkdirSync(path.join(projectDir, 'footage-raw'), { recursive: true });
+  return projectDir;
+}
+
+async function makeTestVideo(file, { duration = 12, width = 1280, height = 720 } = {}) {
+  await execFileAsync('ffmpeg', ['-y', '-v', 'error', '-f', 'lavfi',
+    '-i', `testsrc=duration=${duration}:size=${width}x${height}:rate=30`,
+    '-c:v', 'libx264', '-pix_fmt', 'yuv420p', '-an', file], { timeout: 120000 });
+}
+
+async function ffprobeJson(file) {
+  const { stdout } = await execFileAsync('ffprobe', ['-v', 'error',
+    '-show_entries', 'stream=codec_type,codec_name,width,height,r_frame_rate',
+    '-show_entries', 'format=duration', '-of', 'json', file], { timeout: 60000 });
+  return JSON.parse(stdout);
+}
+
+// A fake yt-dlp: records its argv as JSON lines, writes <stem>.mp4
+// for the -o value, exits 0. Used as `pythonBin`. When
+// FAKE_YTDLP_FIXTURE is set, the "download" is a copy of that file
+// (a real video, or the Leonida audio-only fixture) — downloadClipDirect
+// now probes the landed file for a video stream at download time, so
+// a zero-filled stub no longer counts as a landed clip.
+function writeFakeYtdlp(dir, { failWith429 = false } = {}) {
+  const script = path.join(dir, 'fake-ytdlp.cjs');
+  fs.writeFileSync(script, `#!/usr/bin/env node
+const fs = require('node:fs');
+const path = require('node:path');
+const args = process.argv.slice(2);
+fs.appendFileSync(process.env.FAKE_YTDLP_LOG, JSON.stringify(args) + '\\n');
+if (process.env.FAKE_YTDLP_STDERR) process.stderr.write(process.env.FAKE_YTDLP_STDERR);
+if (${failWith429 ? 'true' : 'false'}) process.exit(1);
+const oIdx = args.indexOf('-o');
+if (oIdx >= 0) {
+  const out = args[oIdx + 1].replace('%(ext)s', 'mp4');
+  fs.mkdirSync(path.dirname(out), { recursive: true });
+  if (process.env.FAKE_YTDLP_FIXTURE) {
+    fs.copyFileSync(process.env.FAKE_YTDLP_FIXTURE, out);
+  } else {
+    fs.writeFileSync(out, Buffer.alloc(20000, 0));
+  }
+}
+`);
+  fs.chmodSync(script, 0o755);
+  return script;
+}
+
+function readFakeLog(logPath) {
+  return fs.readFileSync(logPath, 'utf8').trim().split('\n').filter(Boolean).map((l) => JSON.parse(l));
+}
+
+test('PDF pipeline: deleted media-lane exports are gone, new PDF exports exist', () => {
+  const gone = [
+    'fetchYoutubeClip', 'searchYoutubeCandidates', 'fetchAgentMediaCandidates',
+    'fetchImageAsset', 'fetchWikimediaClip', 'fetchPexelsClip', 'makeGraphicFallback',
+    'selectHeroShots', 'clipAttemptShare', 'createMediaSemaphore', 'resetStallRecoveryState',
+    'mediaCacheLedger', 'searchBingImages', 'searchYandexImages', 'searchOpenverseImages',
+    'searchDuckDuckGoImages', 'MEDIA_AGENT_SCHEMA', 'CLIP_ATTEMPT_SHARE',
+    'GAMING_CLIP_ATTEMPT_SHARE', 'mediaPoolLiveness', 'waitForMediaPoolClaim',
+    'sliceExtensionFits', 'heroVerdictWaitMs', 'pickWikimediaVideo', 'searchWikimediaVideos',
+    'downloadAndTrimClipFile', 'downloadImageUrl', 'relaxedImageQueries',
+  ];
+  for (const name of gone) assert.equal(documentary[name], undefined, `${name} must be deleted`);
+  const present = [
+    'searchCommonsVideos', 'pickCommonsVideo', 'downloadClipDirect', 'verifyClipFile',
+    'fetchCommonsClipPdf', 'fetchYoutubeDirectClipPdf', 'searchStillsPdf', 'fetchStillPdf',
+    'loadMediaPlan', 'normalizeMediaPlan', 'simplifyQuery', 'resolveDocumentaryMedia',
+    'trimDownloadedClip', 'probeClipFrames', 'isRelatedClipCandidate',
+    'isRelatedImageCandidate', 'createImageRegistry', 'registerImageAsset',
+    'detectFranchise', 'franchiseInSignal', 'isPdfSourcePaused',
+    'deriveNicheAnchors', 'hasNicheSignal', 'anchorQuery',
+    'ensureVideoPlannedStillsMove',
+  ];
+  for (const name of present) assert.equal(typeof documentary[name], 'function', `${name} must exist`);
+});
+
+test('PDF pipeline: source forbids impersonation, ytsearch, engine walks, egress pool', () => {
+  const src = fs.readFileSync(path.join(__dirname, '..', 'adapters', 'documentary.js'), 'utf8');
+  assert.doesNotMatch(src, /ytsearch\d*:/, 'no yt-dlp search invocation');
+  assert.doesNotMatch(src, /['"]--impersonate['"]/, 'no --impersonate flag');
+  assert.doesNotMatch(src, /['"]--extractor-args['"]/, 'no --extractor-args flag');
+  assert.doesNotMatch(src, /MUSE_EGRESS_SEARCH_SLOTS/, 'no egress pool machinery');
+  assert.doesNotMatch(src, /fetchAgentMediaCandidates|mediaPoolLiveness|makeGraphicFallback|mediaCacheLedger|stallRecovery|stallWatchdog/, 'no agent-recovery / ledger / stall machinery');
+  assert.doesNotMatch(src, /require\(['"]\.\.\/lib\/mediaCacheLedger['"]\)/, 'no ledger require');
+});
+
+test('mediaBudgets: PDF timeouts only — no egress slots, no clip share', () => {
+  const b = documentary.mediaBudgets();
+  assert.equal(b.ytDownloadTimeoutMs, 150000);
+  assert.equal(b.ytSocketTimeoutSec, 15);
+  assert.ok(b.stillSearchTimeoutMs > 0);
+  assert.ok(b.commonsSearchTimeoutMs > 0);
+  assert.equal(b.sourceCooldownMs, 10 * 60 * 1000, 'a 429 pauses a source for the cool-down, it does not kill it for the build');
+  assert.equal(b.egressSearchSlots, undefined);
+  assert.equal(b.clipAttemptShare, undefined);
+  assert.equal(b.clipShare, undefined);
+});
+
+test('pickCommonsVideo: prefers the widest HD derivative, rejects short clips', () => {
+  const page = {
+    title: 'File:Test.webm',
+    videoinfo: [{
+      url: 'https://upload.wikimedia.org/test.webm',
+      width: 1920, height: 1080, duration: 30, mime: 'video/webm',
+      descriptionurl: 'https://commons.wikimedia.org/wiki/File:Test.webm',
+      derivatives: [
+        { src: 'https://upload.wikimedia.org/test-640.webm', width: 640 },
+        { src: 'https://upload.wikimedia.org/test-1280.webm', width: 1280 },
+        { src: 'https://upload.wikimedia.org/test-1920.webm', width: 1920 },
+      ],
+    }],
+  };
+  const picked = documentary.pickCommonsVideo(page);
+  assert.equal(picked.url, 'https://upload.wikimedia.org/test-1920.webm');
+  assert.equal(picked.source, 'https://commons.wikimedia.org/wiki/File:Test.webm');
+  assert.equal(documentary.pickCommonsVideo({ videoinfo: [{ url: 'https://x/y.webm', duration: 2 }] }), null);
+  assert.equal(documentary.pickCommonsVideo({ videoinfo: [] }), null);
+  const noDeriv = { title: 'File:Solo.mp4', videoinfo: [{ url: 'https://upload.wikimedia.org/solo.mp4', width: 640, height: 360, duration: 10, derivatives: [] }] };
+  assert.equal(documentary.pickCommonsVideo(noDeriv).url, 'https://upload.wikimedia.org/solo.mp4');
+});
+
+test('searchCommonsVideos: 429 stops the source, 500 is a miss, success picks videos', async () => {
+  const seen = [];
+  const fetch429 = async (url) => { seen.push(url); return { ok: false, status: 429 }; };
+  await assert.rejects(
+    () => documentary.searchCommonsVideos('gta vi map', { fetchFn: fetch429 }),
+    (err) => err.pdfSourceStopped === 'wikimedia',
+  );
+  assert.match(seen[0], /commons\.wikimedia\.org\/w\/api\.php/);
+  assert.match(seen[0], /filetype/);
+  assert.doesNotMatch(seen[0], /ytsearch/);
+
+  const fetch500 = async () => ({ ok: false, status: 500 });
+  assert.deepEqual(await documentary.searchCommonsVideos('gta vi map', { fetchFn: fetch500 }), []);
+
+  const fetchOk = async () => ({
+    ok: true,
+    json: async () => ({
+      query: { pages: { 1: {
+        title: 'File:Test.webm',
+        videoinfo: [{
+          url: 'https://upload.wikimedia.org/test.webm', width: 1920, height: 1080,
+          duration: 30, mime: 'video/webm',
+          descriptionurl: 'https://commons.wikimedia.org/wiki/File:Test.webm',
+          derivatives: [{ src: 'https://upload.wikimedia.org/test-1280.webm', width: 1280 }],
+        }],
+      } } },
+    }),
+  });
+  const videos = await documentary.searchCommonsVideos('gta vi map', { fetchFn: fetchOk });
+  assert.equal(videos.length, 1);
+  assert.equal(videos[0].url, 'https://upload.wikimedia.org/test-1280.webm');
+});
+
+test('downloadClipDirect: YouTube full download, merged video+audio, no sections (PDF §6)', async () => {
+  const dir = tmp();
+  const prevLog = process.env.FAKE_YTDLP_LOG;
+  const prevFixture = process.env.FAKE_YTDLP_FIXTURE;
+  try {
+    const fixture = path.join(dir, 'real-12s.mp4');
+    await makeTestVideo(fixture, { duration: 12, width: 1280, height: 720 });
+    const logPath = path.join(dir, 'argv.log');
+    fs.writeFileSync(logPath, '');
+    process.env.FAKE_YTDLP_LOG = logPath;
+    process.env.FAKE_YTDLP_FIXTURE = fixture;
+    const fake = writeFakeYtdlp(dir);
+    const rawStem = path.join(dir, 'shot-1');
+    const out = await documentary.downloadClipDirect(
+      'https://www.youtube.com/watch?v=dQw4w9WgXcQ', rawStem,
+      { pythonBin: fake, timeoutMs: 30000 },
+    );
+    assert.ok(out && out.endsWith('.mp4'), 'produces a raw file');
+    assert.ok(fs.statSync(out).size >= 16384);
+    const probe = await ffprobeJson(out);
+    assert.ok(probe.streams.some((s) => s.codec_type === 'video'), 'landed file has a video stream');
+    const calls = readFakeLog(logPath);
+    assert.equal(calls.length, 1);
+    const args = calls[0];
+    assert.deepEqual(args.slice(0, 2), ['-m', 'yt_dlp']);
+    assert.ok(args.includes('--no-cookies'));
+    assert.ok(args.includes('--no-playlist'));
+    assert.deepEqual(args.slice(args.indexOf('--retries'), args.indexOf('--retries') + 2), ['--retries', '1']);
+    // PDF §6 (minus the excluded impersonation flags): full download,
+    // one attempt, ≤720p, no --download-sections. YouTube serves no
+    // combined formats any more (verified live Dec 5 2026:
+    // `best[height<=720]` matches nothing for the GTA VI trailer),
+    // so the format is best ≤720p video + best audio merged to one
+    // mp4 — with NO `/b` fallback, which is what could resolve to
+    // an audio-only format when the video list was throttled.
+    assert.equal(args[args.indexOf('-f') + 1], 'bv*[height<=720]+ba');
+    assert.ok(args.includes('--merge-output-format'), 'video+audio merge to one mp4');
+    assert.ok(!args.includes('--download-sections'), 'no section download');
+    assert.ok(!args.some((a) => a.includes('/b[height<=720]')), 'no fallback that could resolve to audio-only');
+    assert.equal(args[args.length - 1], 'https://www.youtube.com/watch?v=dQw4w9WgXcQ');
+    assert.ok(!args.some((a) => /impersonate|ytsearch|extractor-args|--cookies/.test(a)), 'no impersonation/search/cookies flags');
+  } finally {
+    if (prevLog === undefined) delete process.env.FAKE_YTDLP_LOG; else process.env.FAKE_YTDLP_LOG = prevLog;
+    if (prevFixture === undefined) delete process.env.FAKE_YTDLP_FIXTURE; else process.env.FAKE_YTDLP_FIXTURE = prevFixture;
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('downloadClipDirect: audio-only download is REJECTED at download time (Leonida fixture)', async () => {
+  const dir = tmp();
+  const prevLog = process.env.FAKE_YTDLP_LOG;
+  const prevFixture = process.env.FAKE_YTDLP_FIXTURE;
+  try {
+    // Leonida job r_mxa61kgmc82sx2: the clip lane downloaded 25 files
+    // into footage-raw, but EVERY one is audio-only Opus — no video
+    // stream. The old code counted them as landed (size >16KB) and
+    // verifyClipFile silently discarded each one, so the manifest
+    // read 0 clips / 128 images with no alarm. The fixture below is
+    // one of those real files — do not re-download it.
+    const leonidaAudioOnly = path.join(__dirname, '..', 'work', 'r_mxa61kgmc82sx2', 'documentary-project', 'footage-raw', 'shot-3-pass1-0.mp4');
+    assert.ok(fs.existsSync(leonidaAudioOnly), 'Leonida audio-only fixture must exist on this VM');
+    const fixtureCopy = path.join(dir, 'leonida-audio-only.mp4');
+    fs.copyFileSync(leonidaAudioOnly, fixtureCopy);
+    const fixtureProbe = await ffprobeJson(fixtureCopy);
+    assert.ok(!fixtureProbe.streams.some((s) => s.codec_type === 'video'), 'fixture must have no video stream');
+    assert.ok(fixtureProbe.streams.some((s) => s.codec_type === 'audio'), 'fixture must have an audio stream');
+    const logPath = path.join(dir, 'argv.log');
+    fs.writeFileSync(logPath, '');
+    process.env.FAKE_YTDLP_LOG = logPath;
+    process.env.FAKE_YTDLP_FIXTURE = fixtureCopy;
+    const fake = writeFakeYtdlp(dir);
+    const rawStem = path.join(dir, 'shot-3');
+    const out = await documentary.downloadClipDirect(
+      'https://www.youtube.com/watch?v=QdBZY2fkU-0', rawStem,
+      { pythonBin: fake, timeoutMs: 30000 },
+    );
+    assert.equal(out, null, 'audio-only file is a failed download, not a landed clip');
+    assert.ok(!fs.existsSync(`${rawStem}.mp4`), 'the rejected file is deleted, not left behind');
+    assert.ok(fs.existsSync(fixtureCopy), 'the fixture itself is untouched');
+  } finally {
+    if (prevLog === undefined) delete process.env.FAKE_YTDLP_LOG; else process.env.FAKE_YTDLP_LOG = prevLog;
+    if (prevFixture === undefined) delete process.env.FAKE_YTDLP_FIXTURE; else process.env.FAKE_YTDLP_FIXTURE = prevFixture;
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('downloadClipDirect: Commons uses best<=720p full download; a 429 stops the source', async () => {
+  const dir = tmp();
+  const prevLog = process.env.FAKE_YTDLP_LOG;
+  const prevErr = process.env.FAKE_YTDLP_STDERR;
+  const prevFixture = process.env.FAKE_YTDLP_FIXTURE;
+  try {
+    const fixture = path.join(dir, 'real-12s.mp4');
+    await makeTestVideo(fixture, { duration: 12, width: 1280, height: 720 });
+    const logPath = path.join(dir, 'argv.log');
+    fs.writeFileSync(logPath, '');
+    process.env.FAKE_YTDLP_LOG = logPath;
+    process.env.FAKE_YTDLP_FIXTURE = fixture;
+    const fake = writeFakeYtdlp(dir);
+    const out = await documentary.downloadClipDirect(
+      'https://upload.wikimedia.org/test.webm', path.join(dir, 'commons-1'),
+      { pythonBin: fake, timeoutMs: 30000 },
+    );
+    assert.ok(out && out.endsWith('.mp4'));
+    const args = readFakeLog(logPath)[0];
+    assert.equal(args[args.indexOf('-f') + 1], 'best[height<=720]');
+    assert.ok(!args.includes('--download-sections'), 'Commons has no section download');
+
+    // 429 path: fake exits 1 printing a 429 to stderr.
+    const dir2 = tmp();
+    const log2 = path.join(dir2, 'argv.log');
+    fs.writeFileSync(log2, '');
+    process.env.FAKE_YTDLP_LOG = log2;
+    process.env.FAKE_YTDLP_STDERR = 'ERROR: HTTP Error 429: Too Many Requests';
+    const fake429 = writeFakeYtdlp(dir2, { failWith429: true });
+    try {
+      await assert.rejects(
+        () => documentary.downloadClipDirect(
+          'https://www.youtube.com/watch?v=dQw4w9WgXcQ', path.join(dir2, 's'),
+          { pythonBin: fake429, timeoutMs: 30000 },
+        ),
+        (err) => err.pdfSourceStopped === 'youtube',
+      );
+    } finally {
+      fs.rmSync(dir2, { recursive: true, force: true });
+    }
+  } finally {
+    if (prevLog === undefined) delete process.env.FAKE_YTDLP_LOG; else process.env.FAKE_YTDLP_LOG = prevLog;
+    if (prevErr === undefined) delete process.env.FAKE_YTDLP_STDERR; else process.env.FAKE_YTDLP_STDERR = prevErr;
+    if (prevFixture === undefined) delete process.env.FAKE_YTDLP_FIXTURE; else process.env.FAKE_YTDLP_FIXTURE = prevFixture;
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('verifyClipFile + trimDownloadedClip: ffprobe verify, ffmpeg trim spec 8-12s 1080p 30fps muted', async () => {
+  const dir = tmp();
+  try {
+    const raw = path.join(dir, 'raw.mp4');
+    await makeTestVideo(raw, { duration: 20, width: 1280, height: 720 });
+    const good = await documentary.verifyClipFile(raw, 7);
+    assert.equal(good.ok, true);
+    assert.ok(good.duration >= 19 && good.duration <= 21, `duration ~20s, got ${good.duration}`);
+    assert.ok(good.frames >= 500, `frames ~600, got ${good.frames}`);
+    const text = path.join(dir, 'not-video.txt');
+    fs.writeFileSync(text, Buffer.alloc(20000, 65));
+    assert.equal((await documentary.verifyClipFile(text, 7)).ok, false);
+    assert.equal((await documentary.verifyClipFile(path.join(dir, 'missing.mp4'), 7)).ok, false);
+
+    const dest = path.join(dir, 'cut.mp4');
+    assert.equal(await documentary.trimDownloadedClip(raw, dest, 8, 1920, 1080, {}), true);
+    const probe = await ffprobeJson(dest);
+    const video = probe.streams.find((s) => s.codec_type === 'video');
+    assert.equal(video.width, 1920);
+    assert.equal(video.height, 1080);
+    assert.ok(Math.abs(Number(probe.format.duration) - 8) < 0.6, `trim ~8s, got ${probe.format.duration}`);
+    assert.ok(!probe.streams.some((s) => s.codec_type === 'audio'), 'trim is muted');
+    const [num, den] = video.r_frame_rate.split('/').map(Number);
+    assert.ok(Math.abs(num / den - 30) < 1, `30fps, got ${video.r_frame_rate}`);
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('searchStillsPdf: parses image-search JSON, drops entries without media_url', async () => {
+  const payload = JSON.stringify({ results: [
+    { media_url: 'https://example.com/a.jpg', page_url: 'https://example.com/p1', description: 'A', title: 'A pic' },
+    { page_url: 'https://example.com/p2', description: 'no media url' },
+    { media_url: 'https://example.com/b.png', page_url: '', description: '', title: '' },
+  ] });
+  const runFn = async () => ({ stdout: payload, stderr: '' });
+  const out = await documentary.searchStillsPdf('gta vi map', { runFn });
+  assert.equal(out.length, 2);
+  assert.equal(out[0].url, 'https://example.com/a.jpg');
+  assert.equal(out[0].pageUrl, 'https://example.com/p1');
+  assert.equal(out[0].description, 'A');
+  assert.equal(out[1].url, 'https://example.com/b.png');
+  assert.deepEqual(await documentary.searchStillsPdf('x', { runFn: async () => ({ stdout: 'not json', stderr: '' }) }), []);
+  assert.deepEqual(await documentary.searchStillsPdf('x', { runFn: async () => { throw new Error('boom'); } }), []);
+});
+
+test('fetchStillPdf: curl downloads a real JPEG from a local server; zero-repeat holds', async () => {
+  const jpegA = Buffer.alloc(9000, 0);
+  jpegA[0] = 0xff; jpegA[1] = 0xd8; jpegA[2] = 0xff;
+  const jpegB = Buffer.from(jpegA); jpegB[100] = 7;
+  const server = http.createServer((req, res) => {
+    if (req.url === '/a.jpg') { res.writeHead(200, { 'Content-Type': 'image/jpeg' }); res.end(jpegA); }
+    else if (req.url === '/b.jpg') { res.writeHead(200, { 'Content-Type': 'image/jpeg' }); res.end(jpegB); }
+    else if (req.url === '/c.jpg') { res.writeHead(200, { 'Content-Type': 'image/jpeg' }); res.end(jpegA); }
+    else if (req.url === '/bad.txt') { res.writeHead(200, { 'Content-Type': 'text/plain' }); res.end('hello, not an image'); }
+    else { res.writeHead(404); res.end(); }
+  });
+  await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
+  const dir = tmp();
+  try {
+    const base = `http://127.0.0.1:${server.address().port}`;
+    const projectDir = makeWork(dir);
+    const registry = documentary.createImageRegistry();
+    const budgets = documentary.mediaBudgets();
+    const ctx = (searchStillsFn) => ({
+      job: { title: 'Panama Canal', topicTag: 'panama' },
+      imageRegistry: registry, projectDir, budgets,
+      overrides: { searchStillsFn },
+    });
+    const first = await documentary.fetchStillPdf(
+      'panama canal locks',
+      path.join(projectDir, 'public', 'images', 'shot-1-pass1'),
+      ctx(async () => [{ url: `${base}/a.jpg`, title: 'Panama Canal' }]),
+    );
+    assert.ok(first, 'first still lands');
+    assert.equal(first.assetType, 'image');
+    assert.equal(first.assetPath, 'images/shot-1-pass1.jpg');
+    assert.ok(fs.statSync(path.join(projectDir, 'public', first.assetPath)).size >= 8192);
+
+    // Same URL again is skipped (URL claimed); the next distinct still wins.
+    const second = await documentary.fetchStillPdf(
+      'panama canal locks',
+      path.join(projectDir, 'public', 'images', 'shot-2-pass1'),
+      ctx(async () => [{ url: `${base}/a.jpg`, title: 'Panama Canal' }, { url: `${base}/b.jpg`, title: 'Panama Canal' }]),
+    );
+    assert.ok(second, 'second still lands from the next candidate');
+    assert.equal(second.source, `${base}/b.jpg`);
+
+    // Same BYTES at a different URL is rejected by the md5 registry.
+    const dup = await documentary.fetchStillPdf(
+      'panama canal locks',
+      path.join(projectDir, 'public', 'images', 'shot-3-pass1'),
+      ctx(async () => [{ url: `${base}/c.jpg`, title: 'Panama Canal' }]),
+    );
+    assert.equal(dup, null, 'byte-identical still is a repeat, not a new asset');
+
+    // A non-image body is rejected.
+    const bad = await documentary.fetchStillPdf(
+      'panama canal locks',
+      path.join(projectDir, 'public', 'images', 'shot-4-pass1'),
+      ctx(async () => [{ url: `${base}/bad.txt`, title: 'Panama Canal' }]),
+    );
+    assert.equal(bad, null, 'text body is not a still');
+  } finally {
+    server.close();
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('loadMediaPlan / normalizeMediaPlan / simplifyQuery', () => {
+  const dir = tmp();
+  try {
+    const plan = {
+      youtube: { 0: ['https://www.youtube.com/watch?v=AAA11111111'], 2: 'https://www.youtube.com/watch?v=BBB22222222' },
+      youtubeUrls: ['https://www.youtube.com/watch?v=CCC33333333'],
+      commons: { 1: ['https://commons.wikimedia.org/wiki/File:X.webm'] },
+    };
+    fs.writeFileSync(path.join(dir, 'media-plan.json'), JSON.stringify(plan));
+    const loaded = documentary.loadMediaPlan(dir, {});
+    assert.deepEqual(loaded.youtubeByShot.get('0'), ['https://www.youtube.com/watch?v=AAA11111111']);
+    assert.deepEqual(loaded.youtubeByShot.get('2'), ['https://www.youtube.com/watch?v=BBB22222222']);
+    assert.deepEqual(loaded.youtubeUrls, ['https://www.youtube.com/watch?v=CCC33333333']);
+    assert.deepEqual(loaded.commonsByShot.get('1'), ['https://commons.wikimedia.org/wiki/File:X.webm']);
+    const fromOverrides = documentary.loadMediaPlan(dir, { mediaPlan: { youtubeUrls: ['https://www.youtube.com/watch?v=DDD44444444'] } });
+    assert.deepEqual(fromOverrides.youtubeUrls, ['https://www.youtube.com/watch?v=DDD44444444']);
+    const empty = documentary.loadMediaPlan(path.join(dir, 'no-such-dir'), {});
+    assert.equal(empty.youtubeUrls.length, 0);
+    assert.equal(empty.youtubeByShot.size, 0);
+    assert.equal(documentary.simplifyQuery('The GTA VI map of Leonida in 2026'), 'gta vi map leonida 2026');
+    assert.equal(documentary.simplifyQuery(''), '');
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('fetchYoutubeDirectClipPdf: plan URLs only, wrong-game title rejected, IDs deduped', async () => {
+  const dir = tmp();
+  try {
+    const projectDir = makeWork(dir);
+    const raw = path.join(dir, 'real-12s.mp4');
+    await makeTestVideo(raw, { duration: 12, width: 1280, height: 720 });
+    const downloads = [];
+    const ctx = {
+      job: { title: 'GTA VI: Inside Leonida', topicTag: 'gta-vi' },
+      topicTag: 'gta-vi',
+      usedVideoIds: new Set(), usedMediaUrls: new Set(),
+      pythonBin: 'python3', renderWidth: 1920, renderHeight: 1080,
+      budgets: documentary.mediaBudgets(),
+      overrides: { downloadClipFn: async (url) => { downloads.push(url); return raw; } },
+    };
+    const dest = path.join(projectDir, 'public', 'footage', 'shot-1.mp4');
+    const got = await documentary.fetchYoutubeDirectClipPdf([
+      { url: 'https://www.youtube.com/watch?v=VICE2002AAA', title: 'GTA Vice City 2002 full walkthrough' },
+      { url: 'https://www.youtube.com/watch?v=dQw4w9WgXcQ', title: 'GTA VI official trailer' },
+    ], dest, path.join(projectDir, 'footage-raw', 'shot-1'), 8, ctx);
+    assert.ok(got, 'a related plan URL lands');
+    assert.equal(got.source, 'https://www.youtube.com/watch?v=dQw4w9WgXcQ');
+    assert.equal(got.videoId, 'dQw4w9WgXcQ');
+    assert.deepEqual(downloads, ['https://www.youtube.com/watch?v=dQw4w9WgXcQ'], 'wrong-game title never downloaded');
+    assert.ok(fs.existsSync(dest), 'trimmed cut written');
+    const probe = await ffprobeJson(dest);
+    assert.equal(probe.streams.find((s) => s.codec_type === 'video').width, 1920);
+
+    // Second call with the same ctx: the ID is already used, nothing re-downloads.
+    const again = await documentary.fetchYoutubeDirectClipPdf([
+      { url: 'https://www.youtube.com/watch?v=dQw4w9WgXcQ', title: 'GTA VI official trailer' },
+    ], dest, path.join(projectDir, 'footage-raw', 'shot-1b'), 8, ctx);
+    assert.equal(again, null);
+    assert.equal(downloads.length, 1, 'no re-download of a used video ID');
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+async function resolveWithStubs(dir, shots, { job, stubs, mediaPlan } = {}) {
+  const projectDir = makeWork(dir);
+  const workDir = path.join(dir, 'work');
+  fs.mkdirSync(workDir, { recursive: true });
+  const checkpointPath = path.join(dir, 'media-checkpoint.json');
+  const calls = { commons: 0, youtube: 0, still: 0, youtubeUrls: [] };
+  const writeClip = (destPath) => fs.writeFileSync(destPath, Buffer.alloc(2048, 1));
+  const overrides = {
+    ...(mediaPlan ? { mediaPlan } : {}),
+    commonsClipFn: async (query, clipFile) => {
+      calls.commons += 1;
+      if (stubs?.commons) {
+        const res = await stubs.commons(query, clipFile);
+        if (res) writeClip(clipFile);
+        return res;
+      }
+      return null;
+    },
+    youtubeClipFn: async (planUrls, clipFile) => {
+      calls.youtube += 1;
+      calls.youtubeUrls.push(...planUrls);
+      if (stubs?.youtube) {
+        const res = await stubs.youtube(planUrls, clipFile);
+        if (res) writeClip(clipFile);
+        return res;
+      }
+      return null;
+    },
+    stillFn: async (query, imgStem) => {
+      calls.still += 1;
+      if (stubs?.still) return stubs.still(query, imgStem);
+      return null;
+    },
+  };
+  const result = await documentary.resolveDocumentaryMedia({
+    shots, projectDir, workDir,
+    job: job || { jobId: 'test-pdf', title: 'GTA VI: Inside Leonida' },
+    topicTag: 'gta-vi', pythonBin: 'python3',
+    renderWidth: 1920, renderHeight: 1080,
+    onProgress: () => {}, mediaCheckpointPath: checkpointPath,
+    inputDigest: 'test-digest', overrides,
+  });
+  return { result, calls, projectDir, checkpointPath };
+}
+
+test('resolveDocumentaryMedia: ladder YouTube plan -> Commons -> still, provenance per shot', async () => {
+  const dir = tmp();
+  try {
+    const { result, calls, checkpointPath } = await resolveWithStubs(dir, [
+      shot(0, 'gta vi leonida map aerial', 'hook'),
+      shot(1, 'gta vi vice city streets', 'context'),
+      shot(2, 'gta vi jason lucia', 'beat'),
+    ], {
+      mediaPlan: { youtubeUrls: ['https://www.youtube.com/watch?v=dQw4w9WgXcQ'] },
+      stubs: {
+        commons: async (query) => (query.includes('leonida') ? { source: 'https://commons.wikimedia.org/wiki/File:Leonida.webm', videoId: 'commons-leonida' } : null),
+        youtube: async (planUrls, clipFile) => (clipFile.includes('shot-2') ? { source: 'https://www.youtube.com/watch?v=dQw4w9WgXcQ', videoId: 'dQw4w9WgXcQ' } : null),
+        still: async (query, imgStem) => {
+          const dest = `${imgStem}.jpg`;
+          fs.writeFileSync(dest, Buffer.alloc(2048, 2));
+          return { assetType: 'image', assetPath: `images/${path.basename(dest)}`, source: 'https://example.com/still3.jpg' };
+        },
+      },
+    });
+    assert.equal(result.videoShotCount, 2);
+    assert.equal(result.imageShotCount, 1);
+    assert.equal(result.graphicShotCount, 0, 'no graphics, ever');
+    assert.equal(result.mediaSources.length, 3);
+    assert.deepEqual(result.clipIndices, [0, 1]);
+    assert.deepEqual(result.heroIndices, [0, 1]);
+    // Commons is rung 1 (PDF §5): tried for all 3 shots (lands shot 1);
+    // YouTube is rung 2: tried only where Commons missed (shots 2, 3).
+    assert.deepEqual(calls, { commons: 3, youtube: 2, still: 1, youtubeUrls: ['https://www.youtube.com/watch?v=dQw4w9WgXcQ', 'https://www.youtube.com/watch?v=dQw4w9WgXcQ'] });
+    assert.equal(result.mediaReport.length, 3);
+    assert.equal(result.mediaReport[0].source, 'https://commons.wikimedia.org/wiki/File:Leonida.webm');
+    assert.equal(result.mediaReport[0].assetType, 'video');
+    assert.equal(result.mediaReport[1].source, 'https://www.youtube.com/watch?v=dQw4w9WgXcQ');
+    assert.equal(result.mediaReport[2].assetType, 'image');
+    // Provenance (PDF §8): the clip attempts behind each shot are recorded.
+    assert.ok(Array.isArray(result.mediaReport[0].clipAttempts), 'clip attempts recorded');
+    assert.equal(result.mediaReport[0].clipAttempts[0].rung, 'commons');
+    assert.equal(result.mediaReport[0].clipAttempts[0].outcome, 'landed');
+    assert.ok(result.mediaReport.every((r) => r.missed === false));
+    assert.deepEqual(result.mediaMisses, []);
+    const saved = JSON.parse(fs.readFileSync(checkpointPath, 'utf8'));
+    assert.equal(Object.keys(saved.shots).length, 3);
+    assert.equal(saved.shots['0'].assetPath, 'footage/shot-1.mp4');
+    assert.equal(saved.shots['2'].assetPath, 'images/shot-3-pass1.jpg');
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('resolveDocumentaryMedia: one 429 pauses Commons for the cool-down, YouTube/still continue', async () => {
+  const dir = tmp();
+  try {
+    let commonsCalls = 0;
+    const { result } = await resolveWithStubs(dir, [
+      shot(0, 'gta vi leonida map', 'hook'),
+      shot(1, 'gta vi streets', 'context'),
+    ], {
+      mediaPlan: { youtubeUrls: ['https://www.youtube.com/watch?v=dQw4w9WgXcQ'] },
+      stubs: {
+        commons: async () => {
+          commonsCalls += 1;
+          const err = new Error('PDF media: source wikimedia stopped for this build (HTTP 429)');
+          err.pdfSourceStopped = 'wikimedia';
+          throw err;
+        },
+        // Commons is rung 1 (PDF §5): it is tried for shot 1 first —
+        // where the 429 pauses it — then YouTube lands shot 2.
+        youtube: async (planUrls, clipFile) => (clipFile.includes('shot-2') ? { source: 'https://www.youtube.com/watch?v=dQw4w9WgXcQ', videoId: 'dQw4w9WgXcQ' } : null),
+      },
+    });
+    assert.equal(commonsCalls, 1, 'Commons tried once, then paused for the cool-down (shot 1 resolves in pass 2 via disclosed reuse)');
+    assert.equal(result.videoShotCount, 2);
+    assert.equal(result.graphicShotCount, 0);
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('resolveDocumentaryMedia: no media plan means the YouTube rung is skipped', async () => {
+  const dir = tmp();
+  try {
+    const { result, calls } = await resolveWithStubs(dir, [
+      shot(0, 'panama canal locks', 'hook'),
+      shot(1, 'panama canal ships', 'context'),
+    ], {
+      job: { jobId: 'test-pdf-panama', title: 'Panama Canal' },
+      stubs: {
+        youtube: async () => { throw new Error('YouTube rung must not run without a plan'); },
+        still: async (query, imgStem) => {
+          const dest = `${imgStem}.jpg`;
+          fs.writeFileSync(dest, Buffer.alloc(2048, 3));
+          return { assetType: 'image', assetPath: `images/${path.basename(dest)}`, source: 'https://example.com/panama.jpg' };
+        },
+      },
+    });
+    assert.equal(calls.youtube, 0);
+    assert.equal(result.imageShotCount, 2);
+    assert.equal(result.videoShotCount, 0);
+    assert.equal(result.graphicShotCount, 0);
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('resolveDocumentaryMedia: last-resort reuse is disclosed, never a graphic', async () => {
+  const dir = tmp();
+  try {
+    const { result } = await resolveWithStubs(dir, [
+      shot(0, 'panama canal locks', 'hook'),
+      shot(1, 'panama canal ships', 'context'),
+    ], {
+      job: { jobId: 'test-pdf-panama', title: 'Panama Canal' },
+      stubs: {
+        still: async (query, imgStem) => {
+          if (!query.includes('locks')) return null;
+          const dest = `${imgStem}.jpg`;
+          fs.writeFileSync(dest, Buffer.alloc(2048, 4));
+          return { assetType: 'image', assetPath: `images/${path.basename(dest)}`, source: 'https://example.com/locks.jpg' };
+        },
+      },
+    });
+    assert.equal(result.imageShotCount, 2);
+    assert.equal(result.graphicShotCount, 0);
+    assert.equal(result.mediaReport[1].reused, true, 'shot 2 discloses reuse');
+    assert.equal(result.mediaReport[1].reusedFromShot, 1);
+    assert.equal(result.mediaReport[1].assetPath, result.mediaReport[0].assetPath);
+    assert.deepEqual(result.mediaMisses, []);
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('resolveDocumentaryMedia: zero verified assets fails loudly', async () => {
+  const dir = tmp();
+  try {
+    await assert.rejects(
+      () => resolveWithStubs(dir, [shot(0, 'nothing anywhere', 'hook'), shot(1, 'nothing anywhere else', 'context')], {
+        job: { jobId: 'test-pdf-empty', title: 'Nothing Anywhere' },
+      }),
+      /zero verified media assets/,
+    );
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('resolveDocumentaryMedia: checkpoint reuse skips the ladder on rerun', async () => {
+  const dir = tmp();
+  try {
+    const projectDir = makeWork(dir);
+    const workDir = path.join(dir, 'work');
+    fs.mkdirSync(workDir, { recursive: true });
+    const checkpointPath = path.join(dir, 'media-checkpoint.json');
+    const shots = [shot(0, 'panama canal locks', 'hook')];
+    const job = { jobId: 'test-pdf-panama', title: 'Panama Canal' };
+    const first = await documentary.resolveDocumentaryMedia({
+      shots, projectDir, workDir, job, topicTag: 'panama', pythonBin: 'python3',
+      renderWidth: 1920, renderHeight: 1080, onProgress: () => {},
+      mediaCheckpointPath: checkpointPath, inputDigest: 'test-digest',
+      overrides: {
+        commonsClipFn: async () => null,
+        youtubeClipFn: async () => null,
+        stillFn: async (query, imgStem) => {
+          const dest = `${imgStem}.jpg`;
+          fs.writeFileSync(dest, Buffer.alloc(2048, 5));
+          return { assetType: 'image', assetPath: `images/${path.basename(dest)}`, source: 'https://example.com/locks.jpg' };
+        },
+      },
+    });
+    assert.equal(first.imageShotCount, 1);
+
+    let ladderCalls = 0;
+    const boom = async () => { ladderCalls += 1; throw new Error('ladder must not run on checkpoint reuse'); };
+    const second = await documentary.resolveDocumentaryMedia({
+      shots, projectDir, workDir, job, topicTag: 'panama', pythonBin: 'python3',
+      renderWidth: 1920, renderHeight: 1080, onProgress: () => {},
+      mediaCheckpoints: first.mediaCheckpoints,
+      mediaCheckpointPath: checkpointPath, inputDigest: 'test-digest',
+      overrides: { commonsClipFn: boom, youtubeClipFn: boom, stillFn: boom },
+    });
+    assert.equal(ladderCalls, 0);
+    assert.equal(second.imageShotCount, 1);
+    assert.equal(second.resolvedShots[0].assetPath, first.resolvedShots[0].assetPath);
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('resolveDocumentaryMedia: resume starts from the highest contiguous verified shot', async () => {
+  const dir = tmp();
+  try {
+    const projectDir = makeWork(dir);
+    const workDir = path.join(dir, 'work');
+    fs.mkdirSync(workDir, { recursive: true });
+    const checkpointPath = path.join(dir, 'media-checkpoint.json');
+    const shots = [
+      shot(0, 'gta vi leonida map', 'hook'),
+      shot(1, 'gta vi vice city streets', 'context'),
+      shot(2, 'gta vi jason lucia', 'beat'),
+      shot(3, 'gta vi malibu club', 'beat'),
+    ];
+    const job = { jobId: 'test-pdf', title: 'GTA VI: Inside Leonida' };
+    const stillStub = async (query, imgStem) => {
+      const dest = `${imgStem}.jpg`;
+      // Distinct bytes per shot: the image registry dedups by file md5,
+      // so identical fills would read as the same image on reuse.
+      const fill = Number(String(imgStem).match(/shot-(\d+)/)?.[1] || '1') % 250 + 1;
+      fs.writeFileSync(dest, Buffer.alloc(2048, fill));
+      // The URL must carry the niche signal (gta-vi): the checkpoint
+      // reuse branch rejects stills whose source URL has no niche.
+      return { assetType: 'image', assetPath: `images/${path.basename(dest)}`, source: `https://example.com/gta-vi-${path.basename(dest)}` };
+    };
+    const first = await documentary.resolveDocumentaryMedia({
+      shots, projectDir, workDir, job, topicTag: 'gta-vi', pythonBin: 'python3',
+      renderWidth: 1920, renderHeight: 1080, onProgress: () => {},
+      mediaCheckpointPath: checkpointPath, inputDigest: 'test-digest',
+      overrides: { commonsClipFn: async () => null, youtubeClipFn: async () => null, stillFn: stillStub },
+    });
+    assert.equal(first.imageShotCount, 4);
+
+    // Break the checkpoint at shot 4 (delete its asset): the resume
+    // prefix must stop at 3, not re-walk from shot 1.
+    fs.unlinkSync(path.join(projectDir, 'public', first.resolvedShots[3].assetPath));
+
+    const progressDetails = [];
+    const ladderShots = [];
+    const second = await documentary.resolveDocumentaryMedia({
+      shots, projectDir, workDir, job, topicTag: 'gta-vi', pythonBin: 'python3',
+      renderWidth: 1920, renderHeight: 1080,
+      onProgress: (pct, detail) => { progressDetails.push(detail); },
+      mediaCheckpoints: first.mediaCheckpoints,
+      mediaCheckpointPath: checkpointPath, inputDigest: 'test-digest',
+      overrides: {
+        commonsClipFn: async (query, clipFile) => { ladderShots.push(clipFile); return null; },
+        youtubeClipFn: async (planUrls, clipFile) => { ladderShots.push(clipFile); return null; },
+        stillFn: async (query, imgStem) => { ladderShots.push(imgStem); return stillStub(query, imgStem); },
+      },
+    });
+    assert.equal(second.imageShotCount, 4);
+    assert.deepEqual(second.mediaMisses, []);
+    // Progress is reported from the checkpoint count, not from 0: the
+    // first report names 3/4 verified, and the ladder only runs for
+    // shot 4.
+    assert.ok(progressDetails.length > 0, 'progress must be reported on resume');
+    assert.match(progressDetails[0], /Resuming media from checkpoint: 3\/4 shots verified/);
+    assert.ok(!progressDetails.some((d) => /Fetching media for shot [123]\/4/.test(d)), 'shots 1-3 must not be re-fetched');
+    assert.ok(ladderShots.every((s) => String(s).includes('shot-4')), 'the ladder must only run for shot 4');
+    assert.equal(second.resolvedShots[0].assetPath, first.resolvedShots[0].assetPath);
+    assert.equal(second.resolvedShots[1].assetPath, first.resolvedShots[1].assetPath);
+    assert.equal(second.resolvedShots[2].assetPath, first.resolvedShots[2].assetPath);
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('resolveDocumentaryMedia: Commons is attempted BEFORE YouTube for every shot (PDF §5)', async () => {
+  const dir = tmp();
+  try {
+    const order = [];
+    const { result } = await resolveWithStubs(dir, [
+      shot(0, 'gta vi leonida map', 'hook'),
+      shot(1, 'gta vi streets', 'context'),
+    ], {
+      mediaPlan: { youtubeUrls: ['https://www.youtube.com/watch?v=dQw4w9WgXcQ'] },
+      stubs: {
+        commons: async (query) => {
+          order.push('commons');
+          // Lands shot 2 only; shot 1 misses so the YouTube rung runs.
+          return query.includes('streets') ? { source: 'https://commons.wikimedia.org/wiki/File:Miami.webm', videoId: 'commons-miami' } : null;
+        },
+        youtube: async () => { order.push('youtube'); return null; },
+        still: async (query, imgStem) => {
+          const dest = `${imgStem}.jpg`;
+          fs.writeFileSync(dest, Buffer.alloc(2048, 7));
+          return { assetType: 'image', assetPath: `images/${path.basename(dest)}`, source: 'https://example.com/still.jpg' };
+        },
+      },
+    });
+    assert.deepEqual(order, ['commons', 'youtube', 'commons'], 'rung 1 (Commons) runs before rung 2 (YouTube) on every shot');
+    assert.equal(result.videoShotCount, 1);
+    assert.equal(result.imageShotCount, 1);
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('resolveDocumentaryMedia: a video-planned shot re-sources before any still fallback (PDF §7)', async () => {
+  const dir = tmp();
+  try {
+    let youtubeCalls = 0;
+    let stillCalls = 0;
+    const { result } = await resolveWithStubs(dir, [
+      { beat: 'hook', query: 'gta vi leonida map trailer', dur: 8, index: 0, kind: 'video', sourceUrl: 'https://www.youtube.com/watch?v=QdBZY2fkU-0' },
+    ], {
+      mediaPlan: { youtubeUrls: ['https://www.youtube.com/watch?v=VQRLujxTm3c'] },
+      stubs: {
+        commons: async () => null,
+        youtube: async (planUrls, clipFile) => {
+          youtubeCalls += 1;
+          // Rung 2 (shot sourceUrl + plan) misses; the re-source
+          // round (plan URLs only) lands the fallback trailer.
+          if (youtubeCalls === 1) return null;
+          return { source: 'https://www.youtube.com/watch?v=VQRLujxTm3c', videoId: 'VQRLujxTm3c' };
+        },
+        still: async () => { stillCalls += 1; throw new Error('still rung must not run before re-source lands a clip'); },
+      },
+    });
+    assert.equal(youtubeCalls, 2, 'YouTube tried once as rung 2, once as re-source');
+    assert.equal(stillCalls, 0, 'no still fallback once re-source lands a clip');
+    assert.equal(result.videoShotCount, 1);
+    assert.equal(result.imageShotCount, 0);
+    assert.equal(result.mediaReport[0].assetType, 'video');
+    assert.equal(result.mediaReport[0].source, 'https://www.youtube.com/watch?v=VQRLujxTm3c');
+    const attempts = result.mediaReport[0].clipAttempts;
+    assert.ok(attempts.some((a) => a.rung === 'youtube-resource' && a.outcome === 'landed'), 're-source attempt is on the record');
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('resolveDocumentaryMedia: video-planned shot with an exhausted ladder falls back to a still — DISCLOSED, never silent', async () => {
+  const dir = tmp();
+  try {
+    const { result } = await resolveWithStubs(dir, [
+      { beat: 'hook', query: 'gta vi leonida map trailer', dur: 8, index: 0, kind: 'video', sourceUrl: 'https://www.youtube.com/watch?v=QdBZY2fkU-0' },
+    ], {
+      mediaPlan: { youtubeUrls: ['https://www.youtube.com/watch?v=VQRLujxTm3c'] },
+      stubs: {
+        commons: async () => null,
+        youtube: async () => null,
+        still: async (query, imgStem) => {
+          const dest = `${imgStem}.jpg`;
+          fs.writeFileSync(dest, Buffer.alloc(2048, 8));
+          return { assetType: 'image', assetPath: `images/${path.basename(dest)}`, source: 'https://example.com/still.jpg' };
+        },
+      },
+    });
+    assert.equal(result.videoShotCount, 0);
+    assert.equal(result.imageShotCount, 1);
+    assert.match(result.mediaReport[0].cause, /DISCLOSED/, 'the still fallback is disclosed in the manifest');
+    assert.ok(result.mediaReport[0].clipAttempts.length >= 2, 'the failed clip attempts are on the record');
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('resolveDocumentaryMedia: a shot sourceUrl feeds the YouTube rung with no media plan', async () => {
+  const dir = tmp();
+  try {
+    const seen = [];
+    const { result } = await resolveWithStubs(dir, [
+      { beat: 'hook', query: 'gta vi trailer leonida', dur: 8, index: 0, sourceUrl: 'https://www.youtube.com/watch?v=QdBZY2fkU-0' },
+      shot(1, 'gta vi streets', 'context'),
+    ], {
+      stubs: {
+        youtube: async (planUrls, clipFile) => {
+          seen.push([...planUrls]);
+          return clipFile.includes('shot-1') ? { source: 'https://www.youtube.com/watch?v=QdBZY2fkU-0', videoId: 'QdBZY2fkU-0' } : null;
+        },
+        still: async (query, imgStem) => {
+          const dest = `${imgStem}.jpg`;
+          fs.writeFileSync(dest, Buffer.alloc(2048, 6));
+          return { assetType: 'image', assetPath: `images/${path.basename(dest)}`, source: 'https://example.com/still.jpg' };
+        },
+      },
+    });
+    assert.equal(seen.length, 1, 'only shot 1 has a YouTube URL to try');
+    assert.equal(seen[0][0], 'https://www.youtube.com/watch?v=QdBZY2fkU-0', 'the shot sourceUrl is tried first, before any plan list');
+    assert.equal(result.mediaReport[0].assetType, 'video');
+    assert.equal(result.mediaReport[0].source, 'https://www.youtube.com/watch?v=QdBZY2fkU-0');
+    assert.equal(result.videoShotCount, 1);
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('deriveNicheAnchors + anchorQuery: niche from title, topicTag, queries and narration', () => {
+  // A GTA VI video whose title never says "GTA" (VE023) is still
+  // tagged by its own queries.
+  const ve023 = documentary.deriveNicheAnchors(
+    { title: 'Can You Rob a Bank Without Getting Caught?', topicTag: 'BANK HEIST' },
+    'GTA 6 Vice City bank vault door closing empty quiet street night neon sign glow',
+  );
+  assert.equal(ve023.franchise, 'gta');
+  assert.equal(ve023.label, 'GTA VI');
+  assert.equal(documentary.anchorQuery('empty quiet street night neon sign glow', ve023), 'GTA VI empty quiet street night neon sign glow');
+  assert.equal(documentary.anchorQuery('GTA 6 Vice City bank vault door closing', ve023), 'GTA 6 Vice City bank vault door closing', 'already-anchored query untouched');
+  assert.equal(documentary.anchorQuery('Jason Lucia GTA 6 standing wreckage', ve023), 'Jason Lucia GTA 6 standing wreckage');
+  // Setting/character words count as niche signal, so a Leonida query is anchored already.
+  assert.equal(documentary.anchorQuery('Leonida open highway dusk wide aerial view', ve023), 'Leonida open highway dusk wide aerial view');
+  // No franchise anywhere: null niche, queries untouched.
+  assert.equal(documentary.deriveNicheAnchors({ title: 'The Panama Canal: The Shortcut That Changed the World', topicTag: 'panama' }, 'panama canal locks ships'), null);
+  assert.equal(documentary.anchorQuery('panama canal locks', null), 'panama canal locks');
+  // A Tomb Raider job derives its own label, not GTA's.
+  const tr = documentary.deriveNicheAnchors({ title: 'Tomb Raider: Lara Croft', topicTag: 'tomb-raider' }, '');
+  assert.equal(tr.franchise, 'tomb-raider');
+  assert.equal(tr.label, 'Tomb Raider');
+  assert.equal(documentary.anchorQuery('jungle temple ruins', tr), 'Tomb Raider jungle temple ruins');
+  // hasNicheSignal: franchise name, setting token, and the negative.
+  assert.equal(documentary.hasNicheSignal('GTA VI official trailer 2', ve023), true);
+  assert.equal(documentary.hasNicheSignal('Miami beach aerial 4K', ve023), true, 'Miami is Leonida');
+  assert.equal(documentary.hasNicheSignal('Airboating in the Everglades', ve023), true, 'the Everglades are the Grassrivers');
+  assert.equal(documentary.hasNicheSignal('bank robbers walking calmly', ve023), false);
+  assert.equal(documentary.hasNicheSignal('', ve023), false);
+});
+
+test('normalizeShots anchors scene-only queries to the niche (VE023 case)', () => {
+  const shots = documentary.normalizeShots([
+    { beat: 'hook', kind: 'video', durationSec: 6, query: 'empty quiet street night neon sign glow', title: 'THE WAIT', sub: 'x', zoomIn: true, center: false },
+    { beat: 'background', kind: 'video', durationSec: 6, query: 'GTA 6 Vice City bank vault door closing', title: 'THE VAULT', sub: 'x', zoomIn: true, center: false },
+    { beat: 'development', kind: 'image', durationSec: 6, query: 'bank teller glancing up from computer screen', title: 'THE TELLER', sub: 'x', zoomIn: true, center: false },
+  ], 540, { title: 'Can You Rob a Bank Without Getting Caught?', topicTag: 'BANK HEIST' });
+  assert.equal(shots[0].query, 'GTA VI empty quiet street night neon sign glow');
+  assert.equal(shots[1].query, 'GTA 6 Vice City bank vault door closing');
+  assert.equal(shots[2].query, 'GTA VI bank teller glancing up from computer screen');
+});
+
+test('buildShotsPlanMessages: every query must name the niche, video shots must carry sourceUrl', () => {
+  const msgs = documentary.buildShotsPlanMessages({
+    title: 'GTA VI: Inside Leonida',
+    scriptText: 'Lucia and Jason drive through Leonida as the sun sets over Vice City.',
+    voiceDurationSec: 60,
+    targetDurationMinutes: 1,
+    channel: { name: 'VI Explainers' },
+  }).map((m) => m.content).join('\n');
+  assert.match(msgs, /NICHE ANCHOR IN EVERY QUERY/);
+  assert.match(msgs, /niche anchor for this video is "GTA VI"/);
+  assert.match(msgs, /NEVER write a scene-only query/);
+  assert.match(msgs, /VIDEO SHOTS CARRY THEIR CLIP URL \(`sourceUrl`\)/);
+  assert.match(msgs, /Official trailer\/source URLs first/);
+  // A non-niche video gets the generic rule, not a GTA anchor.
+  const panama = documentary.buildShotsPlanMessages({
+    title: 'The Panama Canal',
+    scriptText: 'Ships pass through the locks.',
+    voiceDurationSec: 60,
+    targetDurationMinutes: 1,
+    channel: {},
+  }).map((m) => m.content).join('\n');
+  assert.match(panama, /NICHE ANCHOR IN EVERY QUERY/);
+  assert.doesNotMatch(panama, /niche anchor for this video is/);
+});

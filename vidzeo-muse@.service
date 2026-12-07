@@ -1,0 +1,24 @@
+[Unit]
+Description=Vidzeo Muse Production Worker Daemon (instance %i)
+Wants=network-online.target
+After=network-online.target network.target
+
+[Service]
+Type=simple
+User=%i
+WorkingDirectory=/opt/vidzeo/muse-tools
+ExecStart=/usr/bin/node /opt/vidzeo/muse-tools/muse-agent.js start
+Restart=always
+RestartSec=10
+StartLimitIntervalSec=0
+KillMode=mixed
+TimeoutStopSec=30
+Environment=PATH=/opt/hatch-image/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+Environment=NODE_ENV=production
+Environment=MUSE_LOG_LEVEL=info
+Environment=MUSE_AUTO_LOOP=1
+Environment=MUSE_INFERENCE_COMPULSORY=1
+Environment=MUSE_RENDER_MAX_RETRIES=5
+
+[Install]
+WantedBy=multi-user.target
