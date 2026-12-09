@@ -96,6 +96,7 @@ test('PDF pipeline: deleted media-lane exports are gone, new PDF exports exist',
     'trimDownloadedClip', 'probeClipFrames', 'isRelatedClipCandidate',
     'isRelatedImageCandidate', 'createImageRegistry', 'registerImageAsset',
     'detectFranchise', 'franchiseInSignal', 'isPdfSourcePaused',
+    'pdfIsHardBlockText',
     'deriveNicheAnchors', 'hasNicheSignal', 'anchorQuery',
     'ensureVideoPlannedStillsMove',
   ];
@@ -118,7 +119,7 @@ test('mediaBudgets: PDF timeouts only — no egress slots, no clip share', () =>
   assert.equal(b.ytSocketTimeoutSec, 15);
   assert.ok(b.stillSearchTimeoutMs > 0);
   assert.ok(b.commonsSearchTimeoutMs > 0);
-  assert.equal(b.sourceCooldownMs, 10 * 60 * 1000, 'a 429 pauses a source for the cool-down, it does not kill it for the build');
+  assert.equal(b.sourceCooldownMs, undefined, 'no cool-down: a 429/403 stops the source for the build (PDF §6), it does not pause-and-retry');
   assert.equal(b.egressSearchSlots, undefined);
   assert.equal(b.clipAttemptShare, undefined);
   assert.equal(b.clipShare, undefined);
@@ -160,6 +161,14 @@ test('searchCommonsVideos: 429 stops the source, 500 is a miss, success picks vi
 
   const fetch500 = async () => ({ ok: false, status: 500 });
   assert.deepEqual(await documentary.searchCommonsVideos('gta vi map', { fetchFn: fetch500 }), []);
+
+  // A hard 403 stops the source too (PDF §6/§10) — TC039's Commons
+  // 403s were the slow case, and the old code only stopped on 429.
+  const fetch403 = async () => ({ ok: false, status: 403 });
+  await assert.rejects(
+    () => documentary.searchCommonsVideos('gta vi map', { fetchFn: fetch403 }),
+    (err) => err.pdfSourceStopped === 'wikimedia',
+  );
 
   const fetchOk = async () => ({
     ok: true,
@@ -207,7 +216,11 @@ test('downloadClipDirect: YouTube full download, merged video+audio, no sections
     assert.deepEqual(args.slice(0, 2), ['-m', 'yt_dlp']);
     assert.ok(args.includes('--no-cookies'));
     assert.ok(args.includes('--no-playlist'));
-    assert.deepEqual(args.slice(args.indexOf('--retries'), args.indexOf('--retries') + 2), ['--retries', '1']);
+    assert.deepEqual(args.slice(args.indexOf('--retries'), args.indexOf('--retries') + 2), ['--retries', '0'], 'PDF §6: one attempt each, no retry');
+    // Duration pre-check: a long YouTube video is skipped from its
+    // metadata, never fully downloaded for an 8s cut (TC039 paid
+    // for three 30-43 min downloads, then rejected each).
+    assert.deepEqual(args.slice(args.indexOf('--match-filter'), args.indexOf('--match-filter') + 2), ['--match-filter', 'duration <= 900']);
     // PDF §6 (minus the excluded impersonation flags): full download,
     // one attempt, ≤720p, no --download-sections. YouTube serves no
     // combined formats any more (verified live Dec 5 2026:
@@ -287,6 +300,7 @@ test('downloadClipDirect: Commons uses best<=720p full download; a 429 stops the
     const args = readFakeLog(logPath)[0];
     assert.equal(args[args.indexOf('-f') + 1], 'best[height<=720]');
     assert.ok(!args.includes('--download-sections'), 'Commons has no section download');
+    assert.ok(!args.includes('--match-filter'), 'Commons has no duration filter (a direct file URL carries no duration metadata for it to read)');
 
     // 429 path: fake exits 1 printing a 429 to stderr.
     const dir2 = tmp();
@@ -305,6 +319,26 @@ test('downloadClipDirect: Commons uses best<=720p full download; a 429 stops the
       );
     } finally {
       fs.rmSync(dir2, { recursive: true, force: true });
+    }
+
+    // 403 path (TC039): a Commons transcode 403 stops Wikimedia for
+    // the build, exactly like a 429 (PDF §6/§10).
+    const dir3 = tmp();
+    const log3 = path.join(dir3, 'argv.log');
+    fs.writeFileSync(log3, '');
+    process.env.FAKE_YTDLP_LOG = log3;
+    process.env.FAKE_YTDLP_STDERR = 'ERROR: [generic] test.webm.480p.vp9: Unable to download webpage: HTTP Error 403: Forbidden';
+    const fake403 = writeFakeYtdlp(dir3, { failWith429: true });
+    try {
+      await assert.rejects(
+        () => documentary.downloadClipDirect(
+          'https://upload.wikimedia.org/test.webm', path.join(dir3, 's'),
+          { pythonBin: fake403, timeoutMs: 30000 },
+        ),
+        (err) => err.pdfSourceStopped === 'wikimedia',
+      );
+    } finally {
+      fs.rmSync(dir3, { recursive: true, force: true });
     }
   } finally {
     if (prevLog === undefined) delete process.env.FAKE_YTDLP_LOG; else process.env.FAKE_YTDLP_LOG = prevLog;
@@ -581,7 +615,7 @@ test('resolveDocumentaryMedia: ladder YouTube plan -> Commons -> still, provenan
   }
 });
 
-test('resolveDocumentaryMedia: one 429 pauses Commons for the cool-down, YouTube/still continue', async () => {
+test('resolveDocumentaryMedia: one 429 stops Commons for the build (PDF §6), YouTube/still continue', async () => {
   const dir = tmp();
   try {
     let commonsCalls = 0;
@@ -602,9 +636,121 @@ test('resolveDocumentaryMedia: one 429 pauses Commons for the cool-down, YouTube
         youtube: async (planUrls, clipFile) => (clipFile.includes('shot-2') ? { source: 'https://www.youtube.com/watch?v=dQw4w9WgXcQ', videoId: 'dQw4w9WgXcQ' } : null),
       },
     });
-    assert.equal(commonsCalls, 1, 'Commons tried once, then paused for the cool-down (shot 1 resolves in pass 2 via disclosed reuse)');
+    assert.equal(commonsCalls, 1, 'Commons tried once, then stopped for the build — pass 2 does not re-open it (shot 1 resolves via disclosed reuse)');
     assert.equal(result.videoShotCount, 2);
     assert.equal(result.graphicShotCount, 0);
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('pdfIsHardBlockText: 429 and 403 stop a source, other errors do not', () => {
+  const stop = documentary.pdfIsHardBlockText;
+  assert.equal(stop('ERROR: HTTP Error 429: Too Many Requests'), true);
+  assert.equal(stop('ERROR: [generic] x.webm.480p.vp9: Unable to download webpage: HTTP Error 403: Forbidden'), true);
+  assert.equal(stop('HTTP 403'), true);
+  assert.equal(stop('429 Too Many Requests'), true);
+  assert.equal(stop('ERROR: Video unavailable'), false);
+  assert.equal(stop('ERROR: HTTP Error 404: Not Found'), false);
+  assert.equal(stop(''), false);
+  assert.equal(stop(null), false);
+});
+
+test('fetchYoutubeDirectClipPdf: a failed URL is dead for the build — the re-source round never re-downloads it', async () => {
+  const dir = tmp();
+  try {
+    const projectDir = makeWork(dir);
+    const raw = path.join(dir, 'real-12s.mp4');
+    await makeTestVideo(raw, { duration: 12, width: 1280, height: 720 });
+    const badUrl = 'https://www.youtube.com/watch?v=AAAAAAAAAAA';
+    const goodUrl = 'https://www.youtube.com/watch?v=dQw4w9WgXcQ';
+    const downloads = [];
+    const ctx = {
+      job: { title: 'GTA VI: Inside Leonida', topicTag: 'gta-vi' },
+      topicTag: 'gta-vi',
+      usedVideoIds: new Set(), usedMediaUrls: new Set(),
+      deadMediaUrls: new Set(), deadVideoIds: new Set(),
+      pythonBin: 'python3', renderWidth: 1920, renderHeight: 1080,
+      budgets: documentary.mediaBudgets(),
+      overrides: {
+        downloadClipFn: async (url) => {
+          downloads.push(url);
+          // The bad URL fails (null); the good one lands.
+          return url === badUrl ? null : raw;
+        },
+      },
+    };
+    const dest = path.join(projectDir, 'public', 'footage', 'shot-1.mp4');
+    const rawStem = path.join(projectDir, 'footage-raw', 'shot-1');
+    const urls = [
+      { url: badUrl, title: 'GTA VI official trailer' },
+      { url: goodUrl, title: 'GTA VI official trailer 2' },
+    ];
+    // Rung 2: bad fails (dead), good lands.
+    const got = await documentary.fetchYoutubeDirectClipPdf(urls, dest, rawStem, 8, ctx);
+    assert.ok(got, 'the good URL lands');
+    assert.equal(got.source, goodUrl);
+    assert.deepEqual(downloads, [badUrl, goodUrl]);
+    // Re-source round (same list, same ctx): the failed URL is
+    // dead and the good ID is used — nothing re-downloads.
+    const again = await documentary.fetchYoutubeDirectClipPdf(urls, dest, rawStem, 8, ctx);
+    assert.equal(again, null, 'nothing left to try');
+    assert.deepEqual(downloads, [badUrl, goodUrl], 'the failed URL is never re-downloaded');
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('fetchCommonsClipPdf: a failed candidate is never re-extracted for the next shot', async () => {
+  const dir = tmp();
+  try {
+    const projectDir = makeWork(dir);
+    const candidate = {
+      url: 'https://upload.wikimedia.org/commons-test.webm',
+      title: 'Panama Canal locks',
+      duration: 30, width: 1280, height: 720, mime: 'video/webm',
+      source: 'https://commons.wikimedia.org/wiki/File:Panama.webm',
+    };
+    let downloadCalls = 0;
+    const ctx = {
+      job: { title: 'Panama Canal', topicTag: 'panama' },
+      topicTag: 'panama',
+      usedMediaUrls: new Set(), deadMediaUrls: new Set(), deadVideoIds: new Set(),
+      pythonBin: 'python3', renderWidth: 1920, renderHeight: 1080,
+      budgets: documentary.mediaBudgets(),
+      overrides: {
+        // The Commons search keeps returning the same top file for
+        // similar queries (TC039: one title, 41 attempts).
+        searchCommonsFn: async () => [candidate],
+        downloadClipFn: async () => { downloadCalls += 1; return null; },
+      },
+    };
+    const dest = path.join(projectDir, 'public', 'footage', 'shot-1.mp4');
+    const rawStem = path.join(projectDir, 'footage-raw', 'shot-1');
+    assert.equal(await documentary.fetchCommonsClipPdf('panama canal locks', dest, rawStem, 8, ctx), null);
+    assert.equal(downloadCalls, 1, 'first shot downloads the candidate once');
+    // Next shot, same search result: the dead URL is skipped, not
+    // re-extracted.
+    assert.equal(await documentary.fetchCommonsClipPdf('panama canal ships', dest, rawStem, 8, ctx), null);
+    assert.equal(downloadCalls, 1, 'the failed candidate is never attempted again in this build');
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('verifyClipFile: a long clip passes without a full frame decode (CZ012)', async () => {
+  const dir = tmp();
+  try {
+    // A 130s clip: the old code decoded the whole file to count
+    // frames (30s probe cap) and rejected valid mid-length clips
+    // with frames=0 after paying the full download. The PDF's
+    // check is a video stream + a sensible duration + a real size.
+    const raw = path.join(dir, 'raw-130s.mp4');
+    await makeTestVideo(raw, { duration: 130, width: 640, height: 360 });
+    const good = await documentary.verifyClipFile(raw, 7);
+    assert.equal(good.ok, true, 'a valid 130s clip verifies');
+    assert.ok(good.duration >= 129 && good.duration <= 131, `duration ~130s, got ${good.duration}`);
+    assert.ok(good.frames > 0, `frames reported, got ${good.frames}`);
   } finally {
     fs.rmSync(dir, { recursive: true, force: true });
   }

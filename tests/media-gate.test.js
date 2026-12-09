@@ -287,19 +287,16 @@ test('fetchCommonsClipPdf: closest duration first, simplified query retried when
   }
 });
 
-// --- Defect 2 (continued): cool-down re-opens the source -----------
+// --- Defect 2 (continued): a 429/403 stops the source for the build -----------
 
-async function resolveWithStubs(dir, shots, { stubs, mediaPlan, cooldownMs } = {}) {
+async function resolveWithStubs(dir, shots, { stubs, mediaPlan } = {}) {
   const projectDir = makeWork(dir);
   const workDir = path.join(dir, 'work');
   fs.mkdirSync(workDir, { recursive: true });
   const checkpointPath = path.join(dir, 'media-checkpoint.json');
   const calls = { commons: 0, youtube: 0, still: 0 };
   const writeClip = (destPath) => fs.writeFileSync(destPath, Buffer.alloc(2048, 1));
-  const prevCooldown = process.env.MUSE_PDF_SOURCE_COOLDOWN_MS;
-  if (cooldownMs !== undefined) process.env.MUSE_PDF_SOURCE_COOLDOWN_MS = String(cooldownMs);
-  try {
-    const overrides = {
+  const overrides = {
       ...(mediaPlan ? { mediaPlan } : {}),
       commonsClipFn: async (query, clipFile) => {
         calls.commons += 1;
@@ -334,13 +331,9 @@ async function resolveWithStubs(dir, shots, { stubs, mediaPlan, cooldownMs } = {
       inputDigest: 'test-digest', overrides,
     });
     return { result, calls, projectDir, checkpointPath };
-  } finally {
-    if (prevCooldown === undefined) delete process.env.MUSE_PDF_SOURCE_COOLDOWN_MS;
-    else process.env.MUSE_PDF_SOURCE_COOLDOWN_MS = prevCooldown;
-  }
 }
 
-test('cool-down: a 429 re-opens the source once the cool-down expires (pass 1 and pass 2)', async () => {
+test('stop-on-429: one 429 stops Commons for the build (PDF §6) — no re-open in pass 1 or pass 2', async () => {
   const dir = tmp();
   try {
     let commonsCalls = 0;
@@ -349,46 +342,46 @@ test('cool-down: a 429 re-opens the source once the cool-down expires (pass 1 an
       shot(1, 'gta vi streets', 'context', 8, { kind: 'video', motion: 'static', animated: false }),
       shot(2, 'gta vi jason lucia', 'beat', 8, { kind: 'video', motion: 'static', animated: false }),
     ], {
-      cooldownMs: 30,
       mediaPlan: { youtubeUrls: ['https://www.youtube.com/watch?v=dQw4w9WgXcQ'] },
       stubs: {
         commons: async () => {
           commonsCalls += 1;
-          if (commonsCalls === 1) {
-            const err = new Error('PDF media: source wikimedia stopped for this build (HTTP 429)');
-            err.pdfSourceStopped = 'wikimedia';
-            throw err;
-          }
-          return { source: 'https://commons.wikimedia.org/wiki/File:Miami.webm', videoId: 'commons-miami' };
+          const err = new Error('PDF media: source wikimedia stopped for this build (HTTP 429)');
+          err.pdfSourceStopped = 'wikimedia';
+          throw err;
         },
         youtube: async (planUrls, clipFile) => (clipFile.includes('shot-3') ? { source: 'https://www.youtube.com/watch?v=dQw4w9WgXcQ', videoId: 'dQw4w9WgXcQ' } : null),
         still: async (query, imgStem) => {
-          // Sleep past the 30ms cool-down: the pause expires before
-          // shot 2 is attempted, so the source re-opens mid-pass-1 —
-          // the same time-based re-open that pass 2 relies on.
-          await new Promise((r) => setTimeout(r, 50));
-          return null;
+          const dest = `${imgStem}.jpg`;
+          fs.writeFileSync(dest, Buffer.alloc(2048, 9));
+          return { assetType: 'image', assetPath: `images/${path.basename(dest)}`, source: `https://example.com/still-${path.basename(imgStem)}.jpg` };
         },
       },
     });
-    // Call 1 throws (429) on shot 1; call 2 re-opens for shot 2 in
-    // pass 1; call 3 lands shot 3 via Commons first (PDF §5), so the
-    // YouTube rung is never reached for it; call 4 lands shot 1 in
-    // pass 2. YouTube is rung 2: tried for shot 1 in pass 1 only
-    // (rung + re-source round), never once Commons lands.
-    assert.equal(calls.commons, 4, 'Commons retried after the cool-down expired');
-    assert.equal(calls.youtube, 2, 'YouTube is rung 2: tried for shot 1 in pass 1 (rung + re-source) and never reached once Commons lands');
-    assert.equal(result.videoShotCount, 3, 'all three shots land a clip once the source re-opens');
-    assert.equal(result.mediaReport[1].source, 'https://commons.wikimedia.org/wiki/File:Miami.webm');
-    assert.equal(result.mediaReport[0].source, 'https://commons.wikimedia.org/wiki/File:Miami.webm', 'shot 1 lands its clip in pass 2');
-    assert.equal(result.mediaReport[2].source, 'https://commons.wikimedia.org/wiki/File:Miami.webm', 'shot 3 lands Commons first (PDF §5)');
+    // Call 1 throws (429) on shot 1 — Commons is then stopped for
+    // the build: never retried for shots 2-3, never in the re-source
+    // round, never in pass 2. The old 30ms cool-down re-opened it
+    // mid-pass-1 and burned the same doomed attempts again
+    // (TC039: 415 Commons 403s in 88 min). The film still
+    // completes: shot 3 lands its YouTube clip, shots 1-2 fall back
+    // to disclosed stills.
+    assert.equal(calls.commons, 1, 'Commons tried once, then stopped for the build');
+    assert.equal(commonsCalls, 1);
+    assert.equal(calls.youtube, 5, 'YouTube is rung 2: shots 1-2 try rung + re-source, shot 3 lands');
+    assert.equal(calls.still, 2, 'stills only for the two shots whose clip ladder missed');
+    assert.equal(result.videoShotCount, 1, 'shot 3 lands a clip');
+    assert.equal(result.imageShotCount, 2, 'shots 1-2 fall back to stills');
+    assert.equal(result.graphicShotCount, 0);
+    assert.equal(result.mediaReport[2].source, 'https://www.youtube.com/watch?v=dQw4w9WgXcQ');
+    assert.equal(result.mediaReport[0].assetType, 'image');
+    assert.equal(result.mediaReport[1].assetType, 'image');
     assert.deepEqual(result.mediaMisses, []);
   } finally {
     fs.rmSync(dir, { recursive: true, force: true });
   }
 });
 
-test('cool-down: inside the window the source stays paused for the rest of the job', async () => {
+test('stop-on-429: the source stays stopped for the rest of the job', async () => {
   const dir = tmp();
   try {
     let commonsCalls = 0;
@@ -396,7 +389,6 @@ test('cool-down: inside the window the source stays paused for the rest of the j
       shot(0, 'gta vi leonida map', 'hook'),
       shot(1, 'gta vi streets', 'context'),
     ], {
-      cooldownMs: 60 * 60 * 1000,
       mediaPlan: { youtubeUrls: ['https://www.youtube.com/watch?v=dQw4w9WgXcQ'] },
       stubs: {
         commons: async () => {
@@ -406,12 +398,12 @@ test('cool-down: inside the window the source stays paused for the rest of the j
           throw err;
         },
         // YouTube is rung 1 now: it lands shot 2, so Commons is only
-        // reached for shot 1 — where the 429 pauses it for the whole
-        // (long) cool-down. Shot 1 then resolves via disclosed reuse.
+        // reached for shot 1 — where the 429 stops it for the build.
+        // Shot 1 then resolves via disclosed reuse.
         youtube: async (planUrls, clipFile) => (clipFile.includes('shot-2') ? { source: 'https://www.youtube.com/watch?v=dQw4w9WgXcQ', videoId: 'dQw4w9WgXcQ' } : null),
       },
     });
-    assert.equal(commonsCalls, 1, 'Commons tried once, then paused for the whole (long) cool-down');
+    assert.equal(commonsCalls, 1, 'Commons tried once, then stopped for the build');
     assert.equal(calls.commons, 1);
   } finally {
     fs.rmSync(dir, { recursive: true, force: true });

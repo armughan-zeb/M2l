@@ -64,19 +64,21 @@ function mediaBudgets(env = process.env) {
   return {
     // PDF media pipeline (Dec 1 replacement — see the PDF pipeline
     // comment above resolveDocumentaryMedia): one attempt per
-    // download, no retries, no cool-downs, no egress pool, no agent
-    // lane, no ledger. A 429 pauses a source for the cool-down below
-    // instead of killing it for the build (5-min GTA VI test: one
-    // 429 at shot 4 stopped YouTube for the remaining 42 shots, so
-    // 11 planned IDs were never attempted — pass 2 re-opens the
-    // source once the cool-down expires).
+    // download, no retries, no egress pool, no agent lane, no
+    // ledger. A 429 or a hard 403 STOPS that source for the build
+    // (PDF §6/§10 — "One 429 means stop", "Stop at a 429 or a hard
+    // 403"), it does not pause-and-retry: the 10-minute cool-down
+    // that used to re-open a blocked source in pass 2 just re-burned
+    // the same doomed attempts (TC039: 415 Commons 403s in 88 min —
+    // the block lasted the whole build, the pauses only spaced the
+    // failures out). The verdict is per-day, not permanent: a
+    // stopped source is tested once on the next build day.
     commonsSearchTimeoutMs: envInt('MUSE_PDF_COMMONS_SEARCH_TIMEOUT_MS', 30000, env),
     ytDownloadTimeoutMs: envInt('MUSE_DOCUMENTARY_YT_DOWNLOAD_TIMEOUT_MS', 150000, env),
     ytSocketTimeoutSec: envInt('MUSE_DOCUMENTARY_YT_SOCKET_TIMEOUT_S', 15, env),
     ytTrimTimeoutMs: envInt('MUSE_DOCUMENTARY_YT_TRIM_TIMEOUT_MS', 60000, env),
     stillSearchTimeoutMs: envInt('MUSE_PDF_STILL_SEARCH_TIMEOUT_MS', 30000, env),
     stillDownloadTimeoutMs: envInt('MUSE_PDF_STILL_DOWNLOAD_TIMEOUT_MS', 30000, env),
-    sourceCooldownMs: envInt('MUSE_PDF_SOURCE_COOLDOWN_MS', 10 * 60 * 1000, env),
     // Render memory gate (Dec 3 low-memory update): default 256 MB (override
     // via MUSE_RENDER_MIN_FREE_MB) so low-RAM VMs can start chunked renders
     // cleanly while WAITING for a memory window if memory drops critically.
@@ -1286,16 +1288,20 @@ function pdfSourceStoppedError(source, detail) {
   error.pdfSourceStopped = source;
   return error;
 }
-// A 429 / bot-check pauses a source until `stoppedUntil.get(source)`;
-// pass 2 (minutes later) re-opens it instead of the build-wide stop
-// the PDF discipline originally used. Pure: (Map, source, nowMs) ->
-// boolean. Exported for tests.
+// A 429 / bot-check / hard 403 stops a source for the build
+// (PDF §6/§10); pass 2 does NOT re-open it. Pure:
+// (Map, source, nowMs) -> boolean. Exported for tests.
 function isPdfSourcePaused(stoppedUntil, source, nowMs = Date.now()) {
   const until = stoppedUntil?.get?.(source);
   return typeof until === 'number' && nowMs < until;
 }
-function pdfIs429Text(text) {
-  return /(^|\D)429(\D|$)|too many requests/i.test(String(text || ''));
+// A hard block in yt-dlp / fetch output: HTTP 429 (throttling) or
+// HTTP 403 (hard block — TC039: upload.wikimedia.org transcodes
+// 403ed 415 times in one build, and the old code only stopped on
+// 429, so every shot re-tried the same doomed downloads). Either
+// one stops that source for the build (PDF §6/§10).
+function pdfIsHardBlockText(text) {
+  return /(^|\D)(429|403)(\D|$)|too many requests/i.test(String(text || ''));
 }
 
 // Commons API, direct browsing of Commons (not a search engine):
@@ -1317,7 +1323,11 @@ async function searchCommonsVideos(query, { signal, timeoutMs, fetchFn } = {}) {
     return [];
   }
   if (!res.ok) {
-    if (res.status === 429) throw pdfSourceStoppedError('wikimedia', `HTTP ${res.status}`);
+    // PDF §6/§10: one 429 OR a hard 403 stops the source for the
+    // build. A 403 here is a block on the Commons API itself; the
+    // old code logged it and moved on, so every shot re-ran the
+    // same doomed search (TC039: hundreds of them).
+    if (res.status === 429 || res.status === 403) throw pdfSourceStoppedError('wikimedia', `HTTP ${res.status}`);
     log.info(`[documentary] Commons video search for "${query}" returned HTTP ${res.status} — moving on`);
     return [];
   }
@@ -1400,11 +1410,24 @@ async function downloadClipDirect(url, rawStem, { signal, timeoutMs, pythonBin, 
     '--no-cookies',
     '--no-playlist',
     '--no-warnings',
-    '--retries', '1',
+    // PDF §6/§10: one attempt each — no retry. '--retries 1'
+    // re-ran the extraction on every failure, doubling the
+    // doomed attempts.
+    '--retries', '0',
     '--socket-timeout', String(budgets.ytSocketTimeoutSec),
   ];
   if (isYoutube) {
     args.push('-f', 'bv*[height<=720]+ba', '--merge-output-format', 'mp4');
+    // Duration pre-check (PDF §5: YouTube is brief shots only): a
+    // 30-43 min video must never be fully downloaded for an 8s cut
+    // (TC039 paid for three of them, then rejected each at the
+    // duration bound). The filter reads the video's metadata
+    // before any byte is fetched, so a long video is skipped, not
+    // downloaded. Commons is NOT filtered here — its duration is
+    // already capped by pickCommonsVideo from the API metadata, and
+    // a direct file URL has no duration for the filter to read (it
+    // would skip everything).
+    args.push('--match-filter', `duration <= ${MAX_CLIP_DURATION_SEC}`);
   } else {
     args.push('-f', 'best[height<=720]');
   }
@@ -1418,9 +1441,14 @@ async function downloadClipDirect(url, rawStem, { signal, timeoutMs, pythonBin, 
     });
   } catch (error) {
     const text = `${error?.message || ''}\n${stderrText}`;
-    if (pdfIs429Text(text) || /sign in to confirm you.?re not a bot/i.test(text)) {
+    // PDF §6/§10: one 429 OR a hard 403 stops that source for the
+    // build. The old check only saw 429/bot text, so a Commons 403
+    // ("HTTP Error 403: Forbidden") fell through as a plain
+    // per-candidate miss and the next shot tried the same host
+    // again — 415 times in TC039.
+    if (pdfIsHardBlockText(text) || /sign in to confirm you.?re not a bot/i.test(text)) {
       const source = /youtu\.?be/i.test(String(url || '')) ? 'youtube' : 'wikimedia';
-      throw pdfSourceStoppedError(source, (text.split('\n').find((l) => /429|bot/i.test(l)) || 'blocked').trim());
+      throw pdfSourceStoppedError(source, (text.split('\n').find((l) => /429|403|bot/i.test(l)) || 'blocked').trim());
     }
     throw error;
   }
@@ -1432,7 +1460,14 @@ async function downloadClipDirect(url, rawStem, { signal, timeoutMs, pythonBin, 
     const files = fs.readdirSync(dir).filter((f) => f.startsWith(`${base}.`)).sort();
     if (files.length) produced = path.join(dir, files[files.length - 1]);
   } catch { /* ignore */ }
-  if (!produced) return null;
+  if (!produced) {
+    // yt-dlp exited 0 but wrote nothing: the duration filter
+    // skipped a too-long YouTube video, or the URL is unavailable.
+    // Either way there is nothing to verify — the caller moves to
+    // the next candidate and never retries this URL.
+    log.info(`[documentary] Clip download produced no file${label} (${url}) — skipped (duration filter, unavailable, or blocked)`);
+    return null;
+  }
   let size = 0;
   try {
     size = fs.statSync(produced).size;
@@ -1483,15 +1518,37 @@ async function verifyClipFile(filePath, minDur) {
   if (duration < Math.max(1.5, minDur) || duration > MAX_CLIP_DURATION_SEC) {
     return { ok: false, duration, frames: 0 };
   }
-  const frames = await probeClipFrames(filePath);
+  const frames = await probeClipFramesGate(filePath, duration, probe);
+  if (frames === 0) {
+    return { ok: false, duration, frames: 0 };
+  }
   let size = 0;
   try {
     size = fs.statSync(filePath).size;
   } catch { /* ignore */ }
-  if (frames <= 0 || size < 16384) {
+  if (size < 16384) {
     return { ok: false, duration, frames };
   }
   return { ok: true, duration, frames, width: Number(probe.width) || 0, height: Number(probe.height) || 0 };
+}
+
+// Frame count (PDF §7: "frames present") — but counting frames
+// DECODES the whole file, and the probe caps at 30s: a valid
+// 400-500s clip times out at frames=0 and is rejected AFTER paying
+// the full download (CZ012: two such YouTube clips, rejected twice
+// each). The PDF's check is a video stream + a sensible duration +
+// a real file size — all three are already proven in verifyClipFile
+// — and the trim step probes its 8-12s output, which is the real
+// backstop for an undecodable file. So count frames only when the
+// clip is short enough that the decode is cheap (<=120s); longer
+// clips report an fps-based frame estimate for the log instead.
+// Returns 0 only when frames were actually counted and came back
+// empty (a corrupt clip).
+async function probeClipFramesGate(filePath, duration, probe) {
+  if (Number(duration) > 120) {
+    return Math.round(Number(duration) * (Number(probe?.fps) || 30));
+  }
+  return probeClipFrames(filePath);
 }
 
 // Rung 2 — Wikimedia Commons clip for one shot. Up to 3 related
@@ -1553,24 +1610,35 @@ async function fetchCommonsClipPdf(query, destPath, rawStem, clipDur, ctx) {
   if (related.length === 0) return null;
   for (let k = 0; k < related.slice(0, 3).length; k += 1) {
     const video = related[k];
-    if (usedMediaUrls.has(video.url)) continue;
+    // Dead-URL memory: a candidate that failed once in this build
+    // is never re-extracted for another shot (TC039: same file,
+    // 41 attempts). `usedMediaUrls` only remembers successes.
+    if (usedMediaUrls.has(video.url) || ctx.deadMediaUrls?.has(video.url)) continue;
     if (video.duration > 0 && video.duration < clipDur) continue;
     let rawPath = null;
     try {
       rawPath = await (ctx.overrides?.downloadClipFn || downloadClipDirect)(video.url, `${rawStem}-${k}`, { signal, pythonBin: ctx.pythonBin, label: ` Commons "${video.title}"` });
     } catch (error) {
       if (error?.pdfSourceStopped) throw error;
+      ctx.deadMediaUrls?.add(video.url);
       log.info(`[documentary] Commons clip download failed for "${query}" (${video.title}): ${error.message}`);
       continue;
     }
-    if (!rawPath) continue;
+    if (!rawPath) {
+      ctx.deadMediaUrls?.add(video.url);
+      continue;
+    }
     const check = await verifyClipFile(rawPath, clipDur - 1);
     if (!check.ok) {
+      ctx.deadMediaUrls?.add(video.url);
       log.info(`[documentary] Commons clip for "${query}" (${video.title}) failed the ffprobe check (duration=${check.duration ?? 'n/a'}, frames=${check.frames ?? 0}) — trying the next candidate`);
       continue;
     }
     const ok = await trimDownloadedClip(rawPath, destPath, clipDur, ctx.renderWidth, ctx.renderHeight, { signal, label: ` Commons "${video.title}"` });
-    if (!ok) continue;
+    if (!ok) {
+      ctx.deadMediaUrls?.add(video.url);
+      continue;
+    }
     usedMediaUrls.add(video.url);
     log.info(`[documentary] Commons clip ready for "${query}" (${video.title}, ${check.width}x${check.height}, ${check.duration.toFixed(1)}s)`);
     return { path: destPath, source: video.source, videoId: freeClipVideoId(video.url), title: video.title };
@@ -1586,9 +1654,9 @@ async function fetchCommonsClipPdf(query, destPath, rawStem, clipDur, ctx) {
 // combined formats any more; see downloadClipDirect), ffprobe
 // after, first verified trim wins. The trim starts 10s in
 // to skip the intro when the raw file is long enough (the cut the
-// old --download-sections used to take). A 429 / bot-check pauses
-// YouTube until the cool-down expires (the resolver re-opens it in
-// pass 2). Plan entries are strings or { url, title } (title is
+// old --download-sections used to take). A 429 / hard 403 stops
+// YouTube for the build (PDF §6 — the resolver never re-opens it).
+// Plan entries are strings or { url, title } (title is
 // relatedness-gated first). The caller passes the shot's sourceUrl
 // first, then the media plan's per-shot URLs, then the global
 // fallback list — up to 6 are tried (3 per-shot + 3 global),
@@ -1609,8 +1677,12 @@ async function fetchYoutubeDirectClipPdf(urls, destPath, rawStem, clipDur, ctx) 
     const url = String(typeof entry === 'string' ? entry : entry?.url || '').trim();
     if (!url || seenUrls.has(url)) continue;
     seenUrls.add(url);
+    // Dead-URL memory: a URL (or video ID) that failed once in this
+    // build is dropped before the cap, so the re-source round never
+    // re-downloads the URLs rung 2 just failed on.
+    if (ctx.deadMediaUrls?.has(url)) continue;
     const id = normalizeYoutubeVideoId(url);
-    if (id && ctx.usedVideoIds.has(id)) continue;
+    if (id && (ctx.usedVideoIds.has(id) || ctx.deadVideoIds?.has(id))) continue;
     list.push(entry);
     if (list.length >= 6) break;
   }
@@ -1625,18 +1697,27 @@ async function fetchYoutubeDirectClipPdf(urls, destPath, rawStem, clipDur, ctx) 
       continue;
     }
     const id = normalizeYoutubeVideoId(url);
-    if (id && ctx.usedVideoIds.has(id)) continue;
+    if (id && (ctx.usedVideoIds.has(id) || ctx.deadVideoIds?.has(id))) continue;
+    const markDead = () => {
+      ctx.deadMediaUrls?.add(url);
+      if (id) ctx.deadVideoIds?.add(id);
+    };
     let rawPath = null;
     try {
       rawPath = await (ctx.overrides?.downloadClipFn || downloadClipDirect)(url, `${rawStem}-${k}`, { signal: ctx.signal, pythonBin: ctx.pythonBin, label: ` YouTube ${id || url}` });
     } catch (error) {
       if (error?.pdfSourceStopped) throw error;
+      markDead();
       log.info(`[documentary] YouTube direct download failed (${id || url}): ${error.message}`);
       continue;
     }
-    if (!rawPath) continue;
+    if (!rawPath) {
+      markDead();
+      continue;
+    }
     const check = await verifyClipFile(rawPath, clipDur - 1);
     if (!check.ok) {
+      markDead();
       log.info(`[documentary] YouTube clip for (${id || url}) failed the ffprobe check (duration=${check.duration ?? 'n/a'}, frames=${check.frames ?? 0}) — trying the next URL`);
       continue;
     }
@@ -1644,7 +1725,10 @@ async function fetchYoutubeDirectClipPdf(urls, destPath, rawStem, clipDur, ctx) 
     // (past the intro) when the raw file is long enough, else 0.
     const startSec = check.duration > 10 + clipDur ? 10 : 0;
     const ok = await trimDownloadedClip(rawPath, destPath, clipDur, ctx.renderWidth, ctx.renderHeight, { signal: ctx.signal, label: ` YouTube ${id || url}`, startSec });
-    if (!ok) continue;
+    if (!ok) {
+      markDead();
+      continue;
+    }
     if (id) ctx.usedVideoIds.add(id);
     ctx.usedMediaUrls.add(url);
     ctx.ytClipsAccepted = (ctx.ytClipsAccepted || 0) + 1;
@@ -1844,14 +1928,26 @@ async function resolveDocumentaryMedia({
   const niche = deriveNicheAnchors(job, shots.map((s) => s.query).join(' '));
   const jobWithNiche = niche ? { ...job, niche } : job;
   if (niche) log.info(`[documentary] PDF media niche: ${niche.franchise} (anchor "${niche.label}") — stills and clips must carry a niche signal`);
-  // A 429 / bot-check pauses a source until the cool-down expires
-  // (budgets.sourceCooldownMs), it does not kill it for the build:
-  // the 5-min GTA VI test stopped YouTube at shot 4 and 11 planned
-  // IDs were never attempted. Pass 2 runs minutes later, so the
-  // pause has usually expired by then and the rung retries.
+  // A 429 / hard 403 STOPS a source for the build (PDF §6/§10 —
+  // "One 429 means stop", "Stop at a 429 or a hard 403"). The
+  // 10-minute cool-down that used to re-open it in pass 2 only
+  // re-burned the same doomed attempts: TC039's Commons 403s lasted
+  // the whole 88-minute build, CZ018's the whole 66 minutes. The
+  // verdict is per-day, not permanent — the source is tested once
+  // on the next build day. `stoppedUntil` holds Infinity for a
+  // stopped source; isPdfSourcePaused reads it like any deadline.
   const stoppedUntil = new Map();
   const usedVideoIds = new Set();
   const usedMediaUrls = new Set();
+  // Dead-URL memory (Dec 9 fix): a URL that failed to download or
+  // failed ffprobe is never attempted again in this build — not by
+  // the next shot, not by the re-source round, not by pass 2.
+  // TC039 tried "Golden State Valkyries ... 44.webm" 41 times and
+  // "Types of Evacuations from California OES.ogv" 37 times: the
+  // Commons search returns the same top files for similar queries,
+  // and nothing remembered the failures.
+  const deadMediaUrls = new Set();
+  const deadVideoIds = new Set();
   const usedAssetPaths = new Set();
   const imageRegistry = createImageRegistry();
   const mediaSources = [];
@@ -1902,7 +1998,7 @@ async function resolveDocumentaryMedia({
   const ctx = {
     signal, pythonBin, job: jobWithNiche, topicTag, projectDir, workDir,
     renderWidth, renderHeight, budgets, overrides,
-    stoppedUntil, usedVideoIds, usedMediaUrls, imageRegistry,
+    stoppedUntil, usedVideoIds, usedMediaUrls, deadMediaUrls, deadVideoIds, imageRegistry,
     ytClipBudget, ytClipsAccepted: 0,
   };
 
@@ -1962,10 +2058,6 @@ async function resolveDocumentaryMedia({
     // Rung 1 — Wikimedia Commons FIRST (PDF §5: Commons carries
     // the film, YouTube only punctuates).
     if (!isPdfSourcePaused(stoppedUntil, 'wikimedia')) {
-      if (stoppedUntil.has('wikimedia')) {
-        stoppedUntil.delete('wikimedia');
-        log.info('[documentary] Wikimedia re-opened after the cool-down — retrying the rung');
-      }
       try {
         const commonsFn = overrides.commonsClipFn || fetchCommonsClipPdf;
         const fetched = await commonsFn(query, clipFile, rawStem, clipDur, ctx);
@@ -1976,8 +2068,8 @@ async function resolveDocumentaryMedia({
         recordAttempt('commons', query, 'miss');
       } catch (error) {
         if (error?.pdfSourceStopped === 'wikimedia') {
-          stoppedUntil.set('wikimedia', Date.now() + budgets.sourceCooldownMs);
-          log.info(`[documentary] Wikimedia PAUSED for this build (one 429 = pause ${Math.round(budgets.sourceCooldownMs / 1000)}s) — remaining shots skip Commons until the cool-down expires`);
+          stoppedUntil.set('wikimedia', Infinity);
+          log.info('[documentary] Wikimedia STOPPED for this build (PDF §6 — one 429/403 stops the source) — remaining shots skip Commons');
         } else {
           log.info(`[documentary] Commons clip failed for shot ${i + 1}: ${error.message}`);
         }
@@ -1993,10 +2085,6 @@ async function resolveDocumentaryMedia({
     // of film) is enforced here — once spent, remaining video shots
     // use Commons/stills only.
     if (!isPdfSourcePaused(stoppedUntil, 'youtube')) {
-      if (stoppedUntil.has('youtube')) {
-        stoppedUntil.delete('youtube');
-        log.info('[documentary] YouTube re-opened after the cool-down — retrying the rung');
-      }
       if ((ctx.ytClipsAccepted || 0) >= ctx.ytClipBudget) {
         log.info(`[documentary] Shot ${i + 1}: YouTube clip budget reached (${ctx.ytClipsAccepted}/${ctx.ytClipBudget}, PDF §6 — 4 per 60s) — skipping the YouTube rung`);
         recordAttempt('youtube', '', 'skipped: clip budget reached');
@@ -2017,8 +2105,8 @@ async function resolveDocumentaryMedia({
             recordAttempt('youtube', planUrls[0], 'miss');
           } catch (error) {
             if (error?.pdfSourceStopped === 'youtube') {
-              stoppedUntil.set('youtube', Date.now() + budgets.sourceCooldownMs);
-              log.info(`[documentary] YouTube PAUSED for this build (one 429 = pause ${Math.round(budgets.sourceCooldownMs / 1000)}s) — remaining shots skip YouTube until the cool-down expires`);
+              stoppedUntil.set('youtube', Infinity);
+              log.info('[documentary] YouTube STOPPED for this build (PDF §6 — one 429/403 stops the source) — remaining shots skip YouTube');
             } else {
               log.info(`[documentary] YouTube direct clip failed for shot ${i + 1}: ${error.message}`);
             }
@@ -2046,8 +2134,8 @@ async function resolveDocumentaryMedia({
             recordAttempt('commons-resource', simple, 'miss');
           } catch (error) {
             if (error?.pdfSourceStopped === 'wikimedia') {
-              stoppedUntil.set('wikimedia', Date.now() + budgets.sourceCooldownMs);
-              log.info(`[documentary] Wikimedia PAUSED for this build (one 429 = pause ${Math.round(budgets.sourceCooldownMs / 1000)}s) — remaining shots skip Commons until the cool-down expires`);
+              stoppedUntil.set('wikimedia', Infinity);
+              log.info('[documentary] Wikimedia STOPPED for this build (PDF §6 — one 429/403 stops the source) — remaining shots skip Commons');
             } else {
               log.info(`[documentary] Commons re-source failed for shot ${i + 1}: ${error.message}`);
             }
@@ -2071,8 +2159,8 @@ async function resolveDocumentaryMedia({
             recordAttempt('youtube-resource', planUrls[0], 'miss');
           } catch (error) {
             if (error?.pdfSourceStopped === 'youtube') {
-              stoppedUntil.set('youtube', Date.now() + budgets.sourceCooldownMs);
-              log.info(`[documentary] YouTube PAUSED for this build (one 429 = pause ${Math.round(budgets.sourceCooldownMs / 1000)}s) — remaining shots skip YouTube until the cool-down expires`);
+              stoppedUntil.set('youtube', Infinity);
+              log.info('[documentary] YouTube STOPPED for this build (PDF §6 — one 429/403 stops the source) — remaining shots skip YouTube');
             } else {
               log.info(`[documentary] YouTube re-source failed for shot ${i + 1}: ${error.message}`);
             }
@@ -3169,6 +3257,7 @@ module.exports = {
   hasNicheSignal,
   anchorQuery,
   isPdfSourcePaused,
+  pdfIsHardBlockText,
   ensureVideoPlannedStillsMove,
   CLOSING_STILL_MOTION,
   MAX_COMMONS_CLIP_DURATION_SEC,

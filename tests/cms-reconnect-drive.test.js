@@ -176,23 +176,30 @@ test('executeDriveJob appends every progress report to a durable outbox, in orde
   // real path) the '90% · Validating rendered master' report only exists
   // on the full-pipeline branch — the offline render validates itself.
   // What matters is that every report that DID happen is queued,
-  // including the 55/74 reports the 25s sheet throttle skipped.
+  // including the 55/74 reports the 25s sheet throttle skipped, and
+  // the 100% completion (Dec 8, 2026 — autocontinue: without it a
+  // restart would replay the stale 95% "uploading" event for a job
+  // that already landed).
   assert.deepEqual(
     events.map(e => e.progress),
-    [25, 55, 74, 95],
+    [25, 55, 74, 95, 100],
     'every report must be queued in order, including the ones the 25s sheet throttle skipped'
   );
   assert.ok(events.every(e => e.stage === 'Drive'), 'all Drive events carry stage Drive');
   assert.ok(events.every(e => typeof e.eventId === 'string' && e.eventId.length > 0), 'every event has an id for dedupe/ack');
   assert.match(events[2].detail, /Rendered frame 1332\/1800/);
   // jobRunner's reader must see the same file (one format, shared drain).
-  assert.deepEqual(jobRunner.readProgressOutbox(workDir).map(e => e.progress), [25, 55, 74, 95]);
+  assert.deepEqual(jobRunner.readProgressOutbox(workDir).map(e => e.progress), [25, 55, 74, 95, 100]);
 
   // The shared latest-state readers must see the Drive job's real
   // stage too: before this fix the heartbeat read progress.json (never
-  // written for Drive jobs) and reported every Drive job at 0%.
-  assert.equal(jobRunner.readProgressCheckpoint(workDir).progress, 95);
-  assert.match(jobRunner.readProgressCheckpoint(workDir).detail, /Uploading .* to Drive Videos/);
+  // written for Drive jobs) and reported every Drive job at 0%. After
+  // a completed delivery the checkpoint says 100% / Saved in Drive
+  // Videos (Dec 8, 2026 — autocontinue), never the stale 95%
+  // "uploading" — otherwise the orphan scan cannot tell a finished
+  // job from a delivery that never landed.
+  assert.equal(jobRunner.readProgressCheckpoint(workDir).progress, 100);
+  assert.match(jobRunner.readProgressCheckpoint(workDir).detail, /Saved in Drive Videos/);
   assert.ok(fs.existsSync(path.join(workDir, 'progress.json')), 'progress.json must exist for the shared readers');
   assert.ok(fs.existsSync(path.join(workDir, 'progress-checkpoint.json')), 'progress-checkpoint.json stays as the alias');
 });

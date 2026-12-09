@@ -59,6 +59,7 @@ const { startResidentInbox, probeInbox, createInboxReadiness } = require('./lib/
 const { resolveVideoStyle, ENGINES } = require('./lib/videoStyle');
 const driveClient = require('./lib/driveClient');
 const driveQueue = require('./lib/driveQueue');
+const autocontinue = require('./lib/autocontinue');
 const { runMemoryJanitor } = require('./lib/memoryJanitor');
 const { isWatchdogIdle } = require('./lib/watchdogIdle');
 
@@ -826,7 +827,7 @@ async function startCommand(args) {
   let lastPollSuccessAt = Date.now();
   let pendingResumeClaimsReqId = '';
   let pollFailures = 0;
-  let lastOrphanDivertAt = 0;
+  let lastStuckDivertAt = 0;
   // Expedited CMS re-probe while offline (Dec 3, 2026): one timer only,
   // so a recovered CMS is noticed within seconds, not on the next 20s
   // heartbeat tick.
@@ -881,7 +882,7 @@ async function startCommand(args) {
   // 3-hour CMS outage ran ~70 fallback attempts with zero log lines.
   let lastDriveScanSummary = '';
   let drivePassRunning = false;
-  const discoverDriveCandidate = async () => {
+  const discoverDriveCandidate = async ({ preferTaskIds = [], preferTitles = [] } = {}) => {
     let savedDrive = driveClient.loadSavedDriveConfig();
     if (!savedDrive.clientId || !savedDrive.refreshToken) {
       await syncDriveCredentialsFromCms({ force: true }).catch(() => {});
@@ -898,8 +899,15 @@ async function startCommand(args) {
     }
     const drive = driveClient.createDriveClient(creds);
     const channelReports = [];
+    // Quota parks (Dec 8, 2026 — autocontinue): titles whose delivery
+    // failed on a full Drive are excluded from the pick until their
+    // park expires, so the scan never nominates a title the claim
+    // would only have to skip.
+    const quotaParkMs = Math.max(1000, Number(process.env.MUSE_DRIVE_QUOTA_PARK_MS) || autocontinue.QUOTA_PARK_MS_DEFAULT);
+    const excludeTaskIds = [...autocontinue.readQuotaParks(config.WORK_ROOT, { parkMs: quotaParkMs }).keys()].filter(Boolean);
     const nextCand = await driveQueue.selectNextRootChannelCandidate(drive, rootId, {
       retryUncompleted: true, queuedOnly: true, workerName: saved.agentName || 'Muse Worker',
+      preferTaskIds, preferTitles, excludeTaskIds,
       onChannelScanned: (report) => { channelReports.push(report); }
     });
     lastDriveScanSummary = driveQueue.formatDriveScanSummary(channelReports, nextCand);
@@ -907,17 +915,35 @@ async function startCommand(args) {
     return nextCand ? { drive, rootId, creds, nextCand } : null;
   };
 
-  const tryDriveCloudQueuePass = async (reasonLabel, { awaitScan = false } = {}) => {
+  // One background Drive scan at most: the in-flight scan's result is
+  // what the next pass uses, so starting a second one would only
+  // stack sheet reads. Returns the scan promise for awaiters.
+  const startDriveScan = (opts = {}) => {
+    driveScan = discoverDriveCandidate(opts)
+      .then(candidate => { driveCandidate = candidate; })
+      .catch(error => log.warn('[DriveFallback] Drive queue scan failed: ' + error.message))
+      .finally(() => { driveScan = null; });
+    return driveScan;
+  };
+
+  const tryDriveCloudQueuePass = async (reasonLabel, { awaitScan = false, preferTaskIds = [], preferTitles = [] } = {}) => {
     if (args['no-drive-fallback'] === true || stopping || abort.signal.aborted) return false;
     if (drivePassRunning) {
       log.info(`[DriveFallback] ${reasonLabel}: a Drive pass is already running — skipping this attempt`);
       return false;
     }
+    // Autocontinue stuck divert (Dec 8, 2026 — VE010): the pass must
+    // claim the STUCK title, not whatever the background scan picked
+    // before the stuck work was found. Force a fresh scan carrying
+    // the preference and wait for it — the stuck divert is the
+    // priority path, worth one scan.
+    if (preferTaskIds.length > 0 || preferTitles.length > 0) {
+      driveCandidate = null;
+      startDriveScan({ preferTaskIds, preferTitles });
+      awaitScan = true;
+    }
     if (!driveCandidate && !driveScan) {
-      driveScan = discoverDriveCandidate()
-        .then(candidate => { driveCandidate = candidate; })
-        .catch(error => log.warn('[DriveFallback] Drive queue scan failed: ' + error.message))
-        .finally(() => { driveScan = null; });
+      startDriveScan();
     }
     if ((awaitScan || once) && driveScan) await driveScan;
     else if (driveScan) {
@@ -933,6 +959,23 @@ async function startCommand(args) {
     const { drive, rootId, creds, nextCand } = driveCandidate;
     driveCandidate = null;
     drivePassRunning = true;
+    // Published-video cleanup (Dec 9, 2026 — Armughan order): when
+    // the Drive is low, delete the Drive copies of videos already
+    // published to YouTube (local master kept) BEFORE producing /
+    // uploading, so the space it frees is usable in this same pass.
+    // A finished master saved locally while the Drive was full goes
+    // up the moment space is available. Best-effort: a cleanup
+    // failure never blocks the pass.
+    try {
+      const cleanup = await driveQueue.runPublishedCleanupPass(drive, rootId, {
+        workRoot: config.WORK_ROOT
+      });
+      if (cleanup.ran && cleanup.deleted.length > 0) {
+        log.info(`[DriveFallback] ${reasonLabel}: published-video cleanup freed ${cleanup.bytesFreed} bytes (${cleanup.deleted.length} file(s)) before the pass`);
+      }
+    } catch (cleanupErr) {
+      log.warn(`[DriveCleanup] Cleanup pass failed (${cleanupErr?.message || cleanupErr}) — continuing with the Drive pass anyway`);
+    }
     try {
       log.info(`${reasonLabel}: picking next Drive Cloud Queue job from "${nextCand.channelName}"`);
       const res = await driveQueue.runOfflineDriveQueue({
@@ -949,6 +992,8 @@ async function startCommand(args) {
         voice: String(args.voice || '').trim(),
         channelDefaults: Array.isArray(creds?.channelDefaults) ? creds.channelDefaults : [],
         retryUncompleted: true,
+        preferTaskIds,
+        preferTitles,
         workerName: saved.agentName || 'Muse Worker',
         onProgress: (job, detail) => {
           current = { jobId: job.jobId, stage: 'Drive', progress: Number(detail.match(/(\d{1,3})%/)?.[1]) || 0, detail };
@@ -957,6 +1002,16 @@ async function startCommand(args) {
       });
       if (res.completedCount > 0) {
         log.info(`Drive Cloud Queue finished ${res.completedCount} video(s) while ${reasonLabel.toLowerCase()}`);
+      }
+      // Hungry claiming (Dec 8, 2026 — autocontinue): a job just
+      // settled, so warm the NEXT candidate scan now, in the
+      // background, while the loop goes back to the CMS poll. The
+      // next Drive claim then finds a candidate already cached
+      // instead of waiting a whole scan cycle. Bounded by
+      // shouldWarmNextDriveScan: at most one background scan, only
+      // when no scan is running and no candidate is cached.
+      if (autocontinue.shouldWarmNextDriveScan({ ranJob: res.completedCount > 0 || res.failedCount > 0, scanRunning: Boolean(driveScan), hasCandidate: Boolean(driveCandidate) })) {
+        startDriveScan();
       }
       return res.completedCount > 0 || res.failedCount > 0;
     } catch (driveErr) {
@@ -976,10 +1031,7 @@ async function startCommand(args) {
   // the passes already use; a failure here only logs, it never blocks
   // startup or the CMS poll loop.
   if (!once && args['no-drive-fallback'] !== true && !driveScan && !driveCandidate) {
-    driveScan = discoverDriveCandidate()
-      .then(candidate => { driveCandidate = candidate; })
-      .catch(error => log.warn('[DriveFallback] Drive queue scan failed: ' + error.message))
-      .finally(() => { driveScan = null; });
+    startDriveScan();
   }
 
   const schedulePostHeartbeatSync = (response, activeSnapshot, jobIdSnapshot) => {
@@ -1421,21 +1473,34 @@ async function startCommand(args) {
       continue;
     }
     if (abort.signal.aborted) break;
-    // Orphaned Drive delivery (Dec 7, 2026 — VE016): a finished master
-    // whose upload never completed and whose marker is gone must get
-    // first shot before a NEW job is claimed. The Drive pass itself
-    // still decides pickability (lease expiry, attempts, ownership),
-    // so this can never double-claim or resurrect another worker's
-    // job. Throttled to once a minute so a stuck orphan cannot spam
-    // Drive scans on every 3s poll tick.
+    // Autocontinue stuck work (Dec 8, 2026 — VE010): before ANY new
+    // claim, stuck work gets first shot, in priority order — (a)
+    // finished masters with no delivery receipt (orphans), then (b)
+    // in-progress jobs with verified local checkpoints but no live
+    // claim (expired lease / cleared marker / lease-lost tombstone
+    // with adoptable checkpoints). The Drive pass re-claims the
+    // stuck title (strict claim + checkpoint adoption, never a
+    // restart from scratch) and only then is fresh work considered.
+    // A stuck job is never silently skipped in favour of a fresh
+    // one. Throttled to once a minute so a quota-parked or
+    // unclaimable stuck job cannot spam Drive scans on every 3s
+    // poll tick; the active job itself is never treated as stuck.
     if (!once && args['no-drive-fallback'] !== true
-      && Date.now() - lastOrphanDivertAt >= 60_000
-      && jobRunner.findOrphanedDriveDeliveries(config.WORK_ROOT).length > 0) {
-      lastOrphanDivertAt = Date.now();
-      const ranDrive = await tryDriveCloudQueuePass('Orphaned Drive delivery');
-      if (ranDrive) {
-        if (once) break;
-        continue;
+      && Date.now() - lastStuckDivertAt >= 60_000) {
+      const activeIds = new Set(
+        [current?.jobId, config.readActiveJob()?.jobId].filter(Boolean)
+      );
+      const orphans = jobRunner.findOrphanedDriveDeliveries(config.WORK_ROOT);
+      const stuckJobs = autocontinue.findStuckDriveJobs(config.WORK_ROOT, { activeJobIds: activeIds });
+      const stuckWork = autocontinue.orderStuckWork({ orphans, stuckJobs });
+      if (stuckWork.total > 0) {
+        lastStuckDivertAt = Date.now();
+        log.info(`[Autocontinue] ${stuckWork.total} stuck job(s) before any new claim: ${stuckWork.items.map(i => `${i.kind} ${i.taskId || i.jobId} "${i.title || ''}"`).join('; ')}`);
+        const ranDrive = await tryDriveCloudQueuePass('Autocontinue stuck work', { preferTaskIds: stuckWork.taskIds, preferTitles: stuckWork.titles });
+        if (ranDrive) {
+          if (once) break;
+          continue;
+        }
       }
     }
     lastPollAttemptAt = Date.now();

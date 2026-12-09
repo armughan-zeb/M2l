@@ -35,12 +35,12 @@ const path = require('node:path');
 const { hasRecentJobActivity, isWatchdogIdle, DEFAULT_RECENT_ACTIVITY_MS } = require('../lib/watchdogIdle');
 const { findOrphanedDriveDeliveries } = require('../lib/jobRunner');
 
-function writeProgress(dir, { stage = 'Drive', progress = 95, mtimeMs = Date.now() } = {}) {
+function writeProgress(dir, { stage = 'Drive', progress = 95, mtimeMs = Date.now(), detail = null } = {}) {
   fs.mkdirSync(dir, { recursive: true });
   const file = path.join(dir, 'progress.json');
   fs.writeFileSync(file, JSON.stringify({
     stage, progress,
-    detail: `${progress}% · Uploading Test - VE016.mp4 to Drive Videos`,
+    detail: detail ?? `${progress}% · Uploading Test - VE016.mp4 to Drive Videos`,
     updatedAt: new Date(mtimeMs).toISOString(),
   }) + '\n', 'utf8');
   fs.utimesSync(file, new Date(mtimeMs), new Date(mtimeMs));
@@ -107,9 +107,9 @@ test('watchdog idle: a missing work root is idle, not an error', () => {
 
 // --- orphaned Drive deliveries -------------------------------------------
 
-function orphanDir(root, jobId, { stage = 'Drive', masterBytes = 169046552, receipt = false, leaseLost = false, progress = 95 } = {}) {
+function orphanDir(root, jobId, { stage = 'Drive', masterBytes = 169046552, receipt = false, leaseLost = false, progress = 95, detail = null } = {}) {
   const dir = path.join(root, jobId);
-  writeProgress(dir, { stage, progress });
+  writeProgress(dir, { stage, progress, detail });
   if (masterBytes > 0) {
     // Sparse file: the byte count is real (stat size) without writing
     // 169 MB into the 512 MB /tmp tmpfs.
@@ -138,12 +138,31 @@ test('orphan scan: finds a Drive-stage job with a finished master and no receipt
   }
 });
 
+test('orphan scan: finds a job killed during Drive setup — stage still video, detail says uploading to Drive (CR012 shape)', () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'auto-reconnect-orphan-cr012-'));
+  try {
+    orphanDir(root, 'r_mxd8xxeurr2ghj', {
+      stage: 'video',
+      progress: 99,
+      masterBytes: 161865177,
+      detail: 'Uploading ORIGINAL master to Google Drive (The Regency Act The Forgotten Law That Could Strip the King of Power Overnight - CR012.mp4, 162 MB) — no transcode, no shrink, no size cap',
+    });
+    const found = findOrphanedDriveDeliveries(root);
+    assert.equal(found.length, 1);
+    assert.equal(found[0].jobId, 'r_mxd8xxeurr2ghj');
+    assert.equal(found[0].masterBytes, 161865177);
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
 test('orphan scan: skips delivered jobs, lease-lost jobs, non-Drive stages, and missing masters', () => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'auto-reconnect-orphan-skip-'));
   try {
     orphanDir(root, 'drv_done_1', { receipt: true });
     orphanDir(root, 'drv_lost_1', { leaseLost: true });
     orphanDir(root, 'drv_media_1', { stage: 'media' });
+    orphanDir(root, 'drv_render_1', { stage: 'video', progress: 87, detail: 'Rendered frame 12379/17730 (87%)' });
     orphanDir(root, 'drv_nomaster_1', { masterBytes: 0 });
     orphanDir(root, 'drv_ve016_8');
     const found = findOrphanedDriveDeliveries(root);
