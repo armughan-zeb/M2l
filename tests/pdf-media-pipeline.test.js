@@ -299,6 +299,10 @@ test('downloadClipDirect: Commons uses best<=720p full download; a 429 stops the
     assert.ok(out && out.endsWith('.mp4'));
     const args = readFakeLog(logPath)[0];
     assert.equal(args[args.indexOf('-f') + 1], 'best[height<=720]');
+    // Wikimedia 403s yt-dlp's default Chrome UA on upload.wikimedia.org;
+    // automated clients must identify themselves (Dec 11 2026 proof:
+    // descriptive UA 206, browser UA 403 on the same URL).
+    assert.equal(args[args.indexOf('--user-agent') + 1], 'VidzeoMuseDocumentary/1.0');
     assert.ok(!args.includes('--download-sections'), 'Commons has no section download');
     assert.ok(!args.includes('--match-filter'), 'Commons has no duration filter (a direct file URL carries no duration metadata for it to read)');
 

@@ -155,7 +155,8 @@ function buildScriptMessages(job) {
         '1. Spell numbers and dates as they should sound when spoken aloud.',
         '2. Output plain spoken narration paragraphs ONLY — no markdown, no headings, no bullet lists, no stage directions.',
         '3. Ground every claim in documented reality; never invent facts or filler repetition.',
-        rules ? `4. Channel script rules: ${rules}` : '',
+        '4. SOUNDBITE LEAD-INS: ONLY where the script itself calls for hearing a named person\'s own voice as evidence (a known public speech/interview moment the narration is discussing) — never as decoration, never where the narration does not set it up. Write the lead-in as a COMPLETE sentence that ends cleanly (the edit pauses narration only AFTER that sentence finishes, plays 3-5 seconds of the person speaking, then resumes with the next COMPLETE sentence). The narration must never stop mid-sentence for a clip, and the sentence after must stand alone whether or not the clip plays. Do NOT quote the full line in narration. At most one lead-in per ~3 minutes; never force one where no real speech moment exists.',
+        rules ? `5. Channel script rules: ${rules}` : '',
       ].filter(Boolean).join('\n');
 
   const userParts = [

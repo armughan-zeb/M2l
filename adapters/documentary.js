@@ -126,6 +126,12 @@ const SHOTS_PLAN_SCHEMA = {
               durationSec: { type: 'number' },
               query: { type: 'string' },
               sourceUrl: { type: 'string' },
+              sourceUrls: { type: 'array', items: { type: 'string' } },
+              soundbite: { type: 'boolean' },
+              speaker: { type: 'string' },
+              quote: { type: 'string' },
+              sourceStartSec: { type: 'number' },
+              stockOk: { type: 'boolean' },
               title: { type: 'string' },
               sub: { type: 'string' },
               callout: { type: 'string' },
@@ -345,7 +351,7 @@ function buildShotsPlanMessages({ title, scriptText, voiceDurationSec, targetDur
     '     * `staggered_kinetic_reveal` or `editorial_title_slate`: asymmetric kinetic/outline title in `upper_left`, `mid_left`, or `center` — NEVER start every film with the same bottom caption bar!',
     recentAvoid ? `   - STRICTLY avoid repeating recent video aesthetics: ${recentAvoid}.` : '',
     '3. RENDER ENGINE DISCIPLINE (FFmpeg Idle vs Remotion Animation/Motion-Graphics):',
-    '   - Mix `kind: "video"` (real yt-dlp/stock documentary clips) and `kind: "image"` (archival photography/evidence stills).',
+    `   - CLIP SHARE — 40-50% OF SHOTS ARE CLIPS, REST ARE IMAGES (percentage of the shot count, never a fixed 8-11): of the ~${targetShots} shots, plan ${Math.round(targetShots * 0.4)}-${Math.round(targetShots * 0.5)} as \`kind: "video"\` (real yt-dlp/stock documentary clips) and the rest as \`kind: "image"\` (archival photography/evidence stills). Spread video shots evenly through the film, alternating with stills — never cluster them. Every video shot is an ATTEMPT: one that finds no clip falls back to a still, so plan the full share.`,
     '   - Use `layout: "media_hold"` for ~55-65% of shots:',
     '     * For natural live B-roll clips & calm static still holds where no camera sweep is needed: set `animated: false`, `motion: "static"`, `transition: "cut" | "cross_dissolve"` (rendered fast via FFmpeg).',
     '     * For dynamic animated images (archival photos brought to life with Ken Burns / pan / parallax) or dramatic camera clips: set `animated: true` and pick dynamic motion (`ken_burns_push`, `pull_out_reveal`, `pan_left`, `pan_right`, `pan_vertical`, `diagonal_drift`, `cinematic_parallax`, `alternate_zoom`) (rendered smoothly via Remotion).',
@@ -366,7 +372,9 @@ function buildShotsPlanMessages({ title, scriptText, voiceDurationSec, targetDur
     '9. NICHE ANCHOR IN EVERY QUERY (strict — a shot whose query does not name the niche returns generic stock, not this video\'s media, and is rejected downstream): every `query` MUST name this video\'s game/topic explicitly as its first words'
       + (planNiche ? ` — the niche anchor for this video is "${planNiche.label}" (setting/character words such as ${planNiche.extraAnchors.slice(0, 4).join(', ') || 'its own names'} count too)` : ' (e.g. "GTA VI", "Leonida", "Lucia", "Jason" for a GTA VI video)')
       + ' — plus viewpoint + entity words from the narration. NEVER write a scene-only query ("empty street at night", "bank teller glancing up"): a query with no niche anchor is useless.',
-    '10. VIDEO SHOTS CARRY THEIR CLIP URL (`sourceUrl`) — COMMONS CARRIES THE FILM, YOUTUBE PUNCTUATES (PDF §5-6): most `kind: "video"` shots must be footage Wikimedia Commons can supply for the beat (real-world/documentary footage); YouTube is punctuation only — at most 4 YouTube clips per 60 seconds of voiceover, official trailer or Creative Commons/free-stock URLs only. Every shot with `kind: "video"` MUST include `sourceUrl` — a direct YouTube watch URL (https://www.youtube.com/watch?v=...) for that shot\'s footage. Official trailer/source URLs first (for GTA VI: Rockstar\'s GTA VI Trailer 1/2). Never a search URL, never a channel/homepage/playlist/Shorts URL. A video shot with no `sourceUrl` has nothing for the YouTube rung to download.',
+    '10. VIDEO SHOTS CARRY THEIR CLIP URL (`sourceUrl`) — COMMONS CARRIES THE FILM, YOUTUBE PUNCTUATES (PDF §5-6): most `kind: "video"` shots must be footage Wikimedia Commons can supply for the beat (real-world/documentary footage); YouTube is punctuation only — at most 4 YouTube clips per 60 seconds of voiceover, official trailer or Creative Commons/free-stock URLs only. Every shot with `kind: "video"` MUST include `sourceUrl` — a direct YouTube watch URL (https://www.youtube.com/watch?v=...) for that shot\'s footage. Official trailer/source URLs first (for GTA VI: Rockstar\'s GTA VI Trailer 1/2). Never a search URL, never a channel/homepage/playlist/Shorts URL. A video shot with no `sourceUrl` has nothing for the YouTube rung to download. FOOTAGE POOL: also give `sourceUrls` with up to 4 DIFFERENT direct URLs of similar-topic footage for the same beat (a pool, not repeats of one video) so a dead/blocked URL never stalls the shot; vary the pool across shots — never plan the same YouTube video for every shot. Queries may be specific for entity beats and generalized for atmosphere/supporting beats, whichever finds real footage faster.',
+    '11. SOUNDBITES — PAUSE THE NARRATION FOR THE PERSON\'S OWN VOICE: when the narration centers on a named person with a known public speech/interview moment (a president, athlete, founder, witness), plan 1 soundbite per ~3 minutes (max 3, never shot 0 or the closing shot) where the voiceover pauses and the viewer hears 3-5 seconds of that person speaking. Mark it `soundbite: true`, `kind: "video"`, `durationSec` 3-5, `speaker` = the person, `quote` = the short words/topic of the moment (only if known — never invent a quote), `query` = "<speaker> <event> speech", `sourceUrl` = a direct official/news/Creative Commons speech video, and `sourceStartSec` = the verified second where the line starts (omit if not verified). ONLY where the script is relevant to it: the narration sentence before it must be a complete lead-in that introduces the person or the claim and ends cleanly, and the sentence after must resume as a complete sentence — the voiceover NEVER pauses mid-sentence for a clip, and a soundbite is never decoration where the script does not call for the person\'s own voice. No soundbite when no real speech moment exists — never force one, never use a reaction/commentary channel.',
+    '12. GENERAL STOCK SUPPORT (`stockOk`): mark `stockOk: true` only on supporting/atmosphere image shots where a general Pexels/Pixabay-style stock photo would serve (city, crowd, office, weather, hands, machinery). Entity/evidence shots stay specific and `stockOk` unset.',
   ].filter(Boolean).join('\n');
 
   const refs = Array.isArray(channel?.scriptReferences)
@@ -463,18 +471,43 @@ function normalizeShots(rawShots, totalFrames, opts = {}) {
     list.map((s) => s.query).join(' '),
   );
 
-  const weights = list.map((s) => Math.max(2, Number(s.durationSec) || 6));
+  // Soundbites (Dec 11 order): a 3-5s speech moment INSERTED into the
+  // timeline — the voiceover pauses for it, so its frames are extra
+  // on top of the voiceover frames, never carved out of narration
+  // coverage. Capped at 1 per ~3 minutes (max 3), never the opening
+  // or closing shot; extras are demoted to ordinary video shots.
+  const maxSoundbites = Math.max(1, Math.min(3, Math.round((total / FPS) / 180)));
+  let soundbitesTaken = 0;
+  const isSoundbite = list.map((shot, index) => {
+    const wants = Boolean(shot.soundbite) && shot.kind === 'video'
+      && index > 0 && index < list.length - 1 && soundbitesTaken < maxSoundbites;
+    if (wants) soundbitesTaken += 1;
+    return wants;
+  });
+  const weights = list.map((s, i) => (isSoundbite[i] ? 0 : Math.max(2, Number(s.durationSec) || 6)));
   const weightSum = weights.reduce((acc, w) => acc + w, 0) || 1;
+  const regularTotal = list.filter((_, i) => !isSoundbite[i]).length;
   let cursor = 0;
+  let regularCursor = 0;
+  let regularSeen = 0;
   // The planner sometimes repeats one query across shots; identical queries
   // resolve to the identical clip, so force later duplicates apart by folding
   // the shot's own title words into the query. Fetch-level ID exclusion below
   // is the hard guarantee — this keeps the search terms honest too.
   const seenQueries = new Set();
-  return list.map((shot, index) => {
-    const isLast = index === list.length - 1;
-    const rawFrames = Math.max(60, Math.round((weights[index] / weightSum) * total));
-    const dur = isLast ? Math.max(60, total - cursor) : Math.min(rawFrames, Math.max(60, total - cursor - (list.length - 1 - index) * 60));
+  const normalized = list.map((shot, index) => {
+    let dur;
+    if (isSoundbite[index]) {
+      dur = Math.round(Math.max(3, Math.min(5, Number(shot.durationSec) || 4)) * FPS);
+    } else {
+      regularSeen += 1;
+      const isLastRegular = regularSeen === regularTotal;
+      const rawFrames = Math.max(60, Math.round((weights[index] / weightSum) * total));
+      dur = isLastRegular
+        ? Math.max(60, total - regularCursor)
+        : Math.min(rawFrames, Math.max(60, total - regularCursor - (regularTotal - regularSeen) * 60));
+      regularCursor += dur;
+    }
     const from = cursor;
     cursor += dur;
     let query = String(shot.query || '').trim() || 'documentary archive';
@@ -493,6 +526,14 @@ function normalizeShots(rawShots, totalFrames, opts = {}) {
       dur,
       query,
       sourceUrl: String(shot.sourceUrl || '').trim(),
+      sourceUrls: [...new Set((Array.isArray(shot.sourceUrls) ? shot.sourceUrls : [])
+        .map((u) => String(u || '').trim()).filter(Boolean))].slice(0, 4),
+      soundbite: isSoundbite[index],
+      speaker: String(shot.speaker || '').trim().slice(0, 80),
+      quote: String(shot.quote || '').trim().slice(0, 160),
+      sourceStartSec: Number.isFinite(Number(shot.sourceStartSec)) && Number(shot.sourceStartSec) > 0
+        ? Number(shot.sourceStartSec) : 0,
+      stockOk: Boolean(shot.stockOk),
       title: String(shot.title || 'DOCUMENTARY').trim().slice(0, 80),
       sub: String(shot.sub || '').trim().slice(0, 140),
       callout: String(shot.callout || '').trim().slice(0, 24),
@@ -514,6 +555,140 @@ function normalizeShots(rawShots, totalFrames, opts = {}) {
       center: Boolean(shot.center),
     };
   });
+
+  // Clip share (Dec 11 order): 40-50% of shots are ATTEMPTED as
+  // clips, the rest are images — a percentage of the shot count,
+  // never a fixed 8-11 scaled by length. The planner habitually
+  // planned ~10% video, so the floor is enforced here: promote
+  // evenly-spaced image shots to video until ~45% of shots attempt
+  // a clip. A promoted shot that finds no clip falls back to a
+  // still downstream, so attempting costs only the search.
+  // Soundbites already count as video. No ceiling demotion: extra
+  // planned clips that land are welcome; ones that miss become
+  // images anyway. Kill-switch: VIDZEO_CLIP_SHARE=off.
+  if (process.env.VIDZEO_CLIP_SHARE !== 'off' && normalized.length >= 10) {
+    const floor = Math.ceil(normalized.length * 0.40);
+    const videoCount = normalized.filter((s) => s.kind === 'video').length;
+    if (videoCount < floor) {
+      const target = Math.round(normalized.length * 0.45);
+      const candidates = normalized
+        .map((s, i) => i)
+        .filter((i) => normalized[i].kind !== 'video');
+      const need = Math.min(target - videoCount, candidates.length);
+      const step = normalized.length / (need + 1);
+      const chosen = new Set();
+      const neighborVideo = (j) => Boolean(normalized[j])
+        && (normalized[j].kind === 'video' || chosen.has(j));
+      for (let k = 1; k <= need; k += 1) {
+        const ideal = Math.round(step * k) - 1;
+        let best = null;
+        for (const i of candidates) {
+          if (chosen.has(i)) continue;
+          const adjacent = neighborVideo(i - 1) || neighborVideo(i + 1);
+          const score = Math.abs(i - ideal) + (adjacent ? normalized.length : 0);
+          if (!best || score < best.score) best = { i, score };
+        }
+        if (best) chosen.add(best.i);
+      }
+      for (const i of chosen) normalized[i].kind = 'video';
+    }
+  }
+  return normalized;
+}
+
+// After media resolution, settle the soundbite timeline: a soundbite
+// that landed as a video WITH audio keeps its inserted frames (the
+// voiceover pauses there); one that fell back to a still/muted clip
+// is dropped outright, so no silent gap is left in the film. Pure;
+// returns the shots with
+// final from/dur, the timeline length, and the landed soundbites
+// with their voiceover insertion points.
+function finalizeSoundbiteTimeline(shots, voiceFrames) {
+  const list = (Array.isArray(shots) ? shots : []).map((s) => ({ ...s }));
+  const landed = (s) => Boolean(s.soundbite) && s.assetType === 'video' && s.hasAudio && !s.reused;
+  for (let i = 0; i < list.length; i += 1) {
+    if (!list[i].soundbite || landed(list[i])) continue;
+    // Failed soundbite: drop it outright. The narration shots
+    // already cover the full voiceover, so the film simply plays
+    // without the pause — no silent gap, no stretched shot.
+    list[i].dur = 0;
+    list[i].soundbiteCollapsed = true;
+  }
+  const kept = list.filter((s) => s.dur > 0);
+  let cursor = 0;
+  let voiceCursor = 0;
+  const soundbites = [];
+  for (const shot of kept) {
+    shot.from = cursor;
+    if (landed(shot)) {
+      soundbites.push({
+        shotIndex: shot.index,
+        speaker: shot.speaker || '',
+        quote: shot.quote || '',
+        source: shot.source || '',
+        assetPath: shot.assetPath,
+        voiceAtSec: voiceCursor / FPS,
+        timelineAtSec: cursor / FPS,
+        durationSec: shot.dur / FPS,
+      });
+    } else {
+      voiceCursor += shot.dur;
+    }
+    cursor += shot.dur;
+  }
+  return { shots: kept, totalFrames: Math.max(cursor, Math.round(Number(voiceFrames) || 0)), soundbites };
+}
+
+// Build the final audio track: voiceover segments with each landed
+// soundbite's own audio spliced in at its insertion point (short
+// fades, loudness-matched), so narration pauses and the person is
+// heard. Returns the mixed file path, or null when there is nothing
+// to splice. The render sections stay muted; this track is muxed at
+// the join, exactly where the plain voiceover used to go.
+async function buildSoundbiteAudioTrack({ voicePath, voiceDurationSec, soundbites, projectDir, signal } = {}) {
+  const bites = (Array.isArray(soundbites) ? soundbites : [])
+    .filter((b) => b && b.assetPath && Number(b.durationSec) > 0)
+    .sort((a, b) => a.voiceAtSec - b.voiceAtSec);
+  if (!bites.length) return null;
+  const ffmpegBin = await ffmpeg.resolveBinary('ffmpeg');
+  if (!ffmpegBin) return null;
+  const outPath = path.join(projectDir, 'public', 'audio', 'final-audio.m4a');
+  fs.mkdirSync(path.dirname(outPath), { recursive: true });
+  const inputs = ['-i', voicePath];
+  for (const bite of bites) inputs.push('-i', path.join(projectDir, 'public', bite.assetPath));
+  const voiceDur = Math.max(1, Number(voiceDurationSec) || 0);
+  const filters = [];
+  const labels = [];
+  let seg = 0;
+  let voiceFrom = 0;
+  const voiceSegment = (from, to) => {
+    if (to - from < 0.05) return;
+    filters.push(`[0:a]atrim=start=${from.toFixed(3)}:end=${to.toFixed(3)},asetpts=PTS-STARTPTS,aresample=48000,aformat=sample_fmts=fltp:channel_layouts=stereo[v${seg}]`);
+    labels.push(`[v${seg}]`);
+    seg += 1;
+  };
+  bites.forEach((bite, i) => {
+    const at = Math.max(0, Math.min(voiceDur, Number(bite.voiceAtSec) || 0));
+    voiceSegment(voiceFrom, at);
+    voiceFrom = at;
+    const dur = Number(bite.durationSec);
+    const fadeOutAt = Math.max(0, dur - 0.12);
+    filters.push(`[${i + 1}:a]atrim=start=0:end=${dur.toFixed(3)},asetpts=PTS-STARTPTS,aresample=48000,aformat=sample_fmts=fltp:channel_layouts=stereo,loudnorm=I=-16:TP=-1.5:LRA=11,afade=t=in:st=0:d=0.08,afade=t=out:st=${fadeOutAt.toFixed(3)}:d=0.12[b${i}]`);
+    labels.push(`[b${i}]`);
+  });
+  voiceSegment(voiceFrom, voiceDur);
+  filters.push(`${labels.join('')}concat=n=${labels.length}:v=0:a=1[out]`);
+  await runProcess(ffmpegBin, [
+    '-y', ...inputs,
+    '-filter_complex', filters.join(';'),
+    '-map', '[out]', '-c:a', 'aac', '-b:a', '192k', '-ar', '48000',
+    outPath,
+  ], { timeoutMs: 10 * 60 * 1000, signal, label: 'ffmpeg soundbite audio mix' });
+  const info = await ffmpeg.probeVideo(outPath);
+  if (!info.hasAudio || info.duration < voiceDur) {
+    throw new Error(`soundbite audio mix failed verification (duration=${info.duration || 0}s, voiceover=${voiceDur}s)`);
+  }
+  return outPath;
 }
 
 // NOTE: the generated Shot template deliberately puts NO `loop` prop on
@@ -1098,7 +1273,7 @@ const BROWSER_UA = 'Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, l
 
 
 
-async function trimDownloadedClip(rawPath, destPath, clipDur, outW, outH, { signal, label = '', startSec = 0 } = {}) {
+async function trimDownloadedClip(rawPath, destPath, clipDur, outW, outH, { signal, label = '', startSec = 0, keepAudio = false } = {}) {
   const ffmpegBin = await ffmpeg.resolveBinary('ffmpeg');
   if (!ffmpegBin) return false;
   const budgets = mediaBudgets();
@@ -1115,7 +1290,19 @@ async function trimDownloadedClip(rawPath, destPath, clipDur, outW, outH, { sign
     // -ss before -i is a fast seek; the trim is still exactly
     // clipDur seconds, 1920x1080, 30fps, muted (PDF §7).
     const seek = Number(startSec) > 0 ? ['-ss', String(Number(startSec))] : [];
-    if (plan === 'copy') {
+    if (keepAudio) {
+      // Soundbite cut: same picture spec, but the clip's own audio
+      // rides along (AAC 48kHz stereo) — it is spliced into the
+      // final track where the narration pauses.
+      await runProcess(ffmpegBin, [
+        '-y', ...seek, '-i', rawPath,
+        '-t', Number(clipDur).toFixed(2),
+        '-vf', `scale=${outW}:${outH}:force_original_aspect_ratio=increase,crop=${outW}:${outH},fps=${FPS}`,
+        '-c:v', 'libx264', '-preset', 'veryfast', '-pix_fmt', 'yuv420p',
+        '-c:a', 'aac', '-b:a', '160k', '-ar', '48000', '-ac', '2',
+        destPath,
+      ], { timeoutMs: budgets.ytTrimTimeoutMs, signal, label: 'ffmpeg documentary trim (soundbite)' });
+    } else if (plan === 'copy') {
       log.info(`[documentary] Clip trim fast-path (stream copy)${label}`);
       await runProcess(ffmpegBin, [
         '-y', ...seek, '-i', rawPath,
@@ -1133,7 +1320,7 @@ async function trimDownloadedClip(rawPath, destPath, clipDur, outW, outH, { sign
       ], { timeoutMs: budgets.ytTrimTimeoutMs, signal, label: 'ffmpeg documentary trim' });
     }
     const info = await ffmpeg.probeVideo(destPath);
-    if (info.hasVideo && info.duration >= 1.5) return true;
+    if (info.hasVideo && info.duration >= 1.5 && (!keepAudio || info.hasAudio)) return true;
     log.info(`[documentary] Trimmed clip failed probe${label}`);
     return false;
   } catch (error) {
@@ -1268,6 +1455,14 @@ async function ensureNodeModules(templateDir, projectDir, signal) {
 
 const IMAGE_SEARCH_BIN = '/opt/hatch/bin/image-search';
 const CURL_BIN = 'curl';
+// Wikimedia requires automated clients to identify themselves. The
+// Commons API search already sent this UA and worked; clip downloads
+// did not, so yt-dlp sent its default Chrome UA and
+// upload.wikimedia.org answered 403 (verified live Dec 11 2026:
+// same VM, same transcoded URL — descriptive UA returned 206,
+// yt-dlp's browser UA had returned 403 throughout Dec 9-10). This is
+// identification, not impersonation: no browser UA, no cookies.
+const WIKIMEDIA_USER_AGENT = 'VidzeoMuseDocumentary/1.0';
 
 function pdfTimeoutSignal(signal, timeoutMs) {
   const timeoutSignal = AbortSignal.timeout(Math.max(1000, Number(timeoutMs) || 30000));
@@ -1314,7 +1509,7 @@ async function searchCommonsVideos(query, { signal, timeoutMs, fetchFn } = {}) {
   let res;
   try {
     res = await fetchImpl(api, {
-      headers: { 'User-Agent': 'VidzeoMuseDocumentary/1.0' },
+      headers: { 'User-Agent': WIKIMEDIA_USER_AGENT },
       signal: pdfTimeoutSignal(signal, timeoutMs),
     });
   } catch (error) {
@@ -1392,10 +1587,13 @@ function pickCommonsVideo(page) {
 // + best audio merged to one mp4. The old selector's
 // `/b[height<=720]` fallback is deliberately NOT carried over —
 // that fallback is what could resolve to an audio-only format when
-// the video list was throttled. Commons single-file sources take
-// the PDF's literal command, which works for them (verified live
-// the same day; `bv+ba` fails there instead — a silent .ogv has
-// no audio stream to merge). No cookies, no playlist, no
+// the video list was throttled. Commons FILE PAGES take the PDF's
+// literal command (yt-dlp's wikimedia extractor lists real
+// heights; verified live Dec 11 2026). A transcoded derivative URL
+// does NOT work with it — the generic extractor reports unknown
+// height and the selector matches nothing — which is why
+// fetchCommonsClipPdf downloads the file page, not the derivative.
+// No cookies, no playlist, no
 // impersonation, no extractor-args, no ytsearch. Returns the actual
 // raw file path, or null when nothing usable landed. A 429 /
 // bot-check throws a pdfSourceStopped error so the caller stops
@@ -1405,6 +1603,7 @@ async function downloadClipDirect(url, rawStem, { signal, timeoutMs, pythonBin, 
   const py = pythonBin || await resolvePython();
   const budgets = mediaBudgets();
   const isYoutube = /youtu\.?be/i.test(String(url || ''));
+  const isWikimedia = /^https?:\/\/([^/]+\.)?(wikimedia\.org|wikipedia\.org)\//i.test(String(url || ''));
   const args = [
     '-m', 'yt_dlp',
     '--no-cookies',
@@ -1416,6 +1615,13 @@ async function downloadClipDirect(url, rawStem, { signal, timeoutMs, pythonBin, 
     '--retries', '0',
     '--socket-timeout', String(budgets.ytSocketTimeoutSec),
   ];
+  if (isWikimedia) {
+    // Without this, yt-dlp sends its default Chrome UA and
+    // upload.wikimedia.org 403s the request (the Dec 9-10 Commons
+    // clip failures). A descriptive UA is what Wikimedia's robot
+    // policy asks for; it is not browser impersonation.
+    args.push('--user-agent', WIKIMEDIA_USER_AGENT);
+  }
   if (isYoutube) {
     args.push('-f', 'bv*[height<=720]+ba', '--merge-output-format', 'mp4');
     // Duration pre-check (PDF §5: YouTube is brief shots only): a
@@ -1551,10 +1757,150 @@ async function probeClipFramesGate(filePath, duration, probe) {
   return probeClipFrames(filePath);
 }
 
+// Commons title-vs-query gate (Dec 11 2026, Hitler 1-min test): the
+// franchise gate passes every candidate in non-franchise niches, and
+// the simplified/single-word retries drop the entity from the SEARCH
+// — so "microphones" landed the Ivy Mike nuclear test in a Hitler
+// speech shot and "liberation" landed a dance performance in an
+// Auschwitz shot. A Commons candidate's title must share real
+// subject tokens with the ORIGINAL shot query: at least two, or one
+// long distinctive token (Nuremberg, Auschwitz). Generic scene words
+// never count. Foreign-language titles that name the subject
+// ("...eed af op Adolf Hitler") still pass; a title naming nothing
+// in the query is not this shot's media. Pure; exported for tests.
+const GENERIC_CLIP_TOKENS = new Set([
+  'archival', 'photograph', 'photo', 'footage', 'video', 'film', 'speech',
+  'speaking', 'microphones', 'microphone', 'podium', 'rally', 'crowd',
+  'liberation', 'survivors', 'invasion', 'destruction', 'ruins', 'war',
+  'world', 'germany', 'german', 'berlin', 'history', 'historical',
+  'chancellor', 'president', 'minister', 'leader', 'party', 'government',
+  'documentary', 'newsreel', 'test', 'performance', 'dance',
+]);
+// A soundbite must be the named speaker's own voice: the Commons
+// title must name the speaker (surname token). Topic words alone
+// ("artificial intelligence") landed Kamala Harris for an Elon Musk
+// bite on 2026-12-11. Pure; exported for tests.
+function speakerNamedInTitle(title, speaker) {
+  const norm = (s) => String(s || '').toLowerCase().normalize('NFKD')
+    .replace(/[̀-ͯ]/g, '').split(/[^a-z0-9]+/).filter(Boolean);
+  const nameTokens = norm(speaker).filter((w) => w.length >= 3);
+  if (nameTokens.length === 0) return true;
+  const titleTokens = new Set(norm(title));
+  return titleTokens.has(nameTokens[nameTokens.length - 1]);
+}
+function commonsTitleMatchesQuery(title, query) {
+  const tokens = (s) => String(s || '').toLowerCase().normalize('NFKD')
+    .replace(/[̀-ͯ]/g, '').split(/[^a-z0-9]+/).filter((w) => w.length >= 4);
+  const queryTokens = new Set(tokens(query).filter((w) => !GENERIC_CLIP_TOKENS.has(w)));
+  if (queryTokens.size === 0) return true;
+  const titleTokens = new Set(tokens(title));
+  const overlaps = [...queryTokens].filter((w) => titleTokens.has(w));
+  if (overlaps.length >= 2) return true;
+  if (overlaps.length !== 1) return false;
+  if (overlaps[0].length >= 7) return true;
+  // A single shorter token still counts when the title capitalizes it
+  // mid-title — a proper name ("...eed af op Adolf Hitler"), not a
+  // scene word ("Miami street clip" for a street query).
+  const words = String(title || '').split(/[^A-Za-z0-9]+/).filter(Boolean);
+  return words.slice(1).some((w) => w.toLowerCase() === overlaps[0] && /^[A-Z]/.test(w));
+}
+
+// A soundbite trim can carry an audio stream that is effectively
+// silent — a newsreel title card passes ffprobe but the viewer hears
+// nothing where narration paused (Dec 11 2026 Hitler test: mean
+// -66dB). Probe the trimmed bite's mean volume; below -42dB it is
+// not speech and the candidate is rejected like any other miss.
+async function probeAudioMeanDb(filePath, signal) {
+  const ffmpegBin = await ffmpeg.resolveBinary('ffmpeg');
+  if (!ffmpegBin) return null;
+  let meanDb = null;
+  try {
+    await runProcess(ffmpegBin, ['-i', filePath, '-af', 'volumedetect', '-f', 'null', '-'], {
+      timeoutMs: 60 * 1000, signal, label: 'ffmpeg soundbite volume probe', logOutput: false,
+      onStderrLine: (line) => {
+        const m = /mean_volume:\s*(-?[\d.]+) dB/.exec(String(line));
+        if (m) meanDb = Number(m[1]);
+      },
+    });
+  } catch { return null; }
+  return meanDb;
+}
+const SOUNDBITE_MIN_MEAN_DB = -42;
+
+// A soundbite must never cut in or out mid-sentence. Given the raw
+// speech file, find a clipDur window whose START and END both land
+// in a phrase dip (local RMS minimum) with real speech energy
+// between, searching from baseStartSec (the verified line time, or
+// 0) up to 60s ahead. Returns the absolute start second, or null
+// when no clean window exists (caller keeps baseStartSec; the
+// silent-bite gate still applies after the trim).
+async function findSpeechPhraseStart(rawPath, clipDur, baseStartSec, signal) {
+  const ffmpegBin = await ffmpeg.resolveBinary('ffmpeg');
+  if (!ffmpegBin) return null;
+  const base = Math.max(0, Number(baseStartSec) || 0);
+  const wavPath = `${rawPath}.phrase.wav`;
+  try {
+    await runProcess(ffmpegBin, [
+      '-v', 'error', '-y', '-ss', String(base), '-t', String(clipDur + 65),
+      '-i', rawPath, '-vn', '-ac', '1', '-ar', '8000', wavPath,
+    ], { timeoutMs: 60 * 1000, signal, label: 'ffmpeg soundbite phrase scan', logOutput: false });
+    const buf = fs.readFileSync(wavPath);
+    // Walk RIFF chunks to the real 'data' chunk (a bare indexOf can
+    // hit the word inside metadata).
+    let pcm = null;
+    for (let off = 12; off + 8 <= buf.length;) {
+      const id = buf.toString('ascii', off, off + 4);
+      const size = buf.readUInt32LE(off + 4);
+      if (id === 'data') { pcm = buf.subarray(off + 8, off + 8 + size); break; }
+      off += 8 + size + (size % 2);
+    }
+    if (!pcm || pcm.length < 800) return null;
+    const win = 400; // 50ms at 8kHz
+    const rms = [];
+    for (let i = 0; i + win * 2 <= pcm.length; i += win * 2) {
+      let sum = 0;
+      for (let j = 0; j < win; j += 1) { const v = pcm.readInt16LE(i + j * 2) / 32768; sum += v * v; }
+      rms.push(Math.sqrt(sum / win));
+    }
+    if (rms.length < clipDur * 20 + 20) return null;
+    const sm = rms.map((_, i) => {
+      const a = rms.slice(Math.max(0, i - 1), i + 2);
+      return a.reduce((x, y) => x + y, 0) / a.length;
+    });
+    const sorted = [...sm].sort((a, b) => a - b);
+    const median = sorted[Math.floor(sorted.length / 2)] || 0;
+    if (median <= 0) return null;
+    const span = Math.round(clipDur * 20);
+    const maxStart = Math.min(sm.length - span - 1, 60 * 20);
+    let best = null;
+    // Prefix sums for fast body-energy means.
+    const prefix = [0];
+    for (const v of sm) prefix.push(prefix[prefix.length - 1] + v);
+    // Prefer windows whose edges are real dips (< 60% of median
+    // level); relax only if no such window exists.
+    for (const dipFactor of [0.6, 1.0]) {
+      for (let s = 0; s <= maxStart; s += 1) {
+        if (sm[s] > median * dipFactor || sm[s + span] > median * dipFactor) continue;
+        const body = (prefix[s + span] - prefix[s]) / span;
+        // Real speech inside; 0.8 not 0.95 — the phrase gaps at
+        // both edges sit inside the span and lower the mean.
+        if (body < median * 0.8) continue;
+        const score = sm[s] + sm[s + span];
+        if (!best || score < best.score) best = { score, start: s };
+      }
+      if (best) break;
+    }
+    if (!best) return null;
+    return base + best.start * 0.05;
+  } catch { return null; } finally {
+    try { fs.unlinkSync(wavPath); } catch { /* already gone */ }
+  }
+}
+
 // Rung 2 — Wikimedia Commons clip for one shot. Up to 3 related
 // candidates, first verified trim wins. Returns { path, source,
 // videoId, title } or null.
-async function fetchCommonsClipPdf(query, destPath, rawStem, clipDur, ctx) {
+async function fetchCommonsClipPdf(query, destPath, rawStem, clipDur, ctx, opts = {}) {
   const { signal, job, topicTag, usedMediaUrls } = ctx;
   const jobForGate = { title: job?.title || '', topicTag: topicTag || '', niche: job?.niche };
   const searchRelated = async (q) => {
@@ -1566,7 +1912,8 @@ async function fetchCommonsClipPdf(query, destPath, rawStem, clipDur, ctx) {
       log.info(`[documentary] Commons search failed for "${q}": ${error.message}`);
       return [];
     }
-    const related = videos.filter((v) => isRelatedClipCandidate(v, jobForGate));
+    const related = videos.filter((v) => isRelatedClipCandidate(v, jobForGate) && commonsTitleMatchesQuery(v.title, query)
+      && (!opts.soundbite || speakerNamedInTitle(v.title, opts.speaker)));
     if (related.length !== videos.length) {
       log.info(`[documentary] Commons clip gate for "${q}": ${videos.length - related.length} video(s) rejected as unrelated — moving on`);
     }
@@ -1606,7 +1953,13 @@ async function fetchCommonsClipPdf(query, destPath, rawStem, clipDur, ctx) {
   }
   // Closest duration first: a 7s cut wants a short clip, not the
   // first hour-long file the API returns.
-  related.sort((a, b) => Math.abs((Number(a.duration) || 0) - clipDur) - Math.abs((Number(b.duration) || 0) - clipDur));
+  if (opts.soundbite) {
+    // Speech: the shortest file that still covers the bite downloads
+    // fastest; a long address is fine, an hour-long one is waste.
+    related.sort((a, b) => (Number(a.duration) || Infinity) - (Number(b.duration) || Infinity));
+  } else {
+    related.sort((a, b) => Math.abs((Number(a.duration) || 0) - clipDur) - Math.abs((Number(b.duration) || 0) - clipDur));
+  }
   if (related.length === 0) return null;
   for (let k = 0; k < related.slice(0, 3).length; k += 1) {
     const video = related[k];
@@ -1615,9 +1968,19 @@ async function fetchCommonsClipPdf(query, destPath, rawStem, clipDur, ctx) {
     // 41 attempts). `usedMediaUrls` only remembers successes.
     if (usedMediaUrls.has(video.url) || ctx.deadMediaUrls?.has(video.url)) continue;
     if (video.duration > 0 && video.duration < clipDur) continue;
+    // Download from the Commons FILE PAGE, not the API's transcoded
+    // derivative URL (PDF §5: file pages first). The derivative URL
+    // goes through yt-dlp's generic extractor, which reports an
+    // unknown height — so `best[height<=720]` matches nothing even
+    // when the request itself is allowed (verified live Dec 11
+    // 2026). The file page uses yt-dlp's wikimedia extractor, which
+    // lists real heights, and the same selector lands a clip.
+    const downloadUrl = /^https:\/\/commons\.wikimedia\.org\/wiki\/File:/i.test(String(video.source || ''))
+      ? video.source
+      : video.url;
     let rawPath = null;
     try {
-      rawPath = await (ctx.overrides?.downloadClipFn || downloadClipDirect)(video.url, `${rawStem}-${k}`, { signal, pythonBin: ctx.pythonBin, label: ` Commons "${video.title}"` });
+      rawPath = await (ctx.overrides?.downloadClipFn || downloadClipDirect)(downloadUrl, `${rawStem}-${k}`, { signal, pythonBin: ctx.pythonBin, label: ` Commons "${video.title}"` });
     } catch (error) {
       if (error?.pdfSourceStopped) throw error;
       ctx.deadMediaUrls?.add(video.url);
@@ -1634,14 +1997,33 @@ async function fetchCommonsClipPdf(query, destPath, rawStem, clipDur, ctx) {
       log.info(`[documentary] Commons clip for "${query}" (${video.title}) failed the ffprobe check (duration=${check.duration ?? 'n/a'}, frames=${check.frames ?? 0}) — trying the next candidate`);
       continue;
     }
-    const ok = await trimDownloadedClip(rawPath, destPath, clipDur, ctx.renderWidth, ctx.renderHeight, { signal, label: ` Commons "${video.title}"` });
+    let startSec = opts.soundbite ? Math.max(0, Number(opts.sourceStartSec) || 0) : 0;
+    if (opts.soundbite) {
+      // Never cut the speech mid-sentence: snap the window to
+      // phrase dips at both edges.
+      const aligned = await findSpeechPhraseStart(rawPath, clipDur, startSec, signal);
+      if (aligned !== null) startSec = aligned;
+    }
+    if (startSec > 0 && check.duration < startSec + clipDur - 0.5) {
+      ctx.deadMediaUrls?.add(video.url);
+      continue;
+    }
+    const ok = await trimDownloadedClip(rawPath, destPath, clipDur, ctx.renderWidth, ctx.renderHeight, { signal, label: ` Commons "${video.title}"`, startSec, keepAudio: Boolean(opts.soundbite) });
     if (!ok) {
       ctx.deadMediaUrls?.add(video.url);
       continue;
     }
+    if (opts.soundbite) {
+      const meanDb = await probeAudioMeanDb(destPath, signal);
+      if (meanDb === null || meanDb < SOUNDBITE_MIN_MEAN_DB) {
+        ctx.deadMediaUrls?.add(video.url);
+        log.info(`[documentary] Soundbite candidate "${video.title}" is silent (mean ${meanDb ?? 'n/a'}dB) — trying the next candidate`);
+        continue;
+      }
+    }
     usedMediaUrls.add(video.url);
     log.info(`[documentary] Commons clip ready for "${query}" (${video.title}, ${check.width}x${check.height}, ${check.duration.toFixed(1)}s)`);
-    return { path: destPath, source: video.source, videoId: freeClipVideoId(video.url), title: video.title };
+    return { path: destPath, source: video.source, videoId: freeClipVideoId(video.url), title: video.title, hasAudio: Boolean(opts.soundbite) };
   }
   return null;
 }
@@ -1663,7 +2045,7 @@ async function fetchCommonsClipPdf(query, destPath, rawStem, clipDur, ctx) {
 // deduped. The old slice(0, 3) silently cut the global list off:
 // in the 5-min test every shot's list was 3 rotations of the same
 // 14 IDs, so the global fallback never ran for any shot.
-async function fetchYoutubeDirectClipPdf(urls, destPath, rawStem, clipDur, ctx) {
+async function fetchYoutubeDirectClipPdf(urls, destPath, rawStem, clipDur, ctx, opts = {}) {
   // Dedupe by URL, keeping the entry objects (their titles are
   // relatedness-gated below). Caller orders per-shot URLs first,
   // then the global fallback list. Already-used IDs are dropped
@@ -1723,17 +2105,37 @@ async function fetchYoutubeDirectClipPdf(urls, destPath, rawStem, clipDur, ctx) 
     }
     // Full download, so the 8-12s cut is trimmed here: start 10s in
     // (past the intro) when the raw file is long enough, else 0.
-    const startSec = check.duration > 10 + clipDur ? 10 : 0;
-    const ok = await trimDownloadedClip(rawPath, destPath, clipDur, ctx.renderWidth, ctx.renderHeight, { signal: ctx.signal, label: ` YouTube ${id || url}`, startSec });
+    // A soundbite starts at its verified line timestamp instead —
+    // never the generic intro skip, which would cut the speech.
+    let startSec = opts.soundbite
+      ? Math.max(0, Number(opts.sourceStartSec) || 0)
+      : (check.duration > 10 + clipDur ? 10 : 0);
+    if (opts.soundbite) {
+      const aligned = await findSpeechPhraseStart(rawPath, clipDur, startSec, ctx.signal);
+      if (aligned !== null) startSec = aligned;
+    }
+    if (startSec > 0 && check.duration < startSec + clipDur - 0.5) {
+      markDead();
+      continue;
+    }
+    const ok = await trimDownloadedClip(rawPath, destPath, clipDur, ctx.renderWidth, ctx.renderHeight, { signal: ctx.signal, label: ` YouTube ${id || url}`, startSec, keepAudio: Boolean(opts.soundbite) });
     if (!ok) {
       markDead();
       continue;
+    }
+    if (opts.soundbite) {
+      const meanDb = await probeAudioMeanDb(destPath, ctx.signal);
+      if (meanDb === null || meanDb < SOUNDBITE_MIN_MEAN_DB) {
+        markDead();
+        log.info(`[documentary] Soundbite candidate (${id || url}) is silent (mean ${meanDb ?? 'n/a'}dB) — trying the next URL`);
+        continue;
+      }
     }
     if (id) ctx.usedVideoIds.add(id);
     ctx.usedMediaUrls.add(url);
     ctx.ytClipsAccepted = (ctx.ytClipsAccepted || 0) + 1;
     log.info(`[documentary] YouTube clip ready (${id || url}, ${check.duration.toFixed(1)}s, ${check.frames} frames)`);
-    return { path: destPath, source: url, videoId: id || '', title };
+    return { path: destPath, source: url, videoId: id || '', title, hasAudio: Boolean(opts.soundbite) };
   }
   return null;
 }
@@ -1770,25 +2172,92 @@ async function searchStillsPdf(query, { signal, timeoutMs, maxResults = 5, runFn
     }));
 }
 
+// General stock stills (Dec 11 order): Pexels/Pixabay for supporting
+// visuals only. Official APIs when keys are configured
+// (PEXELS_API_KEY / PIXABAY_API_KEY in env — never logged, never in
+// the repo); without keys the caller falls back to a generalized
+// stock-phrased image search. Short timeout, one attempt each — a
+// slow stock source must never stall the shot.
+async function searchStockStillsPdf(query, { signal, timeoutMs, env = process.env, fetchFn } = {}) {
+  const fetchImpl = fetchFn || fetch;
+  const out = [];
+  const pexelsKey = String(env.PEXELS_API_KEY || '').trim();
+  if (pexelsKey) {
+    try {
+      const res = await fetchImpl(`https://api.pexels.com/v1/search?query=${encodeURIComponent(query)}&per_page=5&orientation=landscape`, {
+        headers: { Authorization: pexelsKey },
+        signal: pdfTimeoutSignal(signal, timeoutMs || 15000),
+      });
+      if (res.ok) {
+        const data = await res.json();
+        for (const photo of Array.isArray(data?.photos) ? data.photos : []) {
+          const url = photo?.src?.large2x || photo?.src?.large || photo?.src?.original;
+          if (url) out.push({ url: String(url), title: String(photo.alt || ''), description: String(photo.alt || '') });
+        }
+      }
+    } catch { /* stock is supporting-only; a miss costs nothing */ }
+  }
+  const pixabayKey = String(env.PIXABAY_API_KEY || '').trim();
+  if (pixabayKey && out.length < 5) {
+    try {
+      const res = await fetchImpl(`https://pixabay.com/api/?key=${encodeURIComponent(pixabayKey)}&q=${encodeURIComponent(query)}&image_type=photo&orientation=horizontal&per_page=5`, {
+        signal: pdfTimeoutSignal(signal, timeoutMs || 15000),
+      });
+      if (res.ok) {
+        const data = await res.json();
+        for (const hit of Array.isArray(data?.hits) ? data.hits : []) {
+          const url = hit?.largeImageURL || hit?.webformatURL;
+          if (url) out.push({ url: String(url), title: String(hit.tags || ''), description: String(hit.tags || '') });
+        }
+      }
+    } catch { /* as above */ }
+  }
+  return out;
+}
+
 // Rung 3 — image-search still for one shot. curl downloads the pick;
 // magic bytes + size verify it (PDF: curl + `file`). First verified,
 // related, never-before-served still wins. Returns the asset or null.
 async function fetchStillPdf(query, destStem, ctx) {
   const { signal, job, imageRegistry, projectDir } = ctx;
+  // Candidate lists in order, each tried only if the previous landed
+  // nothing: stock APIs (supporting shots only), the specific image
+  // search, then a generalized stock-phrased search. No list is
+  // fetched until the one before it misses — no wasted requests.
+  const candidateLists = [];
+  if (ctx.stockOk) {
+    candidateLists.push(async () => (ctx.overrides?.searchStockFn || searchStockStillsPdf)(query, {
+      signal, timeoutMs: Math.min(15000, ctx.budgets.stillSearchTimeoutMs), fetchFn: ctx.overrides?.stockFetchFn,
+    }));
+  }
+  candidateLists.push(async () => (ctx.overrides?.searchStillsFn || searchStillsPdf)(query, { signal, timeoutMs: ctx.budgets.stillSearchTimeoutMs }));
+  if (ctx.stockOk) {
+    const general = `${simplifyQuery(query) || query} stock photo`;
+    candidateLists.push(async () => (ctx.overrides?.searchStillsFn || searchStillsPdf)(general, { signal, timeoutMs: ctx.budgets.stillSearchTimeoutMs }));
+  }
+  for (const loadCandidates of candidateLists) {
   let candidates;
   try {
-    candidates = await (ctx.overrides?.searchStillsFn || searchStillsPdf)(query, { signal, timeoutMs: ctx.budgets.stillSearchTimeoutMs });
+    candidates = await loadCandidates();
   } catch (error) {
     log.info(`[documentary] Image search failed for "${query}": ${error.message}`);
-    return null;
+    continue;
   }
-  for (const cand of candidates) {
+  for (const cand of candidates || []) {
     const url = String(cand?.url || '').trim();
     if (!url) continue;
     // The gate reads url + title + alt: the still result's description
     // is the engine's own account of the image, so it rides as alt —
     // without it the gate only ever sees the URL.
-    if (!isRelatedImageCandidate({ url, title: cand.title, alt: cand.description || '' }, job)) continue;
+    if (ctx.stockOk) {
+      // Supporting stock is generalized by design — no niche signal
+      // required — but a different franchise or a blocked URL still
+      // never ships.
+      const signalText = `${url} ${cand.title || ''} ${cand.description || ''}`.toLowerCase();
+      const niche = job?.niche || deriveNicheAnchors(job);
+      const wrongFranchise = niche?.franchise && franchiseInSignal(signalText) && franchiseInSignal(signalText) !== niche.franchise;
+      if (wrongFranchise || BLOCKED_IMAGE_URLS.includes(normalizeImageUrl(url))) continue;
+    } else if (!isRelatedImageCandidate({ url, title: cand.title, alt: cand.description || '' }, job)) continue;
     const urlKey = normalizeImageUrl(url);
     if (imageRegistry.usedUrls.has(urlKey)) continue;
     imageRegistry.usedUrls.add(urlKey);
@@ -1826,6 +2295,7 @@ async function fetchStillPdf(query, destStem, ctx) {
     }
     log.info(`[documentary] Still ready for "${query}" (${url.slice(0, 100)})`);
     return asset;
+  }
   }
   return null;
 }
@@ -2027,6 +2497,7 @@ async function resolveDocumentaryMedia({
     reportUpsert({
       shot: i + 1, beat: shot.beat, query: shot.query,
       assetType: full.assetType, assetPath: full.assetPath, source: full.source,
+      soundbite: Boolean(shot.soundbite), speaker: shot.speaker || '', hasAudio: Boolean(full.hasAudio),
       reused, reusedFromShot, missed: false,
       cause: reused
         ? 'no fresh asset — closest verified reuse'
@@ -2053,14 +2524,15 @@ async function resolveDocumentaryMedia({
     const recordAttempt = (rung, source, outcome) => {
       attempts.push({ rung, source: String(source || ''), outcome });
     };
-    const videoAsset = (fetched) => ({ assetType: 'video', assetPath: `footage/shot-${i + 1}.mp4`, source: fetched.source, videoId: fetched.videoId || '' });
+    const clipOpts = { soundbite: Boolean(shot.soundbite), sourceStartSec: shot.sourceStartSec || 0, speaker: shot.speaker || '' };
+    const videoAsset = (fetched) => ({ assetType: 'video', assetPath: `footage/shot-${i + 1}.mp4`, source: fetched.source, videoId: fetched.videoId || '', hasAudio: Boolean(fetched.hasAudio) });
 
     // Rung 1 — Wikimedia Commons FIRST (PDF §5: Commons carries
     // the film, YouTube only punctuates).
     if (!isPdfSourcePaused(stoppedUntil, 'wikimedia')) {
       try {
         const commonsFn = overrides.commonsClipFn || fetchCommonsClipPdf;
-        const fetched = await commonsFn(query, clipFile, rawStem, clipDur, ctx);
+        const fetched = await commonsFn(query, clipFile, rawStem, clipDur, ctx, clipOpts);
         if (fetched) {
           recordAttempt('commons', fetched.source, 'landed');
           return videoAsset(fetched);
@@ -2091,13 +2563,14 @@ async function resolveDocumentaryMedia({
       } else {
         const planUrls = [
           ...(normalizeYoutubeVideoId(shot.sourceUrl || '') ? [String(shot.sourceUrl).trim()] : []),
+          ...(Array.isArray(shot.sourceUrls) ? shot.sourceUrls.filter((u) => normalizeYoutubeVideoId(u || '')) : []),
           ...(mediaPlan.youtubeByShot.get(String(i)) || []),
           ...mediaPlan.youtubeUrls,
         ];
         if (planUrls.length) {
           try {
             const ytFn = overrides.youtubeClipFn || fetchYoutubeDirectClipPdf;
-            const fetched = await ytFn(planUrls, clipFile, rawStem, clipDur, ctx);
+            const fetched = await ytFn(planUrls, clipFile, rawStem, clipDur, ctx, clipOpts);
             if (fetched) {
               recordAttempt('youtube', fetched.source, 'landed');
               return videoAsset(fetched);
@@ -2126,7 +2599,7 @@ async function resolveDocumentaryMedia({
         if (simple !== query) {
           try {
             const commonsFn = overrides.commonsClipFn || fetchCommonsClipPdf;
-            const fetched = await commonsFn(simple, clipFile, rawStem, clipDur, ctx);
+            const fetched = await commonsFn(simple, clipFile, rawStem, clipDur, ctx, clipOpts);
             if (fetched) {
               recordAttempt('commons-resource', fetched.source, 'landed');
               return videoAsset(fetched);
@@ -2145,13 +2618,14 @@ async function resolveDocumentaryMedia({
       }
       if (!isPdfSourcePaused(stoppedUntil, 'youtube') && (ctx.ytClipsAccepted || 0) < ctx.ytClipBudget) {
         const planUrls = [
+          ...(Array.isArray(shot.sourceUrls) ? shot.sourceUrls.filter((u) => normalizeYoutubeVideoId(u || '')) : []),
           ...(mediaPlan.youtubeByShot.get(String(i)) || []),
           ...mediaPlan.youtubeUrls,
         ];
         if (planUrls.length) {
           try {
             const ytFn = overrides.youtubeClipFn || fetchYoutubeDirectClipPdf;
-            const fetched = await ytFn(planUrls, clipFile, rawStem, clipDur, ctx);
+            const fetched = await ytFn(planUrls, clipFile, rawStem, clipDur, ctx, clipOpts);
             if (fetched) {
               recordAttempt('youtube-resource', fetched.source, 'landed');
               return videoAsset(fetched);
@@ -2177,7 +2651,7 @@ async function resolveDocumentaryMedia({
     try {
       const stillFn = overrides.stillFn || fetchStillPdf;
       const imgStem = path.join(projectDir, 'public', 'images', `shot-${i + 1}-pass${pass}`);
-      const still = await stillFn(query, imgStem, ctx);
+      const still = await stillFn(query, imgStem, { ...ctx, stockOk: Boolean(shot.stockOk) });
       if (still) return still;
     } catch (error) {
       log.info(`[documentary] Still failed for shot ${i + 1}: ${error.message}`);
@@ -2201,7 +2675,7 @@ async function resolveDocumentaryMedia({
     try {
       if (usedAssetPaths.has(cachedShot.assetPath) || fs.statSync(diskPath).size < 1024) return null;
     } catch { return null; }
-    const candidate = { assetType: cachedShot.assetType, assetPath: cachedShot.assetPath, source: cachedShot.source || 'checkpoint', videoId: cachedShot.videoId || '' };
+    const candidate = { assetType: cachedShot.assetType, assetPath: cachedShot.assetPath, source: cachedShot.source || 'checkpoint', videoId: cachedShot.videoId || '', hasAudio: Boolean(cachedShot.hasAudio) };
     if (candidate.assetType === 'image') {
       if (candidate.source !== 'checkpoint' && !isRelatedImageCandidate({ url: candidate.source }, jobWithNiche)) {
         if (!quiet) log.info(`[documentary] Shot ${i + 1}/${shots.length} checkpoint image rejected by the relatedness gate — re-fetching for a distinct image`);
@@ -2283,7 +2757,7 @@ async function resolveDocumentaryMedia({
     for (const idx of missed) {
       const reuse = pickLeastUsedFallback(verifiedFallbacks, fallbackUsage);
       if (!reuse) break;
-      const asset = { assetType: reuse.assetType, assetPath: reuse.assetPath, source: reuse.source, videoId: reuse.videoId || '' };
+      const asset = { assetType: reuse.assetType, assetPath: reuse.assetPath, source: reuse.source, videoId: reuse.videoId || '', hasAudio: false };
       mediaMisses = mediaMisses.filter((m) => m.shotIndex !== idx);
       acceptAsset(idx, asset, { reused: true, reusedFromShot: reuse.originShot || null });
     }
@@ -2947,7 +3421,8 @@ async function render(job, scriptText, workDir, options = {}) {
   }
   writeStageCheckpoint(checkpointPath, inputDigest, { tts: { durationSec: voiceDurationSec, voice } });
 
-  const totalFrames = Math.max(300, Math.ceil(voiceDurationSec * FPS));
+  const voiceFrames = Math.max(300, Math.ceil(voiceDurationSec * FPS));
+  let totalFrames = voiceFrames;
   const inferRequests = [];
   const planFile = path.join(projectDir, 'shots-plan.json');
   let plan = null;
@@ -3011,9 +3486,17 @@ async function render(job, scriptText, workDir, options = {}) {
     inputDigest,
     overrides: options.mediaOverrides || {},
   });
-  const resolvedShots = media.resolvedShots;
-  const videoShotCount = media.videoShotCount;
-  const imageShotCount = media.imageShotCount;
+  // Soundbite timeline: landed speech clips extend the film and
+  // pause the narration; failed ones collapse with no silent gap.
+  const finalized = finalizeSoundbiteTimeline(media.resolvedShots, voiceFrames);
+  const resolvedShots = finalized.shots;
+  const soundbites = finalized.soundbites;
+  totalFrames = finalized.totalFrames;
+  if (soundbites.length) {
+    log.info(`[documentary] Job ${job.jobId}: ${soundbites.length} soundbite(s) landed (${soundbites.map((b) => `${b.speaker || 'speaker'} ${b.durationSec.toFixed(1)}s @${b.timelineAtSec.toFixed(1)}s`).join(', ')}) — narration pauses, timeline ${totalFrames} frames`);
+  }
+  const videoShotCount = resolvedShots.filter((s) => s.assetType === 'video').length;
+  const imageShotCount = resolvedShots.filter((s) => s.assetType === 'image').length;
   const graphicShotCount = media.graphicShotCount;
   const mediaSources = media.mediaSources;
   const mediaReport = media.mediaReport || [];
@@ -3032,6 +3515,10 @@ async function render(job, scriptText, workDir, options = {}) {
     creativeDirection: plan.creativeDirection || null,
   });
   const editorialShots = planEditorialShots(resolvedShots, visualDNA);
+  const finalAudioPath = soundbites.length
+    ? await buildSoundbiteAudioTrack({ voicePath, voiceDurationSec, soundbites, projectDir, signal })
+    : null;
+  const renderAudioPath = finalAudioPath || voicePath;
 
   // Pre-grade (Dec 2, render-speed step 3): bake the video's grade into
   // the Remotion stills once, now, so the Composition renders them with
@@ -3177,7 +3664,7 @@ async function render(job, scriptText, workDir, options = {}) {
     jobId: job.jobId,
     projectDir,
     rawVideo,
-    voicePath,
+    voicePath: renderAudioPath,
     totalFrames,
     compositionDigest,
     npxBin,
@@ -3196,13 +3683,14 @@ async function render(job, scriptText, workDir, options = {}) {
     topicTag: plan.topicTag || '',
     headerText: plan.headerText || '',
     voice,
-    durationSeconds: voiceDurationSec,
+    durationSeconds: totalFrames / FPS,
     shotCount: editorialShots.length,
     videoShotCount,
     imageShotCount,
     mediaSources,
     mediaReport,
     mediaMisses,
+    soundbites,
     inferRequests,
   });
   recordDesignSignature(visualDNA);
@@ -3215,7 +3703,8 @@ async function render(job, scriptText, workDir, options = {}) {
       videoStyle: resolved.style,
       skill: 'one_minute_documentary',
       voice,
-      durationSeconds: voiceDurationSec,
+      durationSeconds: totalFrames / FPS,
+      soundbiteCount: soundbites.length,
       shotCount: editorialShots.length,
       videoShotCount,
       imageShotCount,
@@ -3238,6 +3727,8 @@ module.exports = {
   documentaryRuntimeStatus,
   buildShotsPlanMessages,
   normalizeShots,
+  finalizeSoundbiteTimeline,
+  buildSoundbiteAudioTrack,
   generateCompositionTsx,
   generateRemotionRootTsx,
   renderDocumentaryWithCheckpoints,
@@ -3250,6 +3741,11 @@ module.exports = {
   normalizeYoutubeVideoId,
   pickLeastUsedFallback,
   isRelatedClipCandidate,
+  commonsTitleMatchesQuery,
+  speakerNamedInTitle,
+  probeAudioMeanDb,
+  SOUNDBITE_MIN_MEAN_DB,
+  findSpeechPhraseStart,
   isRelatedImageCandidate,
   detectFranchise,
   franchiseInSignal,
@@ -3282,6 +3778,7 @@ module.exports = {
   fetchYoutubeDirectClipPdf,
   searchStillsPdf,
   fetchStillPdf,
+  searchStockStillsPdf,
   loadMediaPlan,
   normalizeMediaPlan,
   simplifyQuery,

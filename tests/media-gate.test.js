@@ -268,8 +268,8 @@ test('fetchCommonsClipPdf: closest duration first, simplified query retried when
           searched.push(q);
           if (searched.length === 1) return [];
           return [
-            { url: 'https://upload.wikimedia.org/long.webm', title: 'Long Miami street clip', duration: 120, source: 'https://commons.wikimedia.org/wiki/File:Long.webm' },
-            { url: 'https://upload.wikimedia.org/short.webm', title: 'Short Miami street clip', duration: 8, source: 'https://commons.wikimedia.org/wiki/File:Short.webm' },
+            { url: 'https://upload.wikimedia.org/long.webm', title: 'Long Miami street arguing clip', duration: 120, source: 'https://commons.wikimedia.org/wiki/File:Long.webm' },
+            { url: 'https://upload.wikimedia.org/short.webm', title: 'Short Miami street arguing clip', duration: 8, source: 'https://commons.wikimedia.org/wiki/File:Short.webm' },
           ];
         },
         downloadClipFn: async (url) => { downloaded.push(url); return raw; },
@@ -280,7 +280,10 @@ test('fetchCommonsClipPdf: closest duration first, simplified query retried when
     assert.ok(got, 'a clip lands');
     assert.equal(searched.length, 2, 'simplified query retried after the first found nothing');
     assert.equal(searched[1], 'two people arguing street night', 'stopwords dropped, significant words kept');
-    assert.deepEqual(downloaded, ['https://upload.wikimedia.org/short.webm'], 'the 8s clip is tried before the 120s one');
+    // The FILE PAGE is downloaded, not the transcoded derivative URL:
+    // the generic extractor reports unknown height for a derivative,
+    // so best[height<=720] matches nothing (Dec 11 2026 proof).
+    assert.deepEqual(downloaded, ['https://commons.wikimedia.org/wiki/File:Short.webm'], 'the 8s clip is tried before the 120s one, via its file page');
     assert.ok(fs.existsSync(dest), 'trimmed cut written');
   } finally {
     fs.rmSync(dir, { recursive: true, force: true });
@@ -532,9 +535,69 @@ test('fetchCommonsClipPdf: single most-distinctive word tried when full and simp
     const got = await documentary.fetchCommonsClipPdf('Florida Everglades wetlands', dest, path.join(projectDir, 'footage-raw', 'shot-1'), 7, ctx);
     assert.ok(got, 'the single-word retry lands a clip');
     assert.deepEqual(searched, ['Florida Everglades wetlands', 'everglades'], 'full query, then the longest significant word');
-    assert.deepEqual(downloaded, ['https://upload.wikimedia.org/alligator.ogv'], 'the 6s clip is too short for a 7s shot, so the 11s one is tried');
+    assert.deepEqual(downloaded, ['https://commons.wikimedia.org/wiki/File:Alligator.webm'], 'the 6s clip is too short for a 7s shot, so the 11s one is tried via its file page');
     assert.ok(fs.existsSync(dest), 'trimmed cut written');
   } finally {
     fs.rmSync(dir, { recursive: true, force: true });
   }
+});
+
+test('commonsTitleMatchesQuery: retry-word matches never land unrelated clips', () => {
+  const m = documentary.commonsTitleMatchesQuery;
+  // Dec 11 2026 Hitler test offenders.
+  assert.equal(m('Ivy Mike test.ogv', 'Adolf Hitler speaking podium microphones rally'), false);
+  assert.equal(m("Ta'ang National Liberation Army Dance Performace.webm", 'Holocaust Auschwitz liberation survivors 1945 photograph'), false);
+  assert.equal(m('Springbrunnen Unfallkrankenhaus Berlin Berlin-Biesdorf 02.webm', 'Berlin ruins 1945 World War II destruction Reichstag'), false);
+  // Real matches, incl. foreign-language titles naming the subject.
+  assert.equal(m('Nazi Congress in Nuremberg, Germany (1936) - British Pathé.webm', 'Adolf Hitler Nuremberg rally crowd archival photograph'), true);
+  assert.equal(m('Nederlandsche SS-mannen leggen de eed af op Adolf Hitler.webm', 'Nazi Germany Hitler Chancellor 1933 Berlin crowd'), true);
+  assert.equal(m('Alligator in the Everglades', 'Florida Everglades wetlands'), true);
+});
+
+test('commonsTitleMatchesQuery: role words alone never match a person shot', () => {
+  const m = documentary.commonsTitleMatchesQuery;
+  assert.equal(m("German Chancellor Merz presents POTUS with the birth certificate of President Trump's Grandfather.webm", 'Nazi Germany Hitler Chancellor 1933 Berlin crowd'), false);
+});
+
+test('probeAudioMeanDb: silent title-card bite measures below the soundbite floor', async () => {
+  const dir = tmp();
+  try {
+    const silent = path.join(dir, 'silent.mp4');
+    const loud = path.join(dir, 'loud.mp4');
+    const { execFileSync } = require('node:child_process');
+    execFileSync('ffmpeg', ['-v', 'error', '-y', '-f', 'lavfi', '-i', 'color=black:s=320x240:d=2', '-f', 'lavfi', '-i', 'anullsrc=r=48000:cl=stereo', '-t', '2', '-c:v', 'libx264', '-c:a', 'aac', silent]);
+    execFileSync('ffmpeg', ['-v', 'error', '-y', '-f', 'lavfi', '-i', 'color=black:s=320x240:d=2', '-f', 'lavfi', '-i', 'sine=frequency=440:r=48000', '-t', '2', '-c:v', 'libx264', '-c:a', 'aac', loud]);
+    const silentDb = await documentary.probeAudioMeanDb(silent);
+    const loudDb = await documentary.probeAudioMeanDb(loud);
+    assert.ok(silentDb === null || silentDb < documentary.SOUNDBITE_MIN_MEAN_DB, `silent bite rejected (mean ${silentDb})`);
+    assert.ok(loudDb !== null && loudDb >= documentary.SOUNDBITE_MIN_MEAN_DB, `audible bite passes (mean ${loudDb})`);
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('findSpeechPhraseStart: bite window edges land in phrase gaps, not mid-sentence', async () => {
+  const dir = tmp();
+  try {
+    const speech = path.join(dir, 'speech.mp4');
+    const { execFileSync } = require('node:child_process');
+    // 20s of "speech": loud tone bursts with 0.6s gaps at 4.7-5.3s
+    // and 8.7-9.3s, so the only clean 4s window starts ~5.0s.
+    execFileSync('ffmpeg', ['-v', 'error', '-y', '-f', 'lavfi', '-i', 'color=black:s=320x240:d=20',
+      '-f', 'lavfi', '-i', "sine=frequency=440:r=48000,volume='if(between(t,4.7,5.3)+between(t,8.7,9.3),0,1)':eval=frame",
+      '-t', '20', '-c:v', 'libx264', '-c:a', 'aac', speech]);
+    const start = await documentary.findSpeechPhraseStart(speech, 4, 0);
+    assert.ok(start !== null, 'found a phrase-aligned window');
+    assert.ok(start >= 4.6 && start <= 5.4, `start ${start} lands in the first gap`);
+    assert.ok(start + 4 >= 8.6 && start + 4 <= 9.4, `end ${start + 4} lands in the second gap`);
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('speakerNamedInTitle: soundbite title must name the speaker, not just the topic', () => {
+  const f = documentary.speakerNamedInTitle;
+  assert.equal(f('Kamala Harris speaks about racial bias in artificial intelligence - 2020-04-23.ogv', 'Elon Musk'), false);
+  assert.equal(f('Conversation with Elon Musk - World Economic Forum Annual Meeting 2026.webm', 'Elon Musk'), true);
+  assert.equal(f('Nederlandsche SS-mannen leggen de eed af op Adolf Hitler.webm', 'Adolf Hitler'), true);
 });

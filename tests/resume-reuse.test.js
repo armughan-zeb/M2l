@@ -187,6 +187,42 @@ test('materialDigest ignores CMS bookkeeping fields and key order', () => {
   assert.notEqual(jobRunner.payloadDigest(base), jobRunner.payloadDigest(retitled));
 });
 
+test('materialDigest ignores sibling channelTitles statuses (Dec 10 CR013)', () => {
+  // The CMS re-dispatched finished CR013 with ONLY channelTitles statuses
+  // changed (sibling titles moving planned -> in_progress / ready_to_upload)
+  // and the daemon archived the verified 585s master and re-rendered it.
+  // Those statuses are CMS bookkeeping, not this job's content.
+  const base = makeJob({
+    channel: {
+      name: 'Crown Royal', id: 'c_test',
+      channelTitles: [
+        { taskId: 'CR013', status: 'planned' },
+        { taskId: 'CR014', status: 'planned' },
+        { taskId: 'CR015', status: 'planned' }
+      ]
+    }
+  });
+  const restamped = {
+    ...base,
+    channel: {
+      name: 'Crown Royal', id: 'c_test',
+      channelTitles: [
+        { taskId: 'CR013', status: 'in_progress' },
+        { taskId: 'CR014', status: 'ready_to_upload' },
+        { taskId: 'CR015', status: 'uncompleted' }
+      ]
+    }
+  };
+  assert.equal(jobRunner.materialDigest(base), jobRunner.materialDigest(restamped), 'only sibling title statuses changed');
+  const movedChannel = { ...base, channel: { ...base.channel, id: 'c_other' } };
+  assert.notEqual(jobRunner.materialDigest(base), jobRunner.materialDigest(movedChannel), 'a changed channel id must change the digest');
+  const finished = {
+    source: 'archive', directory: '/tmp/x', payload: base, scriptText: words(200),
+    hasMaster: true, masterPath: '/tmp/x/video.mp4'
+  };
+  assert.equal(jobRunner.decideClaim(finished, restamped).decision, 'deliver', 'a channelTitles-only re-dispatch must still deliver the finished master');
+});
+
 test('prepareWorkDir does not archive on a createdAt-only re-dispatch, but does on a real change', () => {
   const job = makeJob();
   const dir = path.join(workRoot, job.jobId);
