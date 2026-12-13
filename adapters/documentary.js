@@ -19,7 +19,8 @@ const { writeJsonAtomic } = require('../lib/config');
 const ffmpeg = require('../lib/ffmpeg');
 const { assertNoOpenRouterKey, bridgeRoot } = require('../lib/museInference');
 const { resolveScriptStructure, resolvePacingProfile } = require('../lib/variation');
-const { resolveVideoStyle, ENGINES, defaultVoiceForStyle } = require('../lib/videoStyle');
+const { resolveVideoStyle, ENGINES, defaultVoiceForStyle, isPresenterEnabled } = require('../lib/videoStyle');
+const presenter = require('../lib/presenter');
 const { stampDocumentaryManifest } = require('../lib/masterManifestGuard');
 const hybridRender = require('../lib/hybridRender');
 const remotionStream = require('../lib/remotionStream');
@@ -3535,6 +3536,9 @@ function documentaryInputDigest(job, narration) {
   const aspect = String(job.documentaryOptions?.aspect || job.videoOptions?.aspect || job.channel?.videoOptions?.aspect || '16:9').trim() || '16:9';
   const captionsEnabled = job.documentaryOptions?.captionsEnabled !== false && job.videoOptions?.captionsEnabled !== false && job.channel?.videoOptions?.captionsEnabled !== false;
   const targetMinutes = Math.max(1, Number(job.targetDurationMinutes) || Number(job.documentaryOptions?.durationMinutes) || 1);
+  // The presenter flag is included only when enabled, so the digest of
+  // every existing non-presenter job is byte-identical to before.
+  const presenterEnabled = isPresenterEnabled(job);
   return crypto.createHash('sha256').update(JSON.stringify({
     title: job.title || '',
     narration,
@@ -3543,6 +3547,7 @@ function documentaryInputDigest(job, narration) {
     captionsEnabled,
     targetMinutes,
     engine: ENGINES.DOCUMENTARY,
+    ...(presenterEnabled ? { presenter: true } : {}),
   })).digest('hex');
 }
 
@@ -3576,7 +3581,11 @@ async function render(job, scriptText, workDir, options = {}) {
   const onProgress = typeof options.onProgress === 'function' ? options.onProgress : () => {};
   const signal = options.signal;
   const pythonBin = options.pythonBin || await resolvePython();
-  const voice = defaultVoiceForStyle(job);
+  // Presenter jobs use the presenter-clip voice, never TTS: the voice is
+  // the presenter speaking the script, so the mouth matches while he is
+  // visible. See lib/presenter.js.
+  const presenterEnabled = isPresenterEnabled(job);
+  const voice = presenterEnabled ? 'vidnets-presenter-clip' : defaultVoiceForStyle(job);
   const aspect = String(job.documentaryOptions?.aspect || job.videoOptions?.aspect || job.channel?.videoOptions?.aspect || '16:9').trim() || '16:9';
   const isVertical = aspect === '9:16';
   const renderWidth = Number(job.documentaryOptions?.width) || (isVertical ? 1080 : WIDTH);
@@ -3619,9 +3628,22 @@ async function render(job, scriptText, workDir, options = {}) {
     try { voiceDurationSec = (await ffmpeg.probeVideo(voicePath)).duration || 0; } catch { voiceDurationSec = 0; }
   }
   if (!voiceDurationSec) {
-    log.info(`[documentary] Job ${job.jobId}: synthesizing voiceover (${voice})`);
-    onProgress(10, `[documentary] Synthesizing voiceover (${voice})`, true);
-    voiceDurationSec = await synthesizeVoiceover(narration, voicePath, { voice, signal, pythonBin });
+    if (presenterEnabled) {
+      // Presenter voiceover: built from the job's agent-generated
+      // presenter clips (presenter-clips/ in the work dir), not TTS —
+      // the voiceover IS the presenter speaking, at natural speed with
+      // silence removed. Missing clips fail closed with instructions.
+      log.info(`[documentary] Job ${job.jobId}: building presenter voiceover from presenter-clips/`);
+      onProgress(10, '[documentary] Building presenter voiceover (natural speed, silence removed)', true);
+      const resolvedVoiceover = await presenter.resolvePresenterVoiceover(
+        presenter.presenterClipsDir(workDir), voicePath, { signal }
+      );
+      voiceDurationSec = resolvedVoiceover.durationSec;
+    } else {
+      log.info(`[documentary] Job ${job.jobId}: synthesizing voiceover (${voice})`);
+      onProgress(10, `[documentary] Synthesizing voiceover (${voice})`, true);
+      voiceDurationSec = await synthesizeVoiceover(narration, voicePath, { voice, signal, pythonBin });
+    }
     log.info(`[documentary] Job ${job.jobId}: voiceover ready (${voiceDurationSec.toFixed(2)}s)`);
   } else {
     log.info(`[documentary] Job ${job.jobId}: reusing voiceover checkpoint (${voiceDurationSec.toFixed(2)}s)`);
@@ -3896,11 +3918,34 @@ async function render(job, scriptText, workDir, options = {}) {
     throw new Error('Remotion documentary render finished without producing video.mp4');
   }
 
+  // Presenter on screen: splice the hook / mid / CTA presenter clips
+  // into the finished master (video only — the audio is untouched and
+  // IS the presenter-clip voiceover, so lip-sync holds). Shorts clips
+  // must be AI-generated vertical 9:16; splicePresenterClips refuses a
+  // landscape clip on a vertical canvas.
+  if (presenterEnabled) {
+    const clips = presenter.findPresenterClips(presenter.presenterClipsDir(workDir));
+    if (!presenter.presenterClipsComplete(clips)) {
+      throw new Error(
+        `Presenter job ${job.jobId} is missing presenter clips in ${presenter.presenterClipsDir(workDir)} ` +
+        `(need hook / mid / cta); generate them with the Vidnets SaaS skill before rendering`
+      );
+    }
+    log.info(`[documentary] Job ${job.jobId}: splicing presenter hook/mid/CTA into the master`);
+    onProgress(96, '[documentary] Adding presenter hook / mid / CTA segments', true);
+    const splicedPath = path.join(workDir, 'video-presenter.mp4');
+    await presenter.splicePresenterClips({
+      videoPath: rawVideo, clips, width: renderWidth, height: renderHeight, outPath: splicedPath, signal,
+    });
+    fs.renameSync(splicedPath, rawVideo);
+  }
+
   const manifestPath = stampDocumentaryManifest(rawVideo, {
     jobId: job.jobId,
     topicTag: plan.topicTag || '',
     headerText: plan.headerText || '',
     voice,
+    presenter: presenterEnabled,
     durationSeconds: totalFrames / FPS,
     shotCount: editorialShots.length,
     videoShotCount,
@@ -3921,6 +3966,7 @@ async function render(job, scriptText, workDir, options = {}) {
       videoStyle: resolved.style,
       skill: 'one_minute_documentary',
       voice,
+      presenter: presenterEnabled,
       durationSeconds: totalFrames / FPS,
       soundbiteCount: soundbites.length,
       shotCount: editorialShots.length,

@@ -3,11 +3,14 @@
 /**
  * Video rendering router for a Muse job.
  *
- * Strictly isolates the two Muse styles:
+ * Strictly isolates the Muse styles:
  *   - documentary (one_minute_documentary) -> adapters/documentary.js
  *   - 2d_stickman (2d-stickman)            -> adapters/stickman.js
+ *   - saas-presenter (vidnets-saas)       -> adapters/saasPresenter.js
  *
  * Also supports an explicit MUSE_RENDER_COMMAND override when configured.
+ * Orientation (long / shorts) is separate from style and applies to
+ * every engine — see lib/videoStyle.js resolveOrientation.
  */
 
 const fs = require('fs');
@@ -17,6 +20,7 @@ const log = require('../lib/log');
 const { registerStageProcess } = require('../lib/stageCleanup');
 const stickman = require('./stickman');
 const documentary = require('./documentary');
+const saasPresenter = require('./saasPresenter');
 const { resolveVideoStyle, ENGINES } = require('../lib/videoStyle');
 const { resolveOverrideCommand } = require('../lib/museBridgeInfer');
 
@@ -131,6 +135,10 @@ async function render(job, scriptText, workDir, options = {}) {
 
   if (style.engine === ENGINES.STICKMAN) {
     return stickman.render(job, scriptText, workDir, options);
+  }
+
+  if (style.engine === ENGINES.SAAS_PRESENTER) {
+    return saasPresenter.render(job, scriptText, workDir, options);
   }
 
   if (style.engine !== ENGINES.DOCUMENTARY) {

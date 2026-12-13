@@ -1,0 +1,39 @@
+# Permanent brand presenter
+
+- image: presenter/vidnets-presenter.png
+- source: ~/workspace/user/media_library/image/Vidnets_Presenter.png
+- description: The Vidnets Studio presenter, a young man with curly brown hair in a dark quarter zip, seated at a desk in the Vidnets studio with the glowing Vidnets logo behind him.
+- status: permanent brand presenter for every Vidnets SaaS video made with this skill
+- fallback: vidnets-explainer/public/presenter/vidnets-presenter.jpg from the bundle, only when the PNG is missing
+
+# Saved voice — Atlas, for non-presenter narration ONLY
+#
+# ONE-VOICE RULE (hard rule): one voice only in a video. The voiceover is
+# built from the presenter speaking clips themselves, extracted and
+# concatenated into one continuous track, so narration voice and presenter
+# voice match by construction because they are the same clips. Presenter
+# clips play muted on screen at hook, mid beat, and CTA; the voiceover
+# track carries the sound over the motion graphics too. Atlas stays the
+# saved TTS voice for videos without presenter clips only. Never put Atlas
+# TTS under presenter visuals, and never use Atlas TTS in a video that has
+# presenter clips.
+- voice_id: avocado_v2:atlas
+- display_name: Burnished Trophy
+- gender: masculine
+- accent: British
+- tone: Enthusiastic
+- range: Mid-range
+- language: en
+- speed: 100
+- sample: presenter-voice-sample.mp3
+- use: TTS narration in videos without presenter speaking clips only.
+
+# Brand logo
+- logo: brand/vidnets-logo.png
+- logo_source: ~/workspace/user/media_library/image/ChatGPT_Image_Aug_20__2026__09_49_28_AM-removebg-preview.png
+- logo_use: intro slam, outro lockup, small corner mark on every scene
+
+# Known limit
+
+- Generated speaking presenter clips carry their own generated voice, which will not sound identical to Atlas. Describe the clip prompt voice as warm British enthusiastic young male in every clip prompt so it matches as closely as possible. That is why thriller videos use presenter clips as the only voice track.
+- The presenter is a generated visual, not a filmed person. Never present him as a real filmed person.

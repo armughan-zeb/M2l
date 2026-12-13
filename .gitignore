@@ -58,3 +58,10 @@ youtube-session-meta.json
 Thumbs.db
 .vscode/
 .idea/
+
+# Vidnets SaaS presenter projects (built artefacts; source is committed)
+vidnets-saas/vidnets-explainer/out/
+vidnets-saas/vidnets-explainer/work/
+vidnets-saas/vidnets-explainer-portrait/out/
+vidnets-saas/vidnets-explainer-portrait/work/
+vidnets-saas/vidnets-saas-ui-kit/node_modules/

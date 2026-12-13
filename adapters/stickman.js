@@ -17,7 +17,9 @@ const log = require('../lib/log');
 const { resolvePython } = require('../lib/python');
 const { writeJsonAtomic } = require('../lib/config');
 const { assertNoOpenRouterKey } = require('../lib/museInference');
-const { resolveVideoStyle, ENGINES, defaultVoiceForStyle } = require('../lib/videoStyle');
+const { resolveVideoStyle, ENGINES, defaultVoiceForStyle, isPresenterEnabled } = require('../lib/videoStyle');
+const presenter = require('../lib/presenter');
+const ffmpeg = require('../lib/ffmpeg');
 const { stampStickmanManifest } = require('../lib/masterManifestGuard');
 const { cleanGeneratedCode, parseJsonAnswer, runProcess, inferWithMuse, createFrameProgressReporter, readStageCheckpoint, writeStageCheckpoint } = require('../lib/museBridgeInfer');
 
@@ -258,7 +260,11 @@ async function render(job, scriptText, workDir, options = {}) {
   const targetMinutes = Math.max(1, Number(job?.targetDurationMinutes) || 1);
   const profile = isVertical ? 'reel' : (targetMinutes >= 3 ? 'long' : 'wide');
   const captions = String(job?.stickmanOptions?.captions || 'phrase');
-  const voice = defaultVoiceForStyle(job);
+  // Presenter jobs use the presenter-clip voice, never TTS: the voice is
+  // the presenter speaking the script, so the mouth matches while he is
+  // visible. See lib/presenter.js.
+  const presenterEnabled = isPresenterEnabled(job);
+  const voice = presenterEnabled ? 'vidnets-presenter-clip' : defaultVoiceForStyle(job);
 
   const projectDir = path.join(workDir, 'stickman-project');
   const inputDigest = crypto.createHash('sha256').update(JSON.stringify({
@@ -318,7 +324,45 @@ async function render(job, scriptText, workDir, options = {}) {
   const mixWavPath = path.join(projectDir, 'data', 'mix.wav');
   const linesJsonPath = path.join(projectDir, 'data', 'lines.json');
   const wordsJsonPath = path.join(projectDir, 'data', 'words.json');
-  if (!fs.existsSync(mixWavPath) || !fs.existsSync(linesJsonPath)) {
+  if (presenterEnabled) {
+    // Presenter voice: the job's agent-generated clips (presenter-clips/
+    // in the work dir), not TTS. Captions/cues need measured sentence
+    // timings, so presenter-timings.json must travel with the clips —
+    // fail closed without it instead of guessing timings.
+    const clipsDir = presenter.presenterClipsDir(workDir);
+    const timings = presenter.loadPresenterTimings(clipsDir);
+    if (!timings) {
+      throw new Error(
+        `Presenter stickman job ${job.jobId} needs presenter-timings.json in ${clipsDir} ` +
+        `(sentences with measured start/end, from the Vidnets SaaS skill) alongside the presenter clips`
+      );
+    }
+    if (!fs.existsSync(mixWavPath) || !fs.existsSync(linesJsonPath)) {
+      log.info(`[2d-stickman] Job ${job.jobId}: building presenter voiceover from presenter-clips/`);
+      onProgress(16, '[2d-stickman] Building presenter voiceover (natural speed, silence removed)', true);
+      const voiceoverMp3 = path.join(projectDir, 'data', 'presenter-voiceover.mp3');
+      const resolvedVoiceover = await presenter.resolvePresenterVoiceover(clipsDir, voiceoverMp3, { signal });
+      if (Math.abs(resolvedVoiceover.durationSec - timings.voiceoverDuration) > 0.5) {
+        throw new Error(
+          `Presenter voiceover (${resolvedVoiceover.durationSec.toFixed(2)}s) does not match ` +
+          `presenter-timings.json (${timings.voiceoverDuration.toFixed(2)}s); regenerate both from the same clips`
+        );
+      }
+      // The stickman audio stages read mix.wav, so convert (no speed
+      // change — the voiceover is already at natural speed).
+      const ffmpegBin = await ffmpeg.resolveBinary('ffmpeg');
+      await runProcess(ffmpegBin, [
+        '-v', 'error', '-i', voiceoverMp3,
+        '-c:a', 'pcm_s16le', '-ar', '44100', '-ac', '2', '-y', mixWavPath,
+      ], { signal, label: '2D Stickman presenter voiceover to WAV' });
+      writeJsonAtomic(linesJsonPath, presenter.stickmanLinesForSentences(timings.sentences));
+      writeJsonAtomic(wordsJsonPath, presenter.presenterWordsForSentences(timings.sentences));
+      checkpoint = writeStageCheckpoint(checkpointPath, inputDigest, { tts: true, presenter: true, captions: false });
+    } else {
+      log.info(`[2d-stickman] Job ${job.jobId}: reusing presenter voiceover checkpoint`);
+      checkpoint = writeStageCheckpoint(checkpointPath, inputDigest, { tts: true, presenter: true });
+    }
+  } else if (!fs.existsSync(mixWavPath) || !fs.existsSync(linesJsonPath)) {
     log.info(`[2d-stickman] Job ${job.jobId}: synthesizing Muse TTS narration (${voice})`);
     onProgress(16, `[2d-stickman] Synthesizing Muse TTS narration (${voice})`, true);
     await runProcess(pythonBin, [path.join('tools', 'voice_muse.py'), '--force'], { cwd: projectDir, signal, label: '2D Stickman TTS' });
@@ -473,12 +517,32 @@ async function render(job, scriptText, workDir, options = {}) {
   const finalVideoPath = path.join(workDir, 'video.mp4');
   fs.copyFileSync(rawVideo, finalVideoPath);
 
+  // Presenter on screen: splice the hook / mid / CTA presenter clips
+  // into the finished master (video only — the audio is untouched and
+  // IS the presenter-clip voiceover, so lip-sync holds).
+  if (presenterEnabled) {
+    const clips = presenter.findPresenterClips(presenter.presenterClipsDir(workDir));
+    if (!presenter.presenterClipsComplete(clips)) {
+      throw new Error(
+        `Presenter job ${job.jobId} is missing presenter clips in ${presenter.presenterClipsDir(workDir)} ` +
+        `(need hook / mid / cta); generate them with the Vidnets SaaS skill before rendering`
+      );
+    }
+    log.info(`[2d-stickman] Job ${job.jobId}: splicing presenter hook/mid/CTA into the master`);
+    const splicedPath = path.join(workDir, 'video-presenter.mp4');
+    await presenter.splicePresenterClips({
+      videoPath: finalVideoPath, clips, width: isVertical ? 1080 : 1920, height: isVertical ? 1920 : 1080, outPath: splicedPath, signal,
+    });
+    fs.renameSync(splicedPath, finalVideoPath);
+  }
+
   const cuesData = (() => { try { return JSON.parse(fs.readFileSync(path.join(projectDir, 'data', 'cues.json'), 'utf8')); } catch { return {}; } })();
   const manifestPath = stampStickmanManifest(finalVideoPath, {
     jobId: job.jobId,
     profile,
     format,
     voice,
+    presenter: presenterEnabled,
     soundBed: String(scriptJson.sound?.bed || ''),
     durationSeconds,
     lineCount: linesData.lines.length,
@@ -495,6 +559,7 @@ async function render(job, scriptText, workDir, options = {}) {
       profile,
       format,
       voice,
+      presenter: presenterEnabled,
       durationSeconds,
       lineCount: linesData.lines.length,
       stickmanManifestPath: manifestPath,
