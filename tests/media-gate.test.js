@@ -523,7 +523,7 @@ test('fetchCommonsClipPdf: single most-distinctive word tried when full and simp
           if (q === 'everglades') {
             return [
               { url: 'https://upload.wikimedia.org/airboat.webm', title: 'Airboating in the Everglades', duration: 6, source: 'https://commons.wikimedia.org/wiki/File:Airboating.webm' },
-              { url: 'https://upload.wikimedia.org/alligator.ogv', title: 'Alligator in the Everglades', duration: 11, source: 'https://commons.wikimedia.org/wiki/File:Alligator.webm' },
+              { url: 'https://upload.wikimedia.org/alligator.ogv', title: 'Alligator in the Florida Everglades', duration: 11, source: 'https://commons.wikimedia.org/wiki/File:Alligator.webm' },
             ];
           }
           return [];
@@ -548,10 +548,28 @@ test('commonsTitleMatchesQuery: retry-word matches never land unrelated clips', 
   assert.equal(m('Ivy Mike test.ogv', 'Adolf Hitler speaking podium microphones rally'), false);
   assert.equal(m("Ta'ang National Liberation Army Dance Performace.webm", 'Holocaust Auschwitz liberation survivors 1945 photograph'), false);
   assert.equal(m('Springbrunnen Unfallkrankenhaus Berlin Berlin-Biesdorf 02.webm', 'Berlin ruins 1945 World War II destruction Reichstag'), false);
-  // Real matches, incl. foreign-language titles naming the subject.
-  assert.equal(m('Nazi Congress in Nuremberg, Germany (1936) - British Pathé.webm', 'Adolf Hitler Nuremberg rally crowd archival photograph'), true);
-  assert.equal(m('Nederlandsche SS-mannen leggen de eed af op Adolf Hitler.webm', 'Nazi Germany Hitler Chancellor 1933 Berlin crowd'), true);
-  assert.equal(m('Alligator in the Everglades', 'Florida Everglades wetlands'), true);
+  // Real matches: two corroborating subject tokens in the title.
+  assert.equal(m('Adolf Hitler at the Nazi Congress in Nuremberg (1936) - British Pathé.webm', 'Adolf Hitler Nuremberg rally crowd archival photograph'), true);
+  // Same clip without Hitler in the title shares only "Nuremberg" —
+  // rejected under the two-token rule; the shot falls back instead.
+  assert.equal(m('Nazi Congress in Nuremberg, Germany (1936) - British Pathé.webm', 'Adolf Hitler Nuremberg rally crowd archival photograph'), false);
+  // Dec 12 2026: one shared token never suffices, however long or
+  // name-like — it cannot tell the right bearer from the wrong one.
+  // These all landed in delivered videos under the old rule.
+  assert.equal(m('Nederlandsche SS-mannen leggen de eed af op Adolf Hitler.webm', 'Nazi Germany Hitler Chancellor 1933 Berlin crowd'), false);
+  assert.equal(m('Alligator in the Everglades', 'Florida Everglades wetlands'), false);
+  assert.equal(m('Staircase Falls top cascades Yosemite CA 2023-07-13.webm', 'Tower of London White Tower staircase stone steps'), false);
+  assert.equal(m('District line - Westminster 02.ogv', 'Princes in the Tower skeletons Westminster Abbey urn'), false);
+  assert.equal(m('Elizabeth Warren visits Dyersville.webm', 'Elizabeth Woodville queen portrait'), false);
+  assert.equal(m('Buckingham Palace 1 2013-07-02.ogv', 'Duke of Buckingham rebellion 1483'), false);
+  assert.equal(m('Petra fortress july2026.webm', 'Tower of London moat fortress walls'), false);
+  assert.equal(m('Obama Jokes About Killing Jonas Brothers With Predator Drones.webm', 'Princes in the Tower brothers painting Millais'), false);
+  assert.equal(m('North London CC v Wembley CC at Crouch End, London.webm', 'Tower of London barred window stone'), false);
+  // Genuinely relevant clips from the same audited manifests pass.
+  assert.equal(m('Traitors-gate.ogv', 'Tower of London Traitors Gate river entrance'), true);
+  assert.equal(m('Westminster-abbey.ogv', 'Richard III coronation Westminster Abbey 1483'), true);
+  assert.equal(m('Armistice Day 1918 - No sound.webm', 'House of Windsor Armistice Day London crowds 1918'), true);
+  assert.equal(m('Meghan and Harry- Day Before Wedding.webm', 'House of Windsor Harry Meghan wedding Windsor Castle 2018'), true);
 });
 
 test('commonsTitleMatchesQuery: role words alone never match a person shot', () => {

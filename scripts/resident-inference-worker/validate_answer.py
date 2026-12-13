@@ -130,6 +130,22 @@ def _json_schema_error(value, schema: dict, path: str = "$", max_errors: int = 1
     return ""
 
 
+def _nonpositive_duration(value, path="$"):
+    if isinstance(value, dict):
+        for key, item in value.items():
+            if key == "durationSec" and isinstance(item, (int, float)) and not isinstance(item, bool) and item <= 0:
+                return f"{path}.durationSec={item}"
+            found = _nonpositive_duration(item, f"{path}.{key}")
+            if found:
+                return found
+    elif isinstance(value, list):
+        for index, item in enumerate(value):
+            found = _nonpositive_duration(item, f"{path}[{index}]")
+            if found:
+                return found
+    return ""
+
+
 def validate(answer_path, request_path):
     """Return (True, '') when the answer is deliverable, else (False, issue)."""
     try:
@@ -157,6 +173,11 @@ def validate(answer_path, request_path):
         issue = _json_schema_error(value, contract.get("schema") or {})
         if issue:
             return False, "Agent response does not match the schema: " + str(issue)[:300]
+        # Dec 12 2026: a shots plan passed with durationSec -4.06 on the
+        # last shot (remainder dumped on it); schema had no minimum.
+        bad = _nonpositive_duration(value)
+        if bad:
+            return False, "Agent response has a non-positive durationSec at " + bad
         return True, ""
     if (response_format or {}).get("type") == "json_object":
         try:

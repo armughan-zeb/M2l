@@ -1277,7 +1277,17 @@ async function startCommand(args) {
   if (!once && args['no-drive-fallback'] !== true) {
     const drivePassIntervalMs = Math.max(60_000, Number(process.env.MUSE_DRIVE_PASS_INTERVAL_MS) || 5 * 60 * 1000);
     drivePassTimer = setInterval(() => {
-      if (stopping || current || config.readActiveJob()) return;
+      if (stopping || current || drivePassRunning) return;
+      // Sheet-claim fix (Dec 12, 2026): an undelivered active-job
+      // marker used to disable this pass forever — with the CMS
+      // down, the worker neither delivered the active job nor
+      // claimed sheet work. The marker only gates the pass while
+      // the CMS is reachable (the resume path owns the job then);
+      // offline with nothing actually running, the sheet pass runs.
+      // Mutual exclusion with the main loop is drivePassRunning
+      // (checked there before resume/claim), so one video at a time
+      // still holds.
+      if (config.readActiveJob() && !cmsWasOffline && pollFailures < 1) return;
       tryDriveCloudQueuePass('Drive timer pass', { awaitScan: true })
         .catch(error => log.warn('[DriveFallback] timer pass failed: ' + String((error && error.message) || error)));
     }, drivePassIntervalMs);
@@ -1394,8 +1404,32 @@ async function startCommand(args) {
   const retryOptions = cmsRetryOptions();
   let resumeFailures = 0;
 
+  // Sheet-claim fix (Dec 12, 2026): after repeated deferred/skipped/
+  // failed resumes of the saved job, run one offline sheet pass
+  // before sleeping — the saved job must not starve sheet claiming
+  // while the CMS is unreachable. Bounded by the resume-failure
+  // backoff cadence; tryDriveCloudQueuePass itself refuses to stack.
+  const maybeOfflinePassAfterResumeFailure = async () => {
+    if (once || args['no-drive-fallback'] === true) return false;
+    if (resumeFailures < 2 || current || drivePassRunning) return false;
+    log.info(`[DriveFallback] saved-job resume failed ${resumeFailures}x — trying the offline sheet queue instead of only sleeping`);
+    return tryDriveCloudQueuePass('Saved-job resume blocked (offline sheet queue)', { awaitScan: true })
+      .catch(error => {
+        log.warn('[DriveFallback] offline sheet pass failed: ' + String((error && error.message) || error));
+        return false;
+      });
+  };
+
   while (!stopping) {
     if (fatal) break;
+
+    // One video at a time: while a Drive/sheet pass is executing a
+    // job (timer pass can start one while the CMS is offline), the
+    // poll loop neither resumes the saved job nor claims a CMS job.
+    if (drivePassRunning) {
+      await sleep(pollMs, abort.signal);
+      continue;
+    }
 
     // Never claim a new job while a saved job is still owed a resume:
     // the previous run may have failed to report its failure to a down
@@ -1425,6 +1459,7 @@ async function startCommand(args) {
         resumeFailures += 1;
         const delay = retryDelayMs(resumeFailures - 1, { baseMs: pollMs, maxMs: retryOptions.maxMs });
         log.warn(`Saved-job resume probe failed (attempt ${resumeFailures}, ${error.message}); retrying in ${Math.round(delay / 1000)}s — saved work retained`);
+        await maybeOfflinePassAfterResumeFailure();
         await sleep(delay, abort.signal);
         continue;
       }
@@ -1435,6 +1470,7 @@ async function startCommand(args) {
         resumeFailures += 1;
         const delay = retryDelayMs(resumeFailures - 1, { baseMs: pollMs, maxMs: retryOptions.maxMs });
         log.warn(`Saved-job resume skipped for job ${retry.jobId} (already running under pid ${retry.executorPid}); re-attempting in ${Math.round(delay / 1000)}s — saved work retained`);
+        await maybeOfflinePassAfterResumeFailure();
         await sleep(delay, abort.signal);
         continue;
       }
@@ -1442,6 +1478,7 @@ async function startCommand(args) {
         resumeFailures += 1;
         const delay = retryDelayMs(resumeFailures - 1, { baseMs: pollMs, maxMs: retryOptions.maxMs });
         log.warn(`Saved-job resume deferred for job ${retry.jobId} (${retry.error || 'aborted'}); re-attempting in ${Math.round(delay / 1000)}s — saved work retained`);
+        await maybeOfflinePassAfterResumeFailure();
         await sleep(delay, abort.signal);
         continue;
       }
@@ -1519,7 +1556,9 @@ async function startCommand(args) {
       }
       pollFailures += 1;
       cmsWasOffline = true;
-      if (pollFailures >= 2 && args['no-drive-fallback'] !== true) {
+      // First failed poll already means CMS unreachable (cmsWasOffline
+      // just set): claim from the sheet now, not after a second failure.
+      if (pollFailures >= 1 && cmsWasOffline && args['no-drive-fallback'] !== true) {
         const ranDrive = await tryDriveCloudQueuePass('CMS offline (Cloud Drive continuation)');
         if (ranDrive) {
           if (once) break;

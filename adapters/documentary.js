@@ -73,7 +73,11 @@ function mediaBudgets(env = process.env) {
     // the block lasted the whole build, the pauses only spaced the
     // failures out). The verdict is per-day, not permanent: a
     // stopped source is tested once on the next build day.
-    commonsSearchTimeoutMs: envInt('MUSE_PDF_COMMONS_SEARCH_TIMEOUT_MS', 30000, env),
+    // Dec 11 deep fix: 12s, not 30s. A healthy Commons search
+    // answers in ~2-6s through the egress proxy; 30s only bought
+    // longer stalls, stacked per query variant per shot (field
+    // report: ~2.5 min/shot, 240 shots = 9-10 hours).
+    commonsSearchTimeoutMs: envInt('MUSE_PDF_COMMONS_SEARCH_TIMEOUT_MS', 12000, env),
     ytDownloadTimeoutMs: envInt('MUSE_DOCUMENTARY_YT_DOWNLOAD_TIMEOUT_MS', 150000, env),
     ytSocketTimeoutSec: envInt('MUSE_DOCUMENTARY_YT_SOCKET_TIMEOUT_S', 15, env),
     ytTrimTimeoutMs: envInt('MUSE_DOCUMENTARY_YT_TRIM_TIMEOUT_MS', 60000, env),
@@ -514,7 +518,13 @@ function normalizeShots(rawShots, totalFrames, opts = {}) {
     query = anchorQuery(query, niche);
     const queryKey = query.toLowerCase().replace(/\s+/g, ' ');
     if (seenQueries.has(queryKey)) {
-      const discriminator = String(shot.title || '').trim().toLowerCase();
+      // Strip niche-anchor words from the discriminator, capped:
+      // appending the whole title bloated duplicates with a repeated
+      // anchor ("GTA VI vice city gta vi neon"). Subject words stay —
+      // they are what differentiates the search.
+      const anchorWords = new Set(String(niche?.label || '').toLowerCase().split(/[^a-z0-9]+/).filter(Boolean));
+      const discriminator = String(shot.title || '').trim().toLowerCase()
+        .split(/[^a-z0-9]+/).filter((w) => w && !anchorWords.has(w)).slice(0, 4).join(' ');
       if (discriminator) query = `${query} ${discriminator}`;
     }
     seenQueries.add(queryKey);
@@ -916,23 +926,33 @@ function normalizeYoutubeVideoId(value) {
 //     is unrelated and dropped.
 // An empty title cannot be judged (direct-ID and agent-URL candidates
 // carry none) and passes.
-const WRONG_GAME_TITLE_PATTERNS = [
-  /\bsan andreas\b/,
-  /\bgta\s*v\b/,
-  /\bgta\s*5\b/,
-  /\bgrand theft auto\s*v\b/,
-  /\bgrand theft auto\s*5\b/,
-  /\bgta\s*iv\b/,
-  /\bgta\s*4\b/,
-  /\bgrand theft auto\s*iv\b/,
-  /\bgrand theft auto\s*4\b/,
-  /\bgta\s*iii\b/,
-  /\bgta\s*3\b/,
-  /\bgrand theft auto\s*iii\b/,
-  /\bgrand theft auto\s*3\b/,
-  /\bgta\s*online\b/,
-  /\bred dead\b/,
+// gameToken, not \b: titles and filenames carry underscores and
+// hyphens ("GTA_V_gameplay", "san-andreas") that \b cannot see —
+// the same hole the image patterns below were fixed for. Defined
+// here as pattern strings because gameToken itself is declared
+// further down; WRONG_GAME_TITLE_RES materializes them lazily.
+const WRONG_GAME_TITLE_TOKENS = [
+  'san[-_ ]andreas',
+  'gta[-_ ]?v',
+  'gta[-_ ]?5',
+  'grand[-_ ]theft[-_ ]auto[-_ ]?v',
+  'grand[-_ ]theft[-_ ]auto[-_ ]?5',
+  'gta[-_ ]?iv',
+  'gta[-_ ]?4',
+  'grand[-_ ]theft[-_ ]auto[-_ ]?iv',
+  'grand[-_ ]theft[-_ ]auto[-_ ]?4',
+  'gta[-_ ]?iii',
+  'gta[-_ ]?3',
+  'grand[-_ ]theft[-_ ]auto[-_ ]?iii',
+  'grand[-_ ]theft[-_ ]auto[-_ ]?3',
+  'gta[-_ ]?online',
+  'red[-_ ]dead',
 ];
+let wrongGameTitleRes = null;
+function wrongGameTitlePatterns() {
+  if (!wrongGameTitleRes) wrongGameTitleRes = WRONG_GAME_TITLE_TOKENS.map((t) => gameToken(t));
+  return wrongGameTitleRes;
+}
 function isRelatedClipCandidate(candidate, job) {
   const title = String(candidate?.title || '').trim();
   if (!title) return true;
@@ -956,7 +976,7 @@ function isRelatedClipCandidate(candidate, job) {
   // wrong game. Setting-named B-roll ("Miami beach aerial 4K")
   // passes via the setting tokens.
   if (!hasNicheSignal(title, niche)) return false;
-  return !WRONG_GAME_TITLE_PATTERNS.some((re) => re.test(lower));
+  return !wrongGameTitlePatterns().some((re) => re.test(lower));
 }
 
 // Image relatedness gate + zero-repeat registry (Dec 1 image-lane
@@ -1086,12 +1106,28 @@ const OTHER_FRANCHISES = [
   { key: 'metal-gear', patterns: [gameToken('metal[-_ ]gear')] },
   { key: 'hitman', patterns: [gameToken('hitman')] },
 ];
+// GTA family, separator-aware like every OTHER_FRANCHISES entry.
+// The bare substring /gta/ this replaces matched inside ordinary
+// words — Dec 11 2026 field report: a coal-train documentary whose
+// script credited "Dongtao Wang" was tagged as a GTA job ("Don-gta-o")
+// and every query became "GTA coal train ...", poisoning the whole
+// media stage. gameToken requires a non-alphanumeric boundary before
+// and after, so "GTA VI", "gta_vi", "GTA6" and "Grand Theft Auto"
+// match while "Dongtao" never does.
+const GTA_FAMILY_PATTERNS = [
+  gameToken('gta(?:[-_ ]?(?:6|vi|5|v|4|iv|3|iii|online|san[-_ ]andreas))?'),
+  gameToken('grand[-_ ]theft[-_ ]auto(?:[-_ ]?(?:6|vi|5|v|4|iv|3|iii|online))?'),
+];
+function isGtaFamilyText(text) {
+  const raw = String(text || '');
+  return GTA_FAMILY_PATTERNS.some((re) => re.test(raw));
+}
 // Which known franchise a text is about ('gta' for the GTA family,
 // else one of OTHER_FRANCHISES' keys, else ''). The job's franchise
 // is what the cross-franchise check measures candidates against.
 function detectFranchise(text) {
   const raw = String(text || '');
-  if (/gta|grand theft auto/i.test(raw)) return 'gta';
+  if (isGtaFamilyText(raw)) return 'gta';
   const lower = raw.toLowerCase();
   for (const f of OTHER_FRANCHISES) {
     if (f.patterns.some((re) => re.test(lower))) return f.key;
@@ -1101,7 +1137,7 @@ function detectFranchise(text) {
 // Which known franchise a candidate's own signals name ('' when none).
 function franchiseInSignal(signal) {
   const lower = String(signal || '').toLowerCase();
-  if (/gta|grand theft auto/i.test(lower)) return 'gta';
+  if (isGtaFamilyText(lower)) return 'gta';
   for (const f of OTHER_FRANCHISES) {
     if (f.patterns.some((re) => re.test(lower))) return f.key;
   }
@@ -1139,14 +1175,51 @@ function nicheLabelFor(franchise, text) {
   }
   return String(franchise || '').split('-').map((w) => (w ? w[0].toUpperCase() + w.slice(1) : w)).join(' ');
 }
+// Franchise names that are also ordinary English words. In a title
+// they still tag (a video titled "Halo" on a gaming channel is the
+// game), but ONE passing mention in narration must not re-tag a
+// documentary: "a halo of light" in a cathedral film, "the fallout"
+// in a nuclear film, "destiny" anywhere. Narration/queries need two
+// mentions of these before the job is niche-tagged.
+const COMMON_WORD_FRANCHISES = new Set(['halo', 'destiny', 'fallout', 'uncharted', 'sonic', 'mario', 'zelda', 'warzone']);
+function countPatternMentions(patterns, text) {
+  const raw = String(text || '');
+  let count = 0;
+  for (const re of patterns) {
+    const global = new RegExp(re.source, 'gi');
+    count += (raw.match(global) || []).length;
+  }
+  return count;
+}
+// Franchise named by narration/query text alone (extraText). Weaker
+// evidence than the job's identity fields, so the bar is higher:
+// GTA needs an entry marker ("GTA 6", "Grand Theft Auto") or two
+// bare mentions — one bare "GTA" is as likely the Greater Toronto
+// Area as the game — and common-word franchises need two mentions.
+// Distinctive names (Tomb Raider, Minecraft, Fortnite...) tag on one.
+function franchiseInExtraText(extraText) {
+  const raw = String(extraText || '');
+  if (!raw.trim()) return '';
+  const gtaEntry = gameToken('gta[-_ ]?(?:6|vi|5|v|4|iv|3|iii|online)')
+    .test(raw)
+    || gameToken('grand[-_ ]theft[-_ ]auto').test(raw);
+  if (gtaEntry || countPatternMentions(GTA_FAMILY_PATTERNS, raw) >= 2) return 'gta';
+  const lower = raw.toLowerCase();
+  for (const f of OTHER_FRANCHISES) {
+    if (!f.patterns.some((re) => re.test(lower))) continue;
+    if (COMMON_WORD_FRANCHISES.has(f.key) && countPatternMentions(f.patterns, lower) < 2) continue;
+    return f.key;
+  }
+  return '';
+}
 function deriveNicheAnchors(job, extraText = '') {
-  const jobText = [job?.title, job?.topicTag, job?.channel?.niche, job?.channel?.name, extraText]
+  const identityText = [job?.title, job?.topicTag, job?.channel?.niche, job?.channel?.name]
     .filter(Boolean).join(' ');
-  const franchise = detectFranchise(jobText);
+  const franchise = detectFranchise(identityText) || franchiseInExtraText(extraText);
   if (!franchise) return null;
   return {
     franchise,
-    label: nicheLabelFor(franchise, jobText),
+    label: nicheLabelFor(franchise, `${identityText} ${extraText || ''}`),
     extraAnchors: NICHE_SETTING_TOKENS[franchise] || [],
   };
 }
@@ -1506,24 +1579,44 @@ function pdfIsHardBlockText(text) {
 async function searchCommonsVideos(query, { signal, timeoutMs, fetchFn } = {}) {
   const fetchImpl = fetchFn || fetch;
   const api = `https://commons.wikimedia.org/w/api.php?action=query&format=json&generator=search&gsrsearch=${encodeURIComponent(`filetype:video ${query}`)}&gsrnamespace=6&gsrlimit=8&prop=videoinfo&viprop=url%7Csize%7Cmime%7Cderivatives&viurlwidth=1280`;
+  const startedAt = Date.now();
   let res;
   try {
     res = await fetchImpl(api, {
-      headers: { 'User-Agent': WIKIMEDIA_USER_AGENT },
+      // Dec 11 deep fix (daemon-only hang): Connection: close gives
+      // every search a fresh socket. In the long-lived daemon the
+      // global undici pool accumulates hung keep-alive sockets
+      // (CMS/Drive/image lanes share it), and a search queued
+      // behind them burned the full timeout shot after shot, while
+      // the same request from a fresh process answered in seconds.
+      // Searches already take seconds; socket reuse buys nothing.
+      headers: { 'User-Agent': WIKIMEDIA_USER_AGENT, Connection: 'close' },
       signal: pdfTimeoutSignal(signal, timeoutMs),
     });
   } catch (error) {
     if (signal?.aborted) throw error;
-    log.info(`[documentary] Commons video search failed for "${query}": ${error.message}`);
+    const elapsedMs = Date.now() - startedAt;
+    // A timeout is NOT an empty result: the caller must know the
+    // source is hanging so it can skip query variants and pause
+    // the search rung instead of stacking timeouts per shot.
+    if (error?.name === 'TimeoutError' || error?.name === 'AbortError') {
+      log.info(`[documentary] Commons video search TIMED OUT for "${query}" after ${elapsedMs}ms`);
+      const timeoutError = new Error(`Commons search timed out after ${elapsedMs}ms for "${query}"`);
+      timeoutError.commonsSearchTimeout = true;
+      throw timeoutError;
+    }
+    log.info(`[documentary] Commons video search failed for "${query}" after ${elapsedMs}ms: ${error.message}`);
     return [];
   }
   if (!res.ok) {
+    // Release the socket: an unconsumed body pins the connection.
+    try { await res.body?.cancel(); } catch { /* ignore */ }
     // PDF §6/§10: one 429 OR a hard 403 stops the source for the
     // build. A 403 here is a block on the Commons API itself; the
     // old code logged it and moved on, so every shot re-ran the
     // same doomed search (TC039: hundreds of them).
     if (res.status === 429 || res.status === 403) throw pdfSourceStoppedError('wikimedia', `HTTP ${res.status}`);
-    log.info(`[documentary] Commons video search for "${query}" returned HTTP ${res.status} — moving on`);
+    log.info(`[documentary] Commons video search for "${query}" returned HTTP ${res.status} after ${Date.now() - startedAt}ms — moving on`);
     return [];
   }
   let data;
@@ -1533,7 +1626,9 @@ async function searchCommonsVideos(query, { signal, timeoutMs, fetchFn } = {}) {
     return [];
   }
   const pages = Object.values(data?.query?.pages || {});
-  return pages.map((p) => pickCommonsVideo(p)).filter(Boolean);
+  const videos = pages.map((p) => pickCommonsVideo(p)).filter(Boolean);
+  log.info(`[documentary] Commons video search for "${query}": ${videos.length} video(s) in ${Date.now() - startedAt}ms`);
+  return videos;
 }
 
 // Pure: pick the best playable file for one Commons API page. Prefers
@@ -1762,12 +1857,21 @@ async function probeClipFramesGate(filePath, duration, probe) {
 // the simplified/single-word retries drop the entity from the SEARCH
 // — so "microphones" landed the Ivy Mike nuclear test in a Hitler
 // speech shot and "liberation" landed a dance performance in an
-// Auschwitz shot. A Commons candidate's title must share real
-// subject tokens with the ORIGINAL shot query: at least two, or one
-// long distinctive token (Nuremberg, Auschwitz). Generic scene words
-// never count. Foreign-language titles that name the subject
-// ("...eed af op Adolf Hitler") still pass; a title naming nothing
-// in the query is not this shot's media. Pure; exported for tests.
+// Auschwitz shot. A Commons candidate's title must share at least
+// TWO real subject tokens with the ORIGINAL shot query. One token
+// never suffices, however long: Dec 12 2026 audit of CR008/CR026/
+// CR027/CR029 + the Princes in the Tower job found 64+ of 97 landed
+// clips wrong-topic on a single shared word — "staircase" landed a
+// Yosemite waterfall for the Tower of London, "Westminster" a Tube
+// station, "Elizabeth" Elizabeth Warren, "Buckingham" Buckingham
+// Palace for the Duke of Buckingham, "fortress" Petra. A name token
+// alone cannot tell the right bearer from the wrong one; the second
+// corroborating token (Westminster+Abbey, Traitors+Gate,
+// Elizabeth+Windsor) is what does. Generic scene/role words never
+// count toward the two. Replay of the five audited manifests under
+// this rule: 22 of 157 clips kept, nearly all genuinely relevant;
+// the rest fall through to the next candidate, YouTube, or a still.
+// Pure; exported for tests.
 const GENERIC_CLIP_TOKENS = new Set([
   'archival', 'photograph', 'photo', 'footage', 'video', 'film', 'speech',
   'speaking', 'microphones', 'microphone', 'podium', 'rally', 'crowd',
@@ -1775,6 +1879,14 @@ const GENERIC_CLIP_TOKENS = new Set([
   'world', 'germany', 'german', 'berlin', 'history', 'historical',
   'chancellor', 'president', 'minister', 'leader', 'party', 'government',
   'documentary', 'newsreel', 'test', 'performance', 'dance',
+  // Scene/setting/role words (Dec 12 2026): these describe the kind
+  // of shot, not its subject, so sharing one proves nothing.
+  'staircase', 'portrait', 'gallery', 'interior', 'exterior', 'medieval',
+  'fortress', 'apartments', 'apartment', 'windows', 'window',
+  'illustration', 'examination', 'demolition', 'survival', 'visitors',
+  'visitor', 'silhouette', 'display', 'legend', 'theory', 'suspicion',
+  'reputation', 'chronicle', 'parliament', 'coronation', 'crown',
+  'jewels', 'museum', 'royal', 'king', 'queen', 'prince', 'princes',
 ]);
 // A soundbite must be the named speaker's own voice: the Commons
 // title must name the speaker (surname token). Topic words alone
@@ -1795,14 +1907,11 @@ function commonsTitleMatchesQuery(title, query) {
   if (queryTokens.size === 0) return true;
   const titleTokens = new Set(tokens(title));
   const overlaps = [...queryTokens].filter((w) => titleTokens.has(w));
-  if (overlaps.length >= 2) return true;
-  if (overlaps.length !== 1) return false;
-  if (overlaps[0].length >= 7) return true;
-  // A single shorter token still counts when the title capitalizes it
-  // mid-title — a proper name ("...eed af op Adolf Hitler"), not a
-  // scene word ("Miami street clip" for a street query).
-  const words = String(title || '').split(/[^A-Za-z0-9]+/).filter(Boolean);
-  return words.slice(1).some((w) => w.toLowerCase() === overlaps[0] && /^[A-Z]/.test(w));
+  // Two corroborating subject tokens, always (see above). A shot
+  // whose query reduces to one subject token falls back to the next
+  // candidate / YouTube / a still instead of landing a clip that
+  // merely shares a name with the subject.
+  return overlaps.length >= 2;
 }
 
 // A soundbite trim can carry an audio stream that is effectively
@@ -1903,25 +2012,51 @@ async function findSpeechPhraseStart(rawPath, clipDur, baseStartSec, signal) {
 async function fetchCommonsClipPdf(query, destPath, rawStem, clipDur, ctx, opts = {}) {
   const { signal, job, topicTag, usedMediaUrls } = ctx;
   const jobForGate = { title: job?.title || '', topicTag: topicTag || '', niche: job?.niche };
+  // Returns { related, timedOut }. Dec 11 deep fix: results
+  // (including empty and timed-out) are cached per normalized query
+  // for the whole build, and consecutive timeouts pause the Commons
+  // search rung — a hanging source must cost at most 3 timeouts per
+  // 10 minutes, not 3 timeouts per shot for 240 shots.
   const searchRelated = async (q) => {
-    let videos;
-    try {
-      videos = await (ctx.overrides?.searchCommonsFn || searchCommonsVideos)(q, { signal, timeoutMs: ctx.budgets.commonsSearchTimeoutMs });
-    } catch (error) {
-      if (error?.pdfSourceStopped) throw error;
-      log.info(`[documentary] Commons search failed for "${q}": ${error.message}`);
-      return [];
+    const cacheKey = String(q).toLowerCase().trim().replace(/\s+/g, ' ');
+    const cache = ctx.commonsSearchCache || (ctx.commonsSearchCache = new Map());
+    let videos = cache.get(cacheKey);
+    if (videos === undefined) {
+      if (ctx.commonsSearchPausedUntil && Date.now() < ctx.commonsSearchPausedUntil) {
+        return { related: [], timedOut: true, paused: true };
+      }
+      try {
+        videos = await (ctx.overrides?.searchCommonsFn || searchCommonsVideos)(q, { signal, timeoutMs: ctx.budgets.commonsSearchTimeoutMs });
+        ctx.commonsSearchTimeoutStreak = 0;
+      } catch (error) {
+        if (error?.pdfSourceStopped) throw error;
+        if (error?.commonsSearchTimeout) {
+          cache.set(cacheKey, []);
+          ctx.commonsSearchTimeoutStreak = (ctx.commonsSearchTimeoutStreak || 0) + 1;
+          if (ctx.commonsSearchTimeoutStreak >= 3) {
+            ctx.commonsSearchPausedUntil = Date.now() + 10 * 60 * 1000;
+            log.warn(`[documentary] Commons search timed out ${ctx.commonsSearchTimeoutStreak} times in a row — pausing the Commons search rung for 10 minutes; shots fall through to YouTube/stills instead of stacking timeouts`);
+          }
+          return { related: [], timedOut: true };
+        }
+        log.info(`[documentary] Commons search failed for "${q}": ${error.message}`);
+        videos = [];
+      }
+      cache.set(cacheKey, videos);
     }
     const related = videos.filter((v) => isRelatedClipCandidate(v, jobForGate) && commonsTitleMatchesQuery(v.title, query)
       && (!opts.soundbite || speakerNamedInTitle(v.title, opts.speaker)));
     if (related.length !== videos.length) {
       log.info(`[documentary] Commons clip gate for "${q}": ${videos.length - related.length} video(s) rejected as unrelated — moving on`);
     }
-    return related;
+    return { related, timedOut: false };
   };
-  let related = await searchRelated(query);
+  const firstSearch = await searchRelated(query);
+  let related = firstSearch.related;
   const triedQueries = new Set([query.toLowerCase()]);
-  if (related.length === 0) {
+  // A timeout means the source is hanging: simplified/single-word
+  // variants would only stack more timeouts on this shot. Skip them.
+  if (related.length === 0 && !firstSearch.timedOut) {
     // Second try with the simplified query: Commons search matches
     // bare words better than a full sentence, and a query that only
     // returns hour-long speeches is the same as no usable result.
@@ -1929,10 +2064,11 @@ async function fetchCommonsClipPdf(query, destPath, rawStem, clipDur, ctx, opts 
     if (simple && !triedQueries.has(simple)) {
       triedQueries.add(simple);
       const retry = await searchRelated(simple);
-      if (retry.length) {
-        log.info(`[documentary] Commons retry with simplified query "${simple}" found ${retry.length} related video(s)`);
-        related = retry;
+      if (retry.related.length) {
+        log.info(`[documentary] Commons retry with simplified query "${simple}" found ${retry.related.length} related video(s)`);
+        related = retry.related;
       }
+      if (retry.timedOut) return null;
     }
   }
   if (related.length === 0) {
@@ -1945,9 +2081,9 @@ async function fetchCommonsClipPdf(query, destPath, rawStem, clipDur, ctx, opts 
     const word = words[0] || '';
     if (word && !triedQueries.has(word)) {
       const retry = await searchRelated(word);
-      if (retry.length) {
-        log.info(`[documentary] Commons retry with single word "${word}" found ${retry.length} related video(s)`);
-        related = retry;
+      if (retry.related.length) {
+        log.info(`[documentary] Commons retry with single word "${word}" found ${retry.related.length} related video(s)`);
+        related = retry.related;
       }
     }
   }
@@ -2188,6 +2324,7 @@ async function searchStockStillsPdf(query, { signal, timeoutMs, env = process.en
         headers: { Authorization: pexelsKey },
         signal: pdfTimeoutSignal(signal, timeoutMs || 15000),
       });
+      if (!res.ok) { try { await res.body?.cancel(); } catch { /* release socket */ } }
       if (res.ok) {
         const data = await res.json();
         for (const photo of Array.isArray(data?.photos) ? data.photos : []) {
@@ -2203,6 +2340,7 @@ async function searchStockStillsPdf(query, { signal, timeoutMs, env = process.en
       const res = await fetchImpl(`https://pixabay.com/api/?key=${encodeURIComponent(pixabayKey)}&q=${encodeURIComponent(query)}&image_type=photo&orientation=horizontal&per_page=5`, {
         signal: pdfTimeoutSignal(signal, timeoutMs || 15000),
       });
+      if (!res.ok) { try { await res.body?.cancel(); } catch { /* release socket */ } }
       if (res.ok) {
         const data = await res.json();
         for (const hit of Array.isArray(data?.hits) ? data.hits : []) {
@@ -2335,7 +2473,10 @@ const PDF_STOPWORDS = new Set(['the', 'a', 'an', 'of', 'in', 'on', 'with', 'and'
 // the exact query that just missed.
 function simplifyQuery(query) {
   const words = String(query || '').toLowerCase().split(/[^a-z0-9]+/).filter((w) => w && !PDF_STOPWORDS.has(w));
-  return words.slice(0, 5).join(' ');
+  // Dedupe (order-preserving): a simplified retry must actually
+  // simplify — repeated anchor/subject words wasted the 5-word
+  // budget ("gta vi gta vi vice" -> "gta vi vice").
+  return [...new Set(words)].slice(0, 5).join(' ');
 }
 
 // Motion guarantee for stills standing in for planned clips (5-min
@@ -2383,11 +2524,12 @@ function ensureVideoPlannedStillsMove(shots, mediaResults) {
 async function resolveDocumentaryMedia({
   shots, projectDir, workDir, job, topicTag, signal, pythonBin,
   renderWidth, renderHeight, onProgress, mediaCheckpoints: savedCheckpoints,
+  savedCheckpointMeta = null,
   mediaCheckpointPath, inputDigest, overrides = {},
 }) {
   const budgets = mediaBudgets();
   const mediaStartedAtMs = Date.now();
-  const mediaCheckpoints = savedCheckpoints ? { ...savedCheckpoints } : {};
+  let mediaCheckpoints = savedCheckpoints ? { ...savedCheckpoints } : {};
   const mediaPlan = loadMediaPlan(workDir, overrides);
   // Niche for the whole media stage (Dec 3 strict rule): derived
   // once from the job + the plan's own queries — a GTA VI video
@@ -2398,6 +2540,22 @@ async function resolveDocumentaryMedia({
   const niche = deriveNicheAnchors(job, shots.map((s) => s.query).join(' '));
   const jobWithNiche = niche ? { ...job, niche } : job;
   if (niche) log.info(`[documentary] PDF media niche: ${niche.franchise} (anchor "${niche.label}") — stills and clips must carry a niche signal`);
+  // Checkpoint niche guard (Dec 11 deep fix): saved media was gated
+  // for the niche recorded in the checkpoint file. If the job's
+  // niche has changed since (the Dongtao mis-tag fix un-tags a coal
+  // documentary that was fetched as GTA), the saved assets were
+  // accepted under the wrong gate — discard them and fetch clean
+  // rather than shipping poisoned media. A legacy checkpoint with
+  // no recorded niche is kept, but its shots must exact-match the
+  // current queries (see validateCheckpointShot).
+  const savedNiche = savedCheckpointMeta && 'niche' in savedCheckpointMeta
+    ? (savedCheckpointMeta.niche?.franchise || '')
+    : null;
+  const checkpointNicheKnown = savedNiche !== null;
+  if (checkpointNicheKnown && savedNiche !== (niche?.franchise || '') && Object.keys(mediaCheckpoints).length) {
+    log.warn(`[documentary] Saved media checkpoint was gated for niche "${savedNiche || 'none'}" but this job's niche is "${niche?.franchise || 'none'}" — discarding ${Object.keys(mediaCheckpoints).length} checkpoint shot(s) and fetching clean`);
+    mediaCheckpoints = {};
+  }
   // A 429 / hard 403 STOPS a source for the build (PDF §6/§10 —
   // "One 429 means stop", "Stop at a 429 or a hard 403"). The
   // 10-minute cool-down that used to re-open it in pass 2 only
@@ -2448,7 +2606,16 @@ async function resolveDocumentaryMedia({
   }
 
   const writeMediaCheckpoint = () => {
-    writeJsonAtomic(mediaCheckpointPath, { digest: inputDigest, updatedAt: new Date().toISOString(), shots: mediaCheckpoints });
+    // Record the niche the media was gated for and the plan size, so
+    // a later resume can tell poisoned/misaligned checkpoints from
+    // resumable ones instead of trusting or discarding blindly.
+    writeJsonAtomic(mediaCheckpointPath, {
+      digest: inputDigest,
+      updatedAt: new Date().toISOString(),
+      niche: niche ? { franchise: niche.franchise, label: niche.label } : null,
+      shotCount: shots.length,
+      shots: mediaCheckpoints,
+    });
   };
   const pct = () => 28 + Math.round((mediaResolvedCount / Math.max(1, shots.length)) * 32);
   const reportUpsert = (entry) => {
@@ -2470,6 +2637,14 @@ async function resolveDocumentaryMedia({
     renderWidth, renderHeight, budgets, overrides,
     stoppedUntil, usedVideoIds, usedMediaUrls, deadMediaUrls, deadVideoIds, imageRegistry,
     ytClipBudget, ytClipsAccepted: 0,
+    // Dec 11 deep fix: per-build Commons search memory. The same
+    // normalized query (including empty/timeout results) is never
+    // searched twice in one build, and repeated search timeouts
+    // pause the Commons search rung instead of stacking a timeout
+    // on every shot (see fetchCommonsClipPdf).
+    commonsSearchCache: new Map(),
+    commonsSearchTimeoutStreak: 0,
+    commonsSearchPausedUntil: 0,
   };
 
   const acceptAsset = (i, asset, { reused = false, reusedFromShot = null } = {}) => {
@@ -2667,24 +2842,45 @@ async function resolveDocumentaryMedia({
   // verified prefix before Pass 1 starts — the stage then reports
   // progress from the checkpoint count, not from 0, and never
   // re-validates shots it already holds.
+  // Query match for checkpoint reuse. Exact match always counts.
+  // When the checkpoint recorded the same niche this job derives
+  // now, a strong token overlap also counts: plan regeneration and
+  // anchor/discriminator wording drift must not invalidate finished
+  // media (Dec 11 field report: every restart re-fetched from shot
+  // 1). Legacy checkpoints with no recorded niche stay exact-only,
+  // so media fetched under a since-fixed mis-tag cannot sneak back
+  // through overlap.
+  const queryTokens = (q) => new Set(String(q || '').toLowerCase().split(/[^a-z0-9]+/).filter((w) => w.length >= 3));
+  const checkpointQueryMatches = (cachedQuery, shotQuery) => {
+    if (cachedQuery === shotQuery) return true;
+    if (!checkpointNicheKnown) return false;
+    const a = queryTokens(cachedQuery);
+    const b = queryTokens(shotQuery);
+    if (!a.size || !b.size) return false;
+    const shared = [...a].filter((w) => b.has(w)).length;
+    return shared / Math.max(a.size, b.size) >= 0.5;
+  };
   const validateCheckpointShot = (i, { quiet = false } = {}) => {
     const shot = shots[i];
     const cachedShot = mediaCheckpoints[String(i)];
-    if (!cachedShot || cachedShot.query !== shot.query || cachedShot.beat !== shot.beat || !cachedShot.assetPath) return null;
+    if (!cachedShot || cachedShot.beat !== shot.beat || !cachedShot.assetPath) return null;
+    if (!checkpointQueryMatches(cachedShot.query, shot.query)) return null;
     const diskPath = path.join(projectDir, 'public', cachedShot.assetPath);
     try {
       if (usedAssetPaths.has(cachedShot.assetPath) || fs.statSync(diskPath).size < 1024) return null;
     } catch { return null; }
     const candidate = { assetType: cachedShot.assetType, assetPath: cachedShot.assetPath, source: cachedShot.source || 'checkpoint', videoId: cachedShot.videoId || '', hasAudio: Boolean(cachedShot.hasAudio) };
     if (candidate.assetType === 'image') {
-      if (candidate.source !== 'checkpoint' && !isRelatedImageCandidate({ url: candidate.source }, jobWithNiche)) {
-        if (!quiet) log.info(`[documentary] Shot ${i + 1}/${shots.length} checkpoint image rejected by the relatedness gate — re-fetching for a distinct image`);
-        return null;
-      }
-      if (!registerImageAsset(candidate, projectDir, imageRegistry)) {
-        if (!quiet) log.info(`[documentary] Shot ${i + 1}/${shots.length} checkpoint image repeats an already-served image — re-fetching for a distinct image`);
-        return null;
-      }
+      // Dec 11 deep fix: a checkpoint asset was ALREADY accepted by
+      // every gate when it was fetched. Re-running the relatedness
+      // gate on resume rejected previously accepted stills and
+      // forced slow re-fetches (30s Commons timeouts) after every
+      // restart — the job looped instead of finishing. Existence +
+      // size sanity above is the whole resume check. The image
+      // identity is still claimed so fresh fetches never duplicate
+      // a checkpoint still, but a duplicate inside the checkpoint
+      // itself is reused as-is, never re-fetched.
+      registerImageAsset(candidate, projectDir, imageRegistry);
     }
     return candidate;
   };
@@ -3400,9 +3596,20 @@ async function render(job, scriptText, workDir, options = {}) {
   if (!fs.existsSync(path.join(projectDir, 'package.json'))) {
     copyTemplateProject(template.dir, projectDir);
   } else if (prevMarker && prevMarker.digest !== inputDigest) {
-    for (const stale of ['shots-plan.json', 'checkpoint.json', 'media-checkpoint.json', path.join('public', 'audio', 'voiceover.mp3')]) {
+    // Dec 11 deep fix: media-checkpoint.json is NOT deleted on a
+    // digest change. The digest moves for reasons that do not
+    // invalidate finished media (CMS re-dispatch with a different
+    // target length, regenerated narration wording, code updates),
+    // and deleting the checkpoint restarted fetching from shot 1
+    // after every reboot — the job looped instead of finishing.
+    // The checkpoint carries its niche + per-shot queries, and the
+    // media stage validates every saved shot before reuse, so
+    // keeping the file is safe; deleting it was the bug. The plan
+    // and voiceover are narration-shaped and still regenerate.
+    for (const stale of ['shots-plan.json', 'checkpoint.json', path.join('public', 'audio', 'voiceover.mp3')]) {
       try { fs.rmSync(path.join(projectDir, stale), { force: true }); } catch { /* ignore */ }
     }
+    log.info(`[documentary] Job ${job.jobId}: input digest changed — regenerating plan/voiceover, keeping media checkpoint for per-shot validated reuse`);
   }
   writeJsonAtomic(markerPath, { digest: inputDigest, voice, jobId: job.jobId, updatedAt: new Date().toISOString() });
 
@@ -3463,11 +3670,21 @@ async function render(job, scriptText, workDir, options = {}) {
   let savedMediaCheckpoint = null;
   try {
     const parsedMedia = JSON.parse(fs.readFileSync(mediaCheckpointPath, 'utf8'));
-    if (parsedMedia?.digest === inputDigest && parsedMedia?.shots && typeof parsedMedia.shots === 'object') {
+    // Dec 11 deep fix: digest equality is no longer required to
+    // load the media checkpoint (see the digest-change note above).
+    // Per-shot validation + the recorded-niche guard in the media
+    // stage decide what is actually reused.
+    if (parsedMedia?.shots && typeof parsedMedia.shots === 'object') {
       savedMediaCheckpoint = parsedMedia;
+      if (parsedMedia.digest !== inputDigest) {
+        log.info(`[documentary] Job ${job.jobId}: media checkpoint digest differs from current inputs — reusing per-shot validated media only`);
+      }
     }
   } catch { /* ignore */ }
   const mediaCheckpoints = savedMediaCheckpoint?.shots ? { ...savedMediaCheckpoint.shots } : {};
+  const savedCheckpointMeta = savedMediaCheckpoint
+    ? { digest: savedMediaCheckpoint.digest || '', niche: 'niche' in savedMediaCheckpoint ? savedMediaCheckpoint.niche : undefined, shotCount: savedMediaCheckpoint.shotCount || 0 }
+    : null;
 
   const mediaStartMs = Date.now();
   const media = await resolveDocumentaryMedia({
@@ -3482,6 +3699,7 @@ async function render(job, scriptText, workDir, options = {}) {
     renderHeight,
     onProgress,
     mediaCheckpoints,
+    savedCheckpointMeta,
     mediaCheckpointPath,
     inputDigest,
     overrides: options.mediaOverrides || {},

@@ -460,8 +460,14 @@ test('daemon wires a timer-driven Drive pass that awaits the scan', () => {
     'the timer pass must await the candidate scan (no fire-and-forget first-call no-op)'
   );
   assert.match(source, /clearInterval\(drivePassTimer\)/, 'the timer must be cleared on shutdown');
-  assert.match(source, /if \(stopping \|\| current \|\| config\.readActiveJob\(\)\) return;/,
-    'the timer pass must not run while a job is active');
+  // Dec 12, 2026: the active-job marker alone no longer disables
+  // the timer pass while the CMS is offline (sheet-claim starvation);
+  // a job actually running (current / drivePassRunning) still does,
+  // and the marker gates the pass while the CMS is reachable.
+  assert.match(source, /if \(stopping \|\| current \|\| drivePassRunning\) return;/,
+    'the timer pass must not run while a job is actually running');
+  assert.match(source, /if \(config\.readActiveJob\(\) && !cmsWasOffline && pollFailures < 1\) return;/,
+    'the active marker gates the timer pass only while the CMS is reachable');
 });
 
 test('daemon logs every fallback attempt outcome, never silently', () => {
