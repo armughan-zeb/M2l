@@ -1286,7 +1286,7 @@ async function startCommand(args) {
   // slot. Interval: MUSE_DRIVE_PASS_INTERVAL_MS, default 5 min,
   // floored at 60s. Disabled with --no-drive-fallback or --once.
   if (!once && args['no-drive-fallback'] !== true) {
-    const drivePassIntervalMs = Math.max(60_000, Number(process.env.MUSE_DRIVE_PASS_INTERVAL_MS) || 5 * 60 * 1000);
+    const drivePassIntervalMs = Math.max(30_000, Number(process.env.MUSE_DRIVE_PASS_INTERVAL_MS) || 60 * 1000);
     drivePassTimer = setInterval(() => {
       if (stopping || current || drivePassRunning) return;
       // Sheet-claim fix (Dec 12, 2026): an undelivered active-job
@@ -1606,7 +1606,9 @@ async function startCommand(args) {
     if (!claim.job) {
       if (claim.reason === 'idle' && lastActiveState !== false &&
           (args['drive-queue'] === true || claim.driveQueuePending === true || process.env.MUSE_AUTO_DRIVE_QUEUE === '1')) {
-        const ranIdleDrive = await tryDriveCloudQueuePass('CMS queue idle (Drive Cloud Queue)');
+        const ranIdleDrive = await tryDriveCloudQueuePass('CMS queue idle (Drive Cloud Queue)', {
+          awaitScan: claim.driveQueuePending === true
+        });
         if (ranIdleDrive) {
           if (once) break;
           continue;
