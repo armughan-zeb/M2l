@@ -168,6 +168,13 @@ DEFAULT_BRIEF_DIR = os.path.expanduser(
 HEARTBEAT_STALE_S = 90
 LOOP_PID_STALE_S = 120
 LOCK_STALE_S = 300
+# Pending supervisor actions older than this are stale (Dec 14, 2026:
+# a pending action sat ~4.9h while the pool was 0/4 and titles burned
+# leases at narration). The executor could not execute it (brief read
+# flagged / parent away); keeping it pending forever neither spawns
+# nor re-plans cleanly. Expire it — scale-up below re-plans any owed
+# spawn from live<target, so cancelling loses nothing.
+PENDING_ACTION_STALE_S = 2 * 3600
 SCALE_DOWN_GRACE_S = 300
 MAX_WORKERS = 8
 
@@ -315,7 +322,11 @@ def lock_status(state_dir, now):
     doc = _read_json(path)
     if isinstance(doc, dict) and isinstance(doc.get("startedAtMs"),
                                            (int, float)):
-        if now - doc["startedAtMs"] / 1000.0 < LOCK_STALE_S:
+        age = now - doc["startedAtMs"] / 1000.0
+        # Clock skew (VM clocks run fast/slow across replacements):
+        # a lock stamped in the future would otherwise read as held
+        # forever and block every restaff.
+        if -60 <= age < LOCK_STALE_S:
             return True, doc.get("agentId")
     return False, None
 
@@ -444,7 +455,24 @@ def plan(spool, state_dir, gate_path, brief_dir, now=None,
         return out  # do not plan spawns under another executor's lock
 
     actions = load_actions(spool)
-    pending_actions = [a for a in actions if a.get("status") == "pending"]
+    pending_actions = []
+    for action in actions:
+        if action.get("status") != "pending":
+            continue
+        created = action.get("createdAtMs")
+        if isinstance(created, (int, float)) and \
+                now - created / 1000.0 > PENDING_ACTION_STALE_S:
+            out["mark_cancelled"].append({
+                "id": action.get("id"), "workerId": action.get("workerId"),
+                "reason": "pending action stale >%dh — expired; "
+                          "scale-up re-plans any owed spawn"
+                          % (PENDING_ACTION_STALE_S // 3600)})
+            out["reasons"].append(
+                "expired stale pending %s for %s (age %.1fh)"
+                % (action.get("action"), action.get("workerId"),
+                   (now - created / 1000.0) / 3600.0))
+            continue
+        pending_actions.append(action)
     held_ids = held_slots(state_dir)
     brief_path = os.path.join(brief_dir, "WORKER_BRIEF.md")
 

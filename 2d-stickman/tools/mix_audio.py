@@ -28,14 +28,23 @@ if dur is None:
         fail("no film duration: data/cues.json has none and data/lines.json is missing/unreadable")
 dur = float(dur)
 
+def sound_path(name):
+    # Slim package (Dec 14): shipped sounds are 128k mp3 (beds/SFX);
+    # locally regenerated wav (tools/make_sounds.py) still wins if present.
+    for ext in (".wav", ".mp3"):
+        candidate = os.path.join(ROOT, "sounds", f"{name}{ext}")
+        if os.path.exists(candidate):
+            return candidate
+    return None
+
 for c in cues:
     name = c.get("name")
     cue_time = c.get('t', c.get('at', 0))
-    if not name or not os.path.exists(os.path.join(ROOT, "sounds", f"{name}.wav")):
-        fail(f"cue at t={cue_time} names missing sound file sounds/{name}.wav — run tools/make_sounds.sh or add it")
+    if not name or not sound_path(name):
+        fail(f"cue at t={cue_time} names missing sound file sounds/{name}.mp3 — run tools/make_sounds.sh or add it")
 
-if bed and not os.path.exists(os.path.join(ROOT, "sounds", f"{bed['name']}.wav")):
-    fail(f"ambience bed sounds/{bed['name']}.wav is missing — run tools/make_sounds.sh")
+if bed and not sound_path(bed['name']):
+    fail(f"ambience bed sounds/{bed['name']}.mp3 is missing — run tools/make_sounds.sh")
 
 if not cues and not bed:
     if os.path.exists(MIX):
@@ -56,9 +65,9 @@ if os.path.exists(MIX):
 else:
     cmd += ["-f", "lavfi", "-t", str(dur), "-i", "anullsrc=r=48000:cl=stereo"]
 for c in cues:
-    cmd += ["-i", os.path.join(ROOT, "sounds", f"{c['name']}.wav")]
+    cmd += ["-i", sound_path(c['name'])]
 if bed:
-    cmd += ["-stream_loop", "-1", "-i", os.path.join(ROOT, "sounds", f"{bed['name']}.wav")]
+    cmd += ["-stream_loop", "-1", "-i", sound_path(bed['name'])]
 
 FMT = "aformat=sample_rates=48000:channel_layouts=stereo"
 filters, mix_inputs = [f"[0:a]{FMT}[n0]"], ["[n0]"]

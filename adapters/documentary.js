@@ -19,7 +19,7 @@ const { writeJsonAtomic } = require('../lib/config');
 const ffmpeg = require('../lib/ffmpeg');
 const { assertNoOpenRouterKey, bridgeRoot } = require('../lib/museInference');
 const { resolveScriptStructure, resolvePacingProfile } = require('../lib/variation');
-const { resolveVideoStyle, ENGINES, defaultVoiceForStyle } = require('../lib/videoStyle');
+const { resolveVideoStyle, resolveVideoMode, ENGINES, defaultVoiceForStyle } = require('../lib/videoStyle');
 const { stampDocumentaryManifest } = require('../lib/masterManifestGuard');
 const hybridRender = require('../lib/hybridRender');
 const remotionStream = require('../lib/remotionStream');
@@ -1887,6 +1887,29 @@ const GENERIC_CLIP_TOKENS = new Set([
   'visitor', 'silhouette', 'display', 'legend', 'theory', 'suspicion',
   'reputation', 'chronicle', 'parliament', 'coronation', 'crown',
   'jewels', 'museum', 'royal', 'king', 'queen', 'prince', 'princes',
+  // Collision fragments (Dec 14, 2026 — CZ025): words that completed
+  // a two-token overlap for the WRONG bearer. "South Windsor, CT"
+  // matched a Royal Lodge/Windsor Great Park shot on windsor+park;
+  // "Elizabeth Warren … my family" matched a Queen Elizabeth Windsor
+  // family shot on elizabeth+family. Park/family/aerial/panorama/
+  // estate describe the kind of scene, and directional fragments
+  // (south/north/great) are place-name pieces shared by countless
+  // different places — none of them corroborate a subject.
+  'park', 'family', 'aerial', 'panorama', 'estate',
+  'south', 'north', 'east', 'west', 'great',
+]);
+// Place-conflict tokens: a title that locates itself in a country
+// the query never mentions is a different place sharing a name
+// fragment ("South Windsor, CT, USA"; "USA tomb of the unknown
+// soldier" for a Buckingham Palace changing-of-the-guard shot).
+// Reject unless the query itself names that country.
+const PLACE_CONFLICT_TOKENS = new Set([
+  'usa', 'australia', 'canada', 'india', 'pakistan', 'china', 'japan',
+  'france', 'spain', 'italy', 'russia', 'ukraine', 'poland', 'hungary',
+  'austria', 'bulgaria', 'croatia', 'serbia', 'greece', 'turkey',
+  'egypt', 'nigeria', 'kenya', 'brazil', 'mexico', 'argentina', 'chile',
+  'peru', 'colombia', 'indonesia', 'malaysia', 'thailand', 'vietnam',
+  'korea', 'taiwan', 'philippines', 'bangladesh', 'nepal', 'srilanka',
 ]);
 // A soundbite must be the named speaker's own voice: the Commons
 // title must name the speaker (surname token). Topic words alone
@@ -1907,6 +1930,17 @@ function commonsTitleMatchesQuery(title, query) {
   if (queryTokens.size === 0) return true;
   const titleTokens = new Set(tokens(title));
   const overlaps = [...queryTokens].filter((w) => titleTokens.has(w));
+  // A conflicting country in the title defeats a bare two-token
+  // overlap; three or more corroborating subject tokens outvote it
+  // (a legitimately on-topic clip that happens to name its country).
+  if (overlaps.length < 3) {
+    // Raw tokens: 'usa' is 3 letters, below the subject-token floor.
+    const rawTitle = new Set(String(title || '').toLowerCase().normalize('NFKD')
+      .replace(/[̀-ͯ]/g, '').split(/[^a-z0-9]+/).filter(Boolean));
+    for (const w of rawTitle) {
+      if (PLACE_CONFLICT_TOKENS.has(w) && !queryTokens.has(w)) return false;
+    }
+  }
   // Two corroborating subject tokens, always (see above). A shot
   // whose query reduces to one subject token falls back to the next
   // candidate / YouTube / a still instead of landing a clip that
@@ -3532,7 +3566,7 @@ async function waitForMemoryWindow({ freeMbFn, thresholdMb, waitMs, pollMs, recl
  */
 function documentaryInputDigest(job, narration) {
   const voice = defaultVoiceForStyle(job);
-  const aspect = String(job.documentaryOptions?.aspect || job.videoOptions?.aspect || job.channel?.videoOptions?.aspect || '16:9').trim() || '16:9';
+  const aspect = resolveVideoMode(job).aspect;
   const captionsEnabled = job.documentaryOptions?.captionsEnabled !== false && job.videoOptions?.captionsEnabled !== false && job.channel?.videoOptions?.captionsEnabled !== false;
   const targetMinutes = Math.max(1, Number(job.targetDurationMinutes) || Number(job.documentaryOptions?.durationMinutes) || 1);
   return crypto.createHash('sha256').update(JSON.stringify({
@@ -3577,10 +3611,15 @@ async function render(job, scriptText, workDir, options = {}) {
   const signal = options.signal;
   const pythonBin = options.pythonBin || await resolvePython();
   const voice = defaultVoiceForStyle(job);
-  const aspect = String(job.documentaryOptions?.aspect || job.videoOptions?.aspect || job.channel?.videoOptions?.aspect || '16:9').trim() || '16:9';
-  const isVertical = aspect === '9:16';
-  const renderWidth = Number(job.documentaryOptions?.width) || (isVertical ? 1080 : WIDTH);
-  const renderHeight = Number(job.documentaryOptions?.height) || (isVertical ? 1920 : HEIGHT);
+  // CMS mode (Dec 14): shorts = portrait 1080x1920, long = landscape
+  // 1920x1080 (default). Media trims center-crop to this canvas,
+  // composition/root render it, hybrid ffmpeg path stays landscape-only
+  // so portrait renders pure Remotion.
+  const videoMode = resolveVideoMode(job, resolved);
+  const aspect = videoMode.aspect;
+  const renderWidth = videoMode.width;
+  const renderHeight = videoMode.height;
+  log.info(`[documentary] Job ${job.jobId}: mode=${videoMode.mode} canvas=${renderWidth}x${renderHeight} aspect=${aspect} explicit=${videoMode.explicit}`);
   const captionsEnabled = job.documentaryOptions?.captionsEnabled !== false && job.videoOptions?.captionsEnabled !== false && job.channel?.videoOptions?.captionsEnabled !== false;
   const targetMinutes = Math.max(1, Number(job.targetDurationMinutes) || Number(job.documentaryOptions?.durationMinutes) || 1);
 
@@ -3910,6 +3949,11 @@ async function render(job, scriptText, workDir, options = {}) {
     mediaMisses,
     soundbites,
     inferRequests,
+    mode: videoMode.mode,
+    orientation: videoMode.orientation,
+    aspect,
+    width: renderWidth,
+    height: renderHeight,
   });
   recordDesignSignature(visualDNA);
 
@@ -3919,6 +3963,11 @@ async function render(job, scriptText, workDir, options = {}) {
     meta: {
       engine: ENGINES.DOCUMENTARY,
       videoStyle: resolved.style,
+      mode: videoMode.mode,
+      orientation: videoMode.orientation,
+      aspect,
+      width: renderWidth,
+      height: renderHeight,
       skill: 'one_minute_documentary',
       voice,
       durationSeconds: totalFrames / FPS,

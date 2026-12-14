@@ -17,7 +17,7 @@ const { registerStageProcess } = require('../lib/stageCleanup');
 const { assertNoOpenRouterKey } = require('../lib/museInference');
 const { writeJsonAtomic } = require('../lib/config');
 const { resolveScriptStructure, SCRIPT_STRUCTURES } = require('../lib/variation');
-const { resolveVideoStyle, ENGINES } = require('../lib/videoStyle');
+const { resolveVideoStyle, assertPresenterAllowed, ENGINES } = require('../lib/videoStyle');
 const { inferWithMuse, resolveOverrideCommand } = require('../lib/museBridgeInfer');
 
 function minimumWords(job) {
@@ -107,6 +107,7 @@ async function runScriptCommand(command, job, workDir, { signal, onDetail, expan
 
 function buildScriptMessages(job) {
   const style = resolveVideoStyle(job);
+  assertPresenterAllowed(job, style);
   const targetMinutes = Math.max(1, Number(job.targetDurationMinutes) || 1);
   const targetWords = Number(job.targetWordCount) || Math.round(targetMinutes * 150);
   const minWords = minimumWords(job);
@@ -130,11 +131,22 @@ function buildScriptMessages(job) {
   ).trim().slice(0, 1800);
 
   const isStickman = style.engine === ENGINES.STICKMAN;
+  const isSaasPresenter = style.engine === ENGINES.SAAS_PRESENTER;
   const structure = resolveScriptStructure(title);
   const structureLine = structure.beats
     .map((b, i) => `${i + 1}) ${b.label} (~${Math.round(b.share * 100)}%)`)
     .join(', ');
-  const sys = isStickman
+  const sys = isSaasPresenter
+    ? [
+        'Write a Vidnets SaaS presenter script (skills/vidnets-saas/SKILL.md).',
+        'IMPORTANT: a fresh 85-140 word English script, sentence by sentence, hook in the first sentence, one clear Vidnets Studio feature story, closing call to action.',
+        'Rules:',
+        '1. Never invent metrics, prices, or claims about Vidnets Studio; use only numbers given in the brief.',
+        '2. The presenter clips carry the only voice — plain spoken sentences ONLY, no headings, no markdown, no stage directions.',
+        '3. No Hindi voiceover; English only.',
+        rules ? `4. Channel script rules: ${rules}` : '',
+      ].filter(Boolean).join('\n')
+    : isStickman
     ? [
         `Write spoken narration for a ${targetMinutes}-minute 2D Stickman Cartoon Studio video (\`2d-stickman\`).`,
         `IMPORTANT DURATION TARGET: Write ~${targetWords} words (minimum ${minWords} words) to fill the full ${targetMinutes}-minute CMS runtime at ~150 words/minute.`,
@@ -161,7 +173,9 @@ function buildScriptMessages(job) {
 
   const userParts = [
     `TITLE: ${title}`,
-    `TARGET_DURATION_MINUTES: ${targetMinutes} (~${targetWords} words target, >= ${minWords} words)`,
+    isSaasPresenter
+      ? 'TARGET: 85-140 words total (presenter-clip voiceover)'
+      : `TARGET_DURATION_MINUTES: ${targetMinutes} (~${targetWords} words target, >= ${minWords} words)`,
     channelName ? `CHANNEL: ${channelName}${niche ? ` (${niche}${subniche ? ` / ${subniche}` : ''})` : ''}` : '',
     persona ? `CHANNEL_PERSONA: ${persona}` : '',
     premise ? `PREMISE: ${premise}` : '',
@@ -312,6 +326,7 @@ function readSavedScript(workDir) {
 }
 
 async function generateScript(job, workDir, { signal, onDetail, onProgress, inferFn } = {}) {
+  assertPresenterAllowed(job, resolveVideoStyle(job));
   const command = resolveOverrideCommand(process.env.MUSE_SCRIPT_COMMAND, { envName: 'MUSE_SCRIPT_COMMAND' });
 
   const saved = readSavedScript(workDir);
@@ -336,7 +351,7 @@ async function generateScript(job, workDir, { signal, onDetail, onProgress, infe
   }
 
   const style = resolveVideoStyle(job);
-  const operation = style.engine === ENGINES.STICKMAN ? 'stickman_script' : 'documentary_script';
+  const operation = style.engine === ENGINES.STICKMAN ? 'stickman_script' : style.engine === ENGINES.SAAS_PRESENTER ? 'saas_presenter_script' : 'documentary_script';
   const targetMinutes = Math.max(1, Number(job.targetDurationMinutes) || 1);
   if (style.engine === ENGINES.DOCUMENTARY && targetMinutes >= SCRIPT_PARALLEL_MIN_MINUTES) {
     onProgress?.(12, `Generating ${style.label} narration via Muse inference (5 sections in parallel)`);

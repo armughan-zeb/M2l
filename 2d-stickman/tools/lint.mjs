@@ -42,9 +42,9 @@ export function lint(d, files = {}) {
     shots.forEach((s, i) => { if (per[i] > 4) W.push(`scene ${s.id} has ${per[i]} sound cues — keep it to about 3 (cut transition + one event + one accent).`); });
     for (const c of d.cues) {
       if (c.t < 0 || c.t > dur) E.push(`sound cue "${c.name}" at ${c.t}s is outside the film (0-${dur.toFixed(1)} s).`);
-      if (files.soundFiles && !files.soundFiles.has(c.name)) E.push(`sound cue "${c.name}" has no file sounds/${c.name}.wav — run tools/make_sounds.sh.`);
+      if (files.soundFiles && !files.soundFiles.has(c.name)) E.push(`sound cue "${c.name}" has no file sounds/${c.name}.mp3 — run tools/make_sounds.sh.`);
     }
-    if (d.bed && files.soundFiles && !files.soundFiles.has(d.bed.name)) E.push(`ambience bed sounds/${d.bed.name}.wav is missing — run tools/make_sounds.sh.`);
+    if (d.bed && files.soundFiles && !files.soundFiles.has(d.bed.name)) E.push(`ambience bed sounds/${d.bed.name}.mp3 is missing — run tools/make_sounds.sh.`);
     I.push(`${d.cues.length} sound cues${d.bed ? ' + ' + d.bed.name : ''} (${(d.cues.length / dur * 60).toFixed(0)}/min)`);
   }
 

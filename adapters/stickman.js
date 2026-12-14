@@ -17,7 +17,7 @@ const log = require('../lib/log');
 const { resolvePython } = require('../lib/python');
 const { writeJsonAtomic } = require('../lib/config');
 const { assertNoOpenRouterKey } = require('../lib/museInference');
-const { resolveVideoStyle, ENGINES, defaultVoiceForStyle } = require('../lib/videoStyle');
+const { resolveVideoStyle, resolveVideoMode, ENGINES, defaultVoiceForStyle } = require('../lib/videoStyle');
 const { stampStickmanManifest } = require('../lib/masterManifestGuard');
 const { cleanGeneratedCode, parseJsonAnswer, runProcess, inferWithMuse, createFrameProgressReporter, readStageCheckpoint, writeStageCheckpoint } = require('../lib/museBridgeInfer');
 
@@ -122,10 +122,13 @@ function stickmanRuntimeStatus(env = process.env) {
     path.join(root, 'tools', 'voice_muse.py'),
     path.join(root, 'tools', 'voice_edge.py'),
     path.join(root, 'tools', 'mix_audio.py'),
-    path.join(root, 'sounds', 'whoosh.wav'),
     path.join(root, 'fonts', 'Inter-Black.otf'),
   ];
   const missing = required.filter((file) => !fs.existsSync(file));
+  // Slim package: shipped sounds are mp3; regenerated wav also counts.
+  if (!fs.existsSync(path.join(root, 'sounds', 'whoosh.mp3')) && !fs.existsSync(path.join(root, 'sounds', 'whoosh.wav'))) {
+    missing.push(path.join(root, 'sounds', 'whoosh.mp3'));
+  }
   return {
     available: missing.length === 0,
     root,
@@ -250,10 +253,10 @@ async function render(job, scriptText, workDir, options = {}) {
   const onProgress = typeof options.onProgress === 'function' ? options.onProgress : () => {};
   const signal = options.signal;
   const pythonBin = options.pythonBin || await resolvePython();
-  const aspect = String(
-    job?.stickmanOptions?.aspect || job?.videoOptions?.aspect || job?.channel?.videoOptions?.aspect || '16:9'
-  ).trim();
-  const isVertical = aspect === '9:16';
+  // CMS mode (Dec 14): shorts = portrait 1080x1920 (reel/vertical),
+  // long = landscape 1920x1080 (default).
+  const videoMode = resolveVideoMode(job, resolved);
+  const isVertical = videoMode.mode === 'shorts';
   const format = isVertical ? 'vertical' : 'wide';
   const targetMinutes = Math.max(1, Number(job?.targetDurationMinutes) || 1);
   const profile = isVertical ? 'reel' : (targetMinutes >= 3 ? 'long' : 'wide');
@@ -421,7 +424,7 @@ async function render(job, scriptText, workDir, options = {}) {
     log.info(`[2d-stickman] Job ${job.jobId}: reusing mixed.wav audio checkpoint`);
   }
 
-  log.info(`[2d-stickman] Job ${job.jobId}: rendering 1080p Canvas frames through Chrome CDP`);
+  log.info(`[2d-stickman] Job ${job.jobId}: rendering ${videoMode.width}x${videoMode.height} (${videoMode.mode}) Canvas frames through Chrome CDP`);
   onProgress(52, '[2d-stickman] Rendering 1080p Canvas frames through Chrome CDP', true);
   const rawVideo = path.join(projectDir, 'renders', 'video.mp4');
   const maxCaptureRetries = Math.max(1, Math.min(5, Math.floor(Number(process.env.MUSE_RENDER_MAX_RETRIES) || 3)));
@@ -480,6 +483,11 @@ async function render(job, scriptText, workDir, options = {}) {
     format,
     voice,
     soundBed: String(scriptJson.sound?.bed || ''),
+    mode: videoMode.mode,
+    orientation: videoMode.orientation,
+    aspect: videoMode.aspect,
+    width: videoMode.width,
+    height: videoMode.height,
     durationSeconds,
     lineCount: linesData.lines.length,
     cueCount: Array.isArray(cuesData.cues) ? cuesData.cues.length : 0,
@@ -492,6 +500,11 @@ async function render(job, scriptText, workDir, options = {}) {
     meta: {
       engine: ENGINES.STICKMAN,
       videoStyle: resolved.style,
+      mode: videoMode.mode,
+      orientation: videoMode.orientation,
+      aspect: videoMode.aspect,
+      width: videoMode.width,
+      height: videoMode.height,
       profile,
       format,
       voice,

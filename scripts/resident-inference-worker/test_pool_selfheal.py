@@ -437,3 +437,35 @@ def test_dry_run_writes_nothing(tmp_path):
     assert doc["loop"]["restart_needed"] is True  # no pid file in tmp
     after = set(os.listdir(spool)) | set(os.listdir(state))
     assert after == before  # nothing created, nothing modified
+
+
+def test_stale_pending_action_expires_and_scaleup_replans(tmp_path):
+    """Dec 14, 2026: a pending action sat ~4.9h with the pool 0/4.
+    Expire it; scale-up must still plan the owed spawns."""
+    env = Env(tmp_path)
+    env.loop_pid()
+    env.queue([env.action("spawn", "worker-1", age_s=5 * 3600)])
+    result = env.plan()
+    cancelled = [c for c in result["mark_cancelled"]
+                 if "stale" in c["reason"]]
+    assert len(cancelled) == 1
+    assert result["spawns"], "scale-up re-plans owed spawns"
+
+
+def test_fresh_pending_action_not_expired(tmp_path):
+    env = Env(tmp_path)
+    env.loop_pid()
+    env.queue([env.action("spawn", "worker-1", age_s=60)])
+    result = env.plan()
+    assert not [c for c in result["mark_cancelled"]
+                if "stale" in c["reason"]]
+
+
+def test_future_stamped_lock_is_not_held_forever(tmp_path):
+    """VM clock skew: a lock stamped in the future must read stale."""
+    env = Env(tmp_path)
+    with open(os.path.join(env.state, "selfheal-lock.json"), "w") as f:
+        json.dump({"agentId": "dead-executor",
+                   "startedAtMs": int((env.now + 3600) * 1000)}, f)
+    held, _ = sh.lock_status(env.state, env.now)
+    assert held is False

@@ -148,7 +148,7 @@ else {
       const data = await P.ev('OP.lintData()');
       const probe = (f) => { try { const r = spawnSync('ffprobe', ['-v', 'error', '-show_entries', 'format=duration', '-of', 'csv=p=0', f]); const v = parseFloat(String(r.stdout)); return Number.isFinite(v) ? v : null; } catch { return null; } };
       const mixPath = path.join(ROOT, 'data/mix.wav');
-      const soundDir = path.join(ROOT, 'sounds'), soundFiles = new Set(fs.existsSync(soundDir) ? fs.readdirSync(soundDir).filter((f) => f.endsWith('.wav')).map((f) => f.slice(0, -4)) : []);
+      const soundDir = path.join(ROOT, 'sounds'), soundFiles = new Set(fs.existsSync(soundDir) ? fs.readdirSync(soundDir).filter((f) => /\.(wav|mp3)$/.test(f)).map((f) => f.replace(/\.(wav|mp3)$/, '')) : []);
       const { lint } = await import('./lint.mjs');
       const r = lint(data, { mixExists: fs.existsSync(mixPath), mixDur: fs.existsSync(mixPath) ? probe(mixPath) : null, soundFiles });
       r.info.forEach((m) => console.log('  ' + m)); r.warnings.forEach((m) => console.log('WARN  ' + m)); r.errors.forEach((m) => console.log('ERROR ' + m));

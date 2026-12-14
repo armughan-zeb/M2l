@@ -56,12 +56,12 @@ const ffmpeg = require('./lib/ffmpeg');
 const python = require('./lib/python');
 const museInference = require('./lib/museInference');
 const { startResidentInbox, probeInbox, createInboxReadiness } = require('./lib/museInbox');
-const { resolveVideoStyle, ENGINES } = require('./lib/videoStyle');
+const { resolveVideoStyle, resolveVideoMode, ENGINES } = require('./lib/videoStyle');
 const driveClient = require('./lib/driveClient');
 const driveQueue = require('./lib/driveQueue');
 const autocontinue = require('./lib/autocontinue');
 const { runMemoryJanitor } = require('./lib/memoryJanitor');
-const { isWatchdogIdle } = require('./lib/watchdogIdle');
+const { isWatchdogIdle, decideWatchdogAction } = require('./lib/watchdogIdle');
 
 const VERSION = require('./package.json').version;
 const MIN_NODE = [18, 17];
@@ -98,13 +98,19 @@ function capabilities() {
   try {
     const documentary = require('./adapters/documentary');
     if (documentary.documentaryRuntimeStatus().available) {
-      list.push('one-minute-documentary', 'remotion-documentary', 'style:documentary');
+      list.push('one-minute-documentary', 'remotion-documentary', 'style:documentary', 'style:documentary:mode:long', 'style:documentary:mode:shorts');
     }
   } catch { /* ignore if runtime incomplete */ }
   try {
     const stickman = require('./adapters/stickman');
     if (stickman.stickmanRuntimeStatus().available) {
-      list.push('2d-stickman', 'style:2d_stickman');
+      list.push('2d-stickman', 'style:2d_stickman', 'style:2d_stickman:mode:long', 'style:2d_stickman:mode:shorts');
+    }
+  } catch { /* ignore if runtime incomplete */ }
+  try {
+    const { presenterRuntimeStatus } = require('./lib/presenter');
+    if (presenterRuntimeStatus().available) {
+      list.push('saas-presenter', 'style:saas-presenter', 'style:saas-presenter:mode:long', 'style:saas-presenter:mode:shorts');
     }
   } catch { /* ignore if runtime incomplete */ }
   return list;
@@ -593,13 +599,16 @@ async function claimCommand(args) {
     ];
   } else {
     const style = resolveVideoStyle(job);
+    const videoMode = resolveVideoMode(job, style);
     const skillGuide = style.engine === ENGINES.STICKMAN
       ? 'Follow 2d-stickman/SKILL.md (write script.json -> voice_edge.py -> plan_captions.mjs -> src/shots.js -> capture.mjs check/lint -> mix_audio.py -> capture.mjs video).'
-      : 'Follow one_minute_documentary/SKILL.md (source yt-dlp footage + images -> write 5-beat script.txt -> synthesize voiceover -> build Remotion Documentary edit from one_minute_documentary/templates/remotion-project/ -> render 1080p mp4).';
+      : style.engine === ENGINES.SAAS_PRESENTER
+        ? 'Follow skills/vidnets-saas/SKILL.md + INTEGRATION.md (85-140 word script -> generate presenter clips into presenter-clips/ -> write the job composition -> render the CMS mode (Long 1920x1080 or Shorts 1080x1920); presenter-clip voice only, never Atlas TTS).'
+        : 'Follow one_minute_documentary/SKILL.md (source yt-dlp footage + images -> write 5-beat script.txt -> synthesize voiceover -> build Remotion Documentary edit from one_minute_documentary/templates/remotion-project/ -> render 1080p mp4).';
     const steps = [
       `1. STYLE (${style.label}): ${skillGuide}`,
       `2. SCRIPT: Write complete narration to scriptPath (${scriptPath}). Target: ~${summary.targetWordCount} words (minimum ${summary.minimumWords} words for ${summary.targetDurationMinutes}min).`,
-      `3. VIDEO: Render a 1080p master (1920x1080) with audio to videoPath (${videoPath}).`
+      `3. VIDEO: Render a ${videoMode.mode} master (${videoMode.width}x${videoMode.height}, ${videoMode.aspect}) with audio to videoPath (${videoPath}). CMS mode field: orientation/mode/format/aspect = long|landscape|16:9 or shorts|portrait|9:16 (default long).`
     ];
     if (saveToDrive) {
       steps.push(
@@ -825,6 +834,8 @@ async function startCommand(args) {
   let pollRetryWake = null;
   let lastPollAttemptAt = Date.now();
   let lastPollSuccessAt = Date.now();
+  let watchdogWakeAt = 0;
+  let watchdogWakePollAt = 0;
   let pendingResumeClaimsReqId = '';
   let pollFailures = 0;
   let lastStuckDivertAt = 0;
@@ -1309,7 +1320,9 @@ async function startCommand(args) {
     const isIdle = isWatchdogIdle({
       current,
       activeJob: config.readActiveJob(),
-      drivePassRunning,
+      // A running Drive scan is loop activity too: scans precede the
+      // poll attempt and can take minutes on a flapping network.
+      drivePassRunning: drivePassRunning || Boolean(driveScan),
       claimsPaused,
       workRoot: config.WORK_ROOT,
     });
@@ -1318,20 +1331,35 @@ async function startCommand(args) {
       const probe = typeof client.probeHealth === 'function'
         ? await client.probeHealth().catch(() => ({ ok: false }))
         : { ok: false };
-      if (probe.ok) {
-        if (cmsWasOffline) {
-          log.info('[watchdog] CMS connection detected online; waking heartbeat & poll loop');
-          cmsWasOffline = false;
-          pollFailures = 0;
-          requestImmediateHeartbeat();
-          pollRetryWake?.abort();
-        } else if (isIdle && pollAgeMs > IDLE_STALL_RESTART_MS) {
-          log.warn(`[watchdog] Idle poll loop stalled for ${Math.round(pollAgeMs / 1000)}s while CMS is reachable; restarting cleanly to resume claims`);
-          shutdown();
-          restartRequested = true;
-        } else if (isIdle && pollAgeMs > 30_000) {
-          pollRetryWake?.abort();
-        }
+      // Wake first, restart only on proof of wedge (Dec 14, 2026):
+      // a healthy idle loop sleeping in CMS-failure backoff or
+      // scanning Drive is not stalled, and restarting it every
+      // ~5 minutes only churns claims, media checkpoints and pool.
+      const action = decideWatchdogAction({
+        isIdle,
+        cmsWasOffline,
+        probeOk: Boolean(probe.ok),
+        pollAgeMs,
+        stallMs: IDLE_STALL_RESTART_MS,
+        nowMs: Date.now(),
+        lastPollAttemptAt,
+        lastWakeAt: watchdogWakeAt,
+        wakePollAttemptAt: watchdogWakePollAt,
+      });
+      if (action === 'online') {
+        log.info('[watchdog] CMS connection detected online; waking heartbeat & poll loop');
+        cmsWasOffline = false;
+        pollFailures = 0;
+        requestImmediateHeartbeat();
+        pollRetryWake?.abort();
+      } else if (action === 'wake') {
+        watchdogWakeAt = Date.now();
+        watchdogWakePollAt = lastPollAttemptAt;
+        pollRetryWake?.abort();
+      } else if (action === 'restart') {
+        log.warn(`[watchdog] Idle poll loop wedged for ${Math.round(pollAgeMs / 1000)}s despite wake; restarting cleanly to resume claims`);
+        shutdown();
+        restartRequested = true;
       }
     }
   }, WATCHDOG_MS);

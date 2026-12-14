@@ -3,9 +3,10 @@
 /**
  * Video rendering router for a Muse job.
  *
- * Strictly isolates the two Muse styles:
+ * Strictly isolates the three Muse styles:
  *   - documentary (one_minute_documentary) -> adapters/documentary.js
  *   - 2d_stickman (2d-stickman)            -> adapters/stickman.js
+ *   - saas-presenter (skills/vidnets-saas) -> adapters/saasPresenter.js
  *
  * Also supports an explicit MUSE_RENDER_COMMAND override when configured.
  */
@@ -17,7 +18,8 @@ const log = require('../lib/log');
 const { registerStageProcess } = require('../lib/stageCleanup');
 const stickman = require('./stickman');
 const documentary = require('./documentary');
-const { resolveVideoStyle, ENGINES } = require('../lib/videoStyle');
+const saasPresenter = require('./saasPresenter');
+const { resolveVideoStyle, resolveVideoMode, assertPresenterAllowed, ENGINES } = require('../lib/videoStyle');
 const { resolveOverrideCommand } = require('../lib/museBridgeInfer');
 
 const WRAPPER_PROGRESS_RE = /^\[render-[a-z0-9_-]+\]\s+(?:\w+)\s+(\d+)%\s*[—-]\s*(.*)$/i;
@@ -127,10 +129,16 @@ function resolveRenderCommand(command, repoRoot = path.resolve(__dirname, '..'))
 
 async function render(job, scriptText, workDir, options = {}) {
   const style = resolveVideoStyle(job);
-  log.info(`Resolved video style: ${style.label} (engine=${style.engine}, style=${style.style}, explicit=${style.explicit})`);
+  assertPresenterAllowed(job, style);
+  const videoMode = resolveVideoMode(job, style);
+  log.info(`Resolved video style: ${style.label} (engine=${style.engine}, style=${style.style}, explicit=${style.explicit}) mode=${videoMode.mode} canvas=${videoMode.width}x${videoMode.height}`);
 
   if (style.engine === ENGINES.STICKMAN) {
     return stickman.render(job, scriptText, workDir, options);
+  }
+
+  if (style.engine === ENGINES.SAAS_PRESENTER) {
+    return saasPresenter.render(job, scriptText, workDir, options);
   }
 
   if (style.engine !== ENGINES.DOCUMENTARY) {
