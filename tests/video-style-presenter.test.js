@@ -43,7 +43,7 @@ test('resolveVideoStyle accepts saas-presenter aliases and keeps documentary the
   );
 });
 
-test('resolveOrientation maps long/shorts from orientation and aspect, per engine, defaulting to long', () => {
+test('resolveOrientation (saas-presenter) maps long/shorts from orientation and aspect, defaulting to long', () => {
   assert.deepEqual(resolveOrientation({}), {
     orientation: 'long', aspect: '16:9', isVertical: false, width: 1920, height: 1080, explicit: false,
   });
@@ -54,8 +54,10 @@ test('resolveOrientation maps long/shorts from orientation and aspect, per engin
     orientation: 'shorts', aspect: '9:16', isVertical: true, width: 1080, height: 1920, explicit: true,
   });
   assert.equal(resolveOrientation({ saasOptions: { orientation: 'shorts' } }).orientation, 'shorts');
-  assert.equal(resolveOrientation({ documentaryOptions: { aspect: '9:16' } }).orientation, 'shorts');
-  assert.equal(resolveOrientation({ stickmanOptions: { orientation: 'long' } }).orientation, 'long');
+  // Documentary / stickman options do not feed saas orientation —
+  // those engines keep their pre-existing aspect handling, unchanged.
+  assert.equal(resolveOrientation({ documentaryOptions: { aspect: '9:16' } }).orientation, 'long');
+  assert.equal(resolveOrientation({ stickmanOptions: { orientation: 'shorts' } }).orientation, 'long');
   assert.equal(resolveOrientation({ channel: { videoOptions: { aspect: '9:16' } } }).orientation, 'shorts');
   assert.throws(
     () => resolveOrientation({ orientation: 'square' }),
@@ -67,25 +69,31 @@ test('resolveOrientation maps long/shorts from orientation and aspect, per engin
   );
 });
 
-test('isPresenterEnabled defaults off, honours explicit flags, and is implied by saas-presenter', () => {
+test('presenter is SaaS-only: documentary/stickman reject a presenter flag, saas-presenter implies it', () => {
   assert.equal(isPresenterEnabled({ title: 'plain documentary job' }), false);
   assert.equal(isPresenterEnabled({ productionEngine: 'documentary' }), false);
   assert.equal(isPresenterEnabled({ productionEngine: 'stickman' }), false);
+  assert.equal(isPresenterEnabled({ presenter: false }), false);
   assert.equal(isPresenterEnabled({ productionEngine: 'saas-presenter' }), true);
   assert.equal(isPresenterEnabled({ videoStyle: 'vidnets-saas' }), true);
+  // SaaS-presenter works in both orientations.
+  assert.equal(resolveOrientation({ productionEngine: 'saas-presenter', orientation: 'long' }).width, 1920);
+  assert.equal(resolveOrientation({ productionEngine: 'saas-presenter', orientation: 'shorts' }).height, 1920);
+  // Fail closed: no presenter opt-in in documentary or stickman, in
+  // any field spelling.
   for (const job of [
     { presenter: true },
     { presenterEnabled: true },
+    { productionEngine: 'documentary', presenter: true },
+    { productionEngine: 'stickman', presenter: true },
     { videoOptions: { presenter: true } },
-    { saasOptions: { presenter: true } },
+    { videoOptions: { presenter: 'true' } },
     { documentaryOptions: { presenter: true } },
     { stickmanOptions: { presenter: true } },
     { channel: { videoOptions: { presenter: true } } },
   ]) {
-    assert.equal(isPresenterEnabled(job), true, JSON.stringify(job));
+    assert.throws(() => isPresenterEnabled(job), /only available in the saas-presenter/, JSON.stringify(job));
   }
-  assert.equal(isPresenterEnabled({ presenter: false }), false);
-  assert.equal(isPresenterEnabled({ videoOptions: { presenter: 'true' } }), true);
 });
 
 test('defaultVoiceForStyle never returns a TTS voice for saas-presenter', () => {

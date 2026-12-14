@@ -55,6 +55,7 @@ const {
   findPresenterClips,
   presenterClipsComplete,
   resolvePresenterVoiceover,
+  assertPresenterClipFraming,
   saasProjectDir,
   SAAS_SKILL_DIRNAME,
 } = require('../lib/presenter');
@@ -208,6 +209,9 @@ async function render(job, scriptText, workDir, options = {}) {
   if (presenterClipsComplete(jobClips) || fs.existsSync(path.join(clipsDir, 'voiceover.mp3'))) {
     log.info(`[saas-presenter] Job ${job.jobId}: resolving presenter voiceover from presenter-clips/`);
     onProgress(10, '[saas-presenter] Building presenter voiceover (natural speed, silence removed)', true);
+    // Framing guard: Shorts clips must be AI-generated vertical 9:16
+    // full-bleed; a landscape clip on a vertical canvas fails closed.
+    await assertPresenterClipFraming(jobClips, { width: orientation.width, height: orientation.height });
     voiceover = await resolvePresenterVoiceover(clipsDir, voiceoverOut, { signal });
     for (const slot of ['hook', 'mid', 'cta']) {
       if (jobClips[slot]) copyFileIfExists(jobClips[slot], path.join(projectDir, 'public', 'presenter', `${slot}.mp4`));
