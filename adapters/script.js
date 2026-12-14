@@ -130,11 +130,25 @@ function buildScriptMessages(job) {
   ).trim().slice(0, 1800);
 
   const isStickman = style.engine === ENGINES.STICKMAN;
+  const isSaasPresenter = style.engine === ENGINES.SAAS_PRESENTER;
   const structure = resolveScriptStructure(title);
   const structureLine = structure.beats
     .map((b, i) => `${i + 1}) ${b.label} (~${Math.round(b.share * 100)}%)`)
     .join(', ');
-  const sys = isStickman
+  const sys = isSaasPresenter
+    ? [
+        `Write spoken narration for a ${targetMinutes}-minute Vidnets SaaS presenter tech video (vidnets-saas skill).`,
+        `IMPORTANT DURATION TARGET: Write ~${targetWords} words (minimum ${minWords} words) to fill the full ${targetMinutes}-minute runtime at ~150 words/minute.`,
+        'The video is a tech explainer presented by the Vidnets brand presenter, with motion graphics carrying the middle. Write it sentence by sentence: short sentences (~8-15 words each), one idea per sentence, so every sentence becomes one motion-graphics scene.',
+        'Rules:',
+        '1. Hook in the first 2 seconds — open with the problem or the promise, not with introductions.',
+        '2. Plain, helpful, specific language. Explain what changed, what it means for the viewer, and what to do — no hype, no filler.',
+        '3. Spell numbers and dates as they should sound when spoken aloud.',
+        '4. Output plain spoken narration paragraphs ONLY — no markdown, no headings, no bullet lists, no stage directions.',
+        '5. Ground every claim in documented reality; never invent facts, statistics, dates, or policy details.',
+        rules ? `6. Channel script rules: ${rules}` : '',
+      ].filter(Boolean).join('\n')
+    : isStickman
     ? [
         `Write spoken narration for a ${targetMinutes}-minute 2D Stickman Cartoon Studio video (\`2d-stickman\`).`,
         `IMPORTANT DURATION TARGET: Write ~${targetWords} words (minimum ${minWords} words) to fill the full ${targetMinutes}-minute CMS runtime at ~150 words/minute.`,
@@ -336,7 +350,11 @@ async function generateScript(job, workDir, { signal, onDetail, onProgress, infe
   }
 
   const style = resolveVideoStyle(job);
-  const operation = style.engine === ENGINES.STICKMAN ? 'stickman_script' : 'documentary_script';
+  const operation = style.engine === ENGINES.STICKMAN
+    ? 'stickman_script'
+    : style.engine === ENGINES.SAAS_PRESENTER
+      ? 'saas_presenter_script'
+      : 'documentary_script';
   const targetMinutes = Math.max(1, Number(job.targetDurationMinutes) || 1);
   if (style.engine === ENGINES.DOCUMENTARY && targetMinutes >= SCRIPT_PARALLEL_MIN_MINUTES) {
     onProgress?.(12, `Generating ${style.label} narration via Muse inference (5 sections in parallel)`);

@@ -1,0 +1,18 @@
+@font-face {
+  font-family: 'Plus Jakarta Sans';
+  src: url('../public/fonts/PlusJakartaSans-Regular.ttf') format('truetype');
+  font-weight: 400 500;
+  font-style: normal;
+}
+@font-face {
+  font-family: 'Plus Jakarta Sans';
+  src: url('../public/fonts/PlusJakartaSans-Bold.ttf') format('truetype');
+  font-weight: 600 800;
+  font-style: normal;
+}
+@font-face {
+  font-family: 'JetBrains Mono';
+  src: url('../public/fonts/JetBrainsMono-Bold.ttf') format('truetype');
+  font-weight: 400 800;
+  font-style: normal;
+}

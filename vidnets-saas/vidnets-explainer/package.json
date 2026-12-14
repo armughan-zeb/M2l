@@ -1,0 +1,23 @@
+{
+  "name": "vidnets-explainer",
+  "version": "1.0.0",
+  "private": true,
+  "scripts": {
+    "studio": "remotion studio",
+    "render": "remotion render VidnetsExplainer out/vidnets-explainer-1080p.mp4 --codec=h264 --crf=16",
+    "render:4k": "remotion render VidnetsExplainer out/vidnets-explainer-4k.mp4 --width=3840 --height=2160 --scale=2 --codec=h264 --crf=16"
+  },
+  "dependencies": {
+    "@remotion/cli": "4.0.246",
+    "@remotion/motion-blur": "4.0.246",
+    "@remotion/transitions": "4.0.246",
+    "react": "18.3.1",
+    "react-dom": "18.3.1",
+    "remotion": "4.0.246"
+  },
+  "devDependencies": {
+    "@types/react": "18.3.12",
+    "@types/web": "0.0.166",
+    "typescript": "5.6.3"
+  }
+}

@@ -107,6 +107,12 @@ function capabilities() {
       list.push('2d-stickman', 'style:2d_stickman');
     }
   } catch { /* ignore if runtime incomplete */ }
+  try {
+    const presenter = require('./lib/presenter');
+    if (presenter.presenterRuntimeStatus().available) {
+      list.push('vidnets-saas', 'saas-presenter', 'style:saas-presenter');
+    }
+  } catch { /* ignore if runtime incomplete */ }
   return list;
 }
 

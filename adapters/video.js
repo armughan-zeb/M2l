@@ -3,11 +3,16 @@
 /**
  * Video rendering router for a Muse job.
  *
- * Strictly isolates the two Muse styles:
+ * Strictly isolates the Muse styles:
  *   - documentary (one_minute_documentary) -> adapters/documentary.js
  *   - 2d_stickman (2d-stickman)            -> adapters/stickman.js
+ *   - saas-presenter (vidnets-saas)       -> adapters/saasPresenter.js
  *
  * Also supports an explicit MUSE_RENDER_COMMAND override when configured.
+ * The presenter belongs only to saas-presenter; documentary and
+ * stickman are unchanged, and a presenter flag on those jobs fails
+ * closed (lib/videoStyle.js isPresenterEnabled). Orientation
+ * (long / shorts) is a saas-presenter field — see resolveOrientation.
  */
 
 const fs = require('fs');
@@ -17,7 +22,8 @@ const log = require('../lib/log');
 const { registerStageProcess } = require('../lib/stageCleanup');
 const stickman = require('./stickman');
 const documentary = require('./documentary');
-const { resolveVideoStyle, ENGINES } = require('../lib/videoStyle');
+const saasPresenter = require('./saasPresenter');
+const { resolveVideoStyle, isPresenterEnabled, ENGINES } = require('../lib/videoStyle');
 const { resolveOverrideCommand } = require('../lib/museBridgeInfer');
 
 const WRAPPER_PROGRESS_RE = /^\[render-[a-z0-9_-]+\]\s+(?:\w+)\s+(\d+)%\s*[—-]\s*(.*)$/i;
@@ -127,10 +133,17 @@ function resolveRenderCommand(command, repoRoot = path.resolve(__dirname, '..'))
 
 async function render(job, scriptText, workDir, options = {}) {
   const style = resolveVideoStyle(job);
+  // Fail closed on a presenter flag outside saas-presenter; documentary
+  // and stickman renders below are otherwise exactly as before.
+  isPresenterEnabled(job);
   log.info(`Resolved video style: ${style.label} (engine=${style.engine}, style=${style.style}, explicit=${style.explicit})`);
 
   if (style.engine === ENGINES.STICKMAN) {
     return stickman.render(job, scriptText, workDir, options);
+  }
+
+  if (style.engine === ENGINES.SAAS_PRESENTER) {
+    return saasPresenter.render(job, scriptText, workDir, options);
   }
 
   if (style.engine !== ENGINES.DOCUMENTARY) {
