@@ -29,6 +29,19 @@ This repository combines **three isolated video production styles** (index: `ski
    - Strictly verifies each `<Channel Name>` subfolder, its `Titles & Production Queue` spreadsheet, and its `Videos/` subfolder.
    - Deduplicates fresh vs completed titles across both Sheet rows and `Videos/<TaskID>_video.mp4`, claims fresh rows with atomic lease locks, renders full queue batches (online with live CMS bridge progress or offline when laptop/CMS is off), saves validated 1080p MP4s as `<TaskID>_video.mp4` into `<Channel>/Videos/`, and marks `COMPLETED` with the Drive link so CMS **Saved in Drive -> Start Uploading Selected** can generate Pikgen thumbnails and upload later.
 
+## Shared Pool Mode & Hungry Worker Protocol (Mandatory)
+- **Single Shared Pool only — never pre-divide queues across workers**: all queued videos sit in one shared pool (CMS Pool + connected Google Drive / Sheets queues). Never split or pre-assign batches (e.g. 5 to one worker and 6 to another).
+- **One job at a time per worker (1-by-1 claim loop)**:
+  1. When idle, poll CMS `/api/muse/agent/jobs/next` (and connected Google Drive Sheets when idle fallback/offline queue applies).
+  2. Claim **strictly ONE eligible job** (`QUEUED` / `PENDING` / retryable `UNCOMPLETED`) and mark ownership immediately:
+     - **CMS pool job**: CMS records `agentId` / `Assigned Worker = <this worker>` and `PROCESSING`.
+     - **Google Sheet job**: single-write claim with `Status = PROCESSING`, `Category = IN_PROGRESS`, `Muse Action = SKIP_RUNNING`, `Assigned Worker = <this worker>`, `Claim Time`, `Lease Expiry`, `Attempts` (+1), and per-claim `#nonce`, verified by post-write handshake before any work begins.
+  3. Complete production in the channel's requested style/format (`long` 16:9 or `shorts` 9:16), validate the rendered `video.mp4`, upload to the exact channel Drive `Videos/` (or `Shorts/`) folder as `<Title> - <TaskID>.mp4` when Drive delivery is configured (or deliver to CMS), and mark `Status = COMPLETED`, `Category = COMPLETED`, `Muse Action = SKIP_READY_IN_DRIVE`, `Video Link`, and `Completed At`.
+  4. **Immediately return to the pool** when done to claim the next waiting job. No connected idle worker stays idle while queued jobs exist.
+- **Failure & Unstuck Handling (Never Block the Pool)**:
+  - **Transient errors** (network drop, Drive 429/5xx, CMS 5xx, low-memory / SIGKILL / OOM): preserve local checkpoints (`render-chunks/`, `media-checkpoint.json`, `drive-upload-session.json`), release the Sheet row back to `Status = QUEUED`, `Category = PENDING`, `Muse Action = PICK_NEXT` with cleared `Assigned Worker` and `Lease Expiry` so any free worker resumes from saved checkpoints, and clear any blocking delivery state via `delivery-parked.json` / `drive-quota-parked.json`.
+  - **Terminal / max-retry errors**: report failure cleanly (`client.fail` or Sheet `Status = UNCOMPLETED`, `Category = UNCOMPLETED`, `Muse Action = RETRY_UNCOMPLETED`, cleared `Lease Expiry`, concise `Error`), clear the local active-job marker (`work/active-job.json`) if no further local retry applies, and **immediately return to the pool** so remaining queued videos keep running without getting stuck behind one broken job.
+
 ## Daemon & Durable Checkpoints
 - `muse-agent.js start` maintains live CMS heartbeats, streams real-time step/frame logs to the CMS, and resumes in-flight work (`active-job.json`, `progress.json`, `execution-retries.json`, stage & per-shot checkpoints, and `render-chunks/`) across transient render interruptions, worker crashes, network drops, or VM reboots (`vidzeo-muse.service` / `start-daemon.sh`) without regenerating finished audio/plans/media/sections.
 

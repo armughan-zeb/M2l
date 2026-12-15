@@ -70,24 +70,30 @@ Even if requested to produce `N` videos (e.g. `4` or `15` videos) from Drive, **
 
 ---
 
-## 4. Atomic Claim, Lease & Queue Loop (STRICT — Dec 7, 2026)
+## 4. Single Shared Pool — Claim 1-by-1, Complete, Verify Upload & Repeat
 
-Two Muse workers can never accept the same job. The sheet enforces it; the claim below is the only way a title is taken, and a lost lease stops the job instead of letting it run on (a job once kept working after its lease was stolen — that is now impossible by construction).
+All connected workers operate from **one shared pool** — never pre-assign or divide batches (e.g. 5 to one worker, 6 to another). Every idle worker pulls strictly **one job at a time** from the pool:
 
-1. **Preserve deterministic `Task ID`**: Keep the existing sheet `Task ID` (e.g. `AD001`, `TC012`). Never overwrite or duplicate an existing `Task ID`.
-2. **Write Claim BEFORE Production Starts — one write, verified**:
-   The claim is a SINGLE write with every claim field together: `Status` = `PROCESSING`, `Category` = `IN_PROGRESS`, `Muse Action` = `SKIP_RUNNING`, `Assigned Worker`, `Claim Time`, `Lease Expiry` (= `now + 45 minutes`), `Attempts` (+1), the per-claim nonce (`#xxxxxx` in `Worker Progress`), and clearing stale `Error` — all together, never separate column writes. Preferred: one Sheets `values.update` on exactly that row (range `A{row}:P{row}`). When the row-range update is unavailable (Sheets API disabled / CSV-only sheet — the production path, where the only write is a whole-sheet rewrite), the claim is ONE whole-sheet write built from a FRESH full re-read taken immediately before the write, with the claim applied to our row only. A whole-sheet write from a stale scan snapshot could erase another worker's claim on a different row, so the fresh re-read is mandatory, not optional. Failing closed here would make the daemon unable to claim anything at all on the CSV path.
+1. **Poll & Pick One Eligible Job**:
+   - Prioritize CMS Pool jobs and CMS-marked `QUEUED` Sheet rows across **both Long (`Titles & Production Queue` -> `Videos/`) and Shorts (`Shorts Titles & Production Queue` -> `Shorts/`)** sheets.
+   - Then `PENDING` / retryable `UNCOMPLETED` rows (`attempts < 3`), balancing across channels with fewer active renders.
+2. **Preserve deterministic `Task ID`**: Keep the existing sheet `Task ID` (e.g. `AD001`, `TC012`, `VS001`). Never overwrite or duplicate an existing `Task ID`.
+3. **Write Claim & Worker Identity BEFORE Production Starts — one write, verified**:
+   The claim is a SINGLE write with every claim field together: `Status` = `PROCESSING`, `Category` = `IN_PROGRESS`, `Muse Action` = `SKIP_RUNNING`, `Assigned Worker = <this worker's name>`, `Claim Time`, `Lease Expiry` (= `now + 45 minutes`), `Attempts` (+1), the per-claim nonce (`#xxxxxx` in `Worker Progress`), and clearing stale `Error` — all together, never separate column writes. Preferred: one Sheets `values.update` on that exact row (`A{row}:P{row}`), falling back on CSV-only sheets to one whole-sheet write built from a fresh full re-read taken immediately before writing.
    Strictness, in order:
-   - **Claim scan**: a row whose lease is unexpired is never claimable, regardless of which worker holds it. Only `QUEUED`/`UNCOMPLETED` rows or rows with an expired lease are claimable.
-   - **Fresh re-read**: the candidate row is re-read (by row number) immediately before the write and re-classified — a row that stopped being claimable since the scan is skipped, never claimed from the stale snapshot.
-   - **Handshake**: after a short jitter wait (so a concurrent write lands), the row is re-read and the claim is valid ONLY when it shows this worker AND this nonce. On any mismatch the claim is released best-effort — the pre-claim values are restored ONLY when the row still carries our nonce (a same-named rival's claim is left strictly alone) — and the job is treated as NOT claimed: no work ever starts on it.
-3. **Lease renewal owns the lease for the whole run** (every `leaseMs/3`): before every renewal the row is re-read and verified (worker + nonce still ours). On a definitive loss (`stolen` / row gone) the timer stops itself and the job STOPS promptly: the stage signal aborts (script / render / thumbnail halt), no upload starts, no sheet write happens afterwards (progress reports and the `COMPLETED` settle are all suppressed for a lost lease — the row belongs to someone else now), and the job's state is parked in `lease-lost.json` in the work dir. The loss is loud in the log and the failure is never retryable — retrying it would produce a duplicate. A transient renewal failure (network / Drive 5xx) keeps retrying on the next tick; only ownership loss stops the job.
-   - **Before the upload starts** the lease is checked once more, and **after the upload finishes** ownership is re-verified before the row is marked `COMPLETED` — a lease lost during the upload can never be marked done by us.
-   - **Every sheet write during a job carries an ownership guard**: progress reports, the failure settle, and the delivery's sheet writes all refuse a row that no longer carries this worker's fingerprint (worker + claim time + nonce when present) — so even a theft the renewal timer has not ticked on yet cannot be clobbered by a late write. A refused settle is treated as a lease loss, never as a normal failure.
-   - **CMS jobs targeting Drive** get the same protection: their sheet lease is established with a post-stamp handshake (worker + nonce re-read), a row live-held by another worker at establish time refuses the job outright, and a lease lost mid-run aborts the job before delivery. The CMS claim itself is unchanged.
-4. **Report Progress**:
-   - **When CMS bridge is connected** (job claimed via `muse-agent.js` or bridge session): stream normal bridge progress events (`queued -> running script -> voiceover -> media -> render -> uploading to Drive -> awaiting_upload`) so CMS displays live status, percentage, running/queued/completed counts, and **Saved in Drive (Ready to Upload)** seamlessly.
-   - **When laptop / CMS is offline**: persist local durable checkpoints (`work/<jobId>/`) and continue uninterrupted through the queue (`N` videos sequentially). Never block waiting for the laptop CMS to return online.
+   - **Claim scan**: a row whose lease is unexpired is never claimable, regardless of which worker holds it.
+   - **Fresh re-read**: the candidate row is re-read immediately before the write and re-classified; if claimed in the meantime, skip it and pick the next unclaimed row.
+   - **Handshake**: after a short jitter wait, re-read the row and confirm BOTH `Assigned Worker` and `#nonce` match this worker before starting any script/render work.
+4. **Lease renewal & ownership guard**: renew every `leaseMs/3`. If ownership is definitively lost (`stolen` / missing), stop immediately, park state in `lease-lost.json`, and return to the pool without overwriting the rival owner.
+5. **Complete, Upload to Drive, Verify & Immediately Pull Next Job**:
+   - Render according to channel engine (`documentary`, `2d_stickman`, or `saas-presenter`) and format (`long` 1920x1080 or `shorts` 1080x1920).
+   - Stream finished master directly into the channel's exact Drive `Videos/` (or `Shorts/`) folder (`<Title> - <TaskID>.mp4`), verify `size > 0` and parent folder, write `Status = COMPLETED`, `Category = COMPLETED`, `Muse Action = SKIP_READY_IN_DRIVE`, `Assigned Worker = <this worker>`, `Video Link`, `Completed At`, clear `Lease Expiry`/`Error`, clear `work/active-job.json`, and **immediately return to poll the pool for the next queued video**.
+6. **Failure & Unstuck Rules (Never Stall the Remaining Queue)**:
+   - **Transient error** (network / Drive 429/5xx / CMS 5xx / OOM / Chromium crash): retain local stage/render checkpoints, release the Sheet row back to `Status = QUEUED`, `Category = PENDING`, `Muse Action = PICK_NEXT` with empty `Assigned Worker`/`Claim Time`/`Lease Expiry` so **any online pool worker** can immediately pick it up and resume from checkpoint; clear/park blocking active marker (`delivery-parked.json` / `drive-quota-parked.json`) when finished masters await delivery or quota.
+   - **Non-transient / permanent error**: write `Status = UNCOMPLETED`, `Category = UNCOMPLETED`, `Muse Action = RETRY_UNCOMPLETED`, clear `Lease Expiry`, record concise `Error` (and report to CMS), clear `work/active-job.json` once local retries settle, and **immediately move on to the next pool job** — one failing title must NEVER block or freeze the worker or remaining queue.
+7. **Report Progress**:
+   - **When CMS bridge is connected**: stream live bridge progress + heartbeats (`queued -> script -> voiceover -> media -> render -> uploading to Drive -> awaiting_upload`).
+   - **When laptop / CMS is offline**: persist local durable checkpoints (`work/<jobId>/`) and keep claiming 1-by-1 across accessible channels/formats until no eligible rows remain.
 
 ---
 

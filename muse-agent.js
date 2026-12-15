@@ -839,6 +839,7 @@ async function startCommand(args) {
   let pendingResumeClaimsReqId = '';
   let pollFailures = 0;
   let lastStuckDivertAt = 0;
+  let lastIdleDrivePassAt = 0;
   // Expedited CMS re-probe while offline (Dec 3, 2026): one timer only,
   // so a recovered CMS is noticed within seconds, not on the next 20s
   // heartbeat tick.
@@ -988,12 +989,16 @@ async function startCommand(args) {
       log.warn(`[DriveCleanup] Cleanup pass failed (${cleanupErr?.message || cleanupErr}) — continuing with the Drive pass anyway`);
     }
     try {
-      log.info(`${reasonLabel}: picking next Drive Cloud Queue job from "${nextCand.channelName}"`);
+      log.info(`${reasonLabel}: picking next Drive Cloud Queue job from "${nextCand.channelName}"${nextCand.videoMode === 'shorts' ? ' [Shorts]' : ''}`);
+      const candidateTaskIds = preferTaskIds.length
+        ? preferTaskIds
+        : (nextCand.pickedEntry?.row?.taskId ? [nextCand.pickedEntry.row.taskId] : []);
       const res = await driveQueue.runOfflineDriveQueue({
         drive,
         rootFolderId: rootId,
         channelFolderId: nextCand.channelFolderId,
         channelName: nextCand.channelName,
+        videoMode: nextCand.videoMode || '',
         // Poll CMS again after each Sheet job so another idle worker can claim
         // the next selected row and a reconnected CMS can distribute its queue.
         count: 1,
@@ -1003,7 +1008,7 @@ async function startCommand(args) {
         voice: String(args.voice || '').trim(),
         channelDefaults: Array.isArray(creds?.channelDefaults) ? creds.channelDefaults : [],
         retryUncompleted: true,
-        preferTaskIds,
+        preferTaskIds: candidateTaskIds,
         preferTitles,
         workerName: saved.agentName || 'Muse Worker',
         onProgress: (job, detail) => {
@@ -1031,6 +1036,7 @@ async function startCommand(args) {
     } finally {
       current = null;
       drivePassRunning = false;
+      lastPollAttemptAt = Date.now();
     }
   };
 
@@ -1606,12 +1612,16 @@ async function startCommand(args) {
     if (!claim.job) {
       if (claim.reason === 'idle' && lastActiveState !== false &&
           (args['drive-queue'] === true || claim.driveQueuePending === true || process.env.MUSE_AUTO_DRIVE_QUEUE === '1')) {
-        const ranIdleDrive = await tryDriveCloudQueuePass('CMS queue idle (Drive Cloud Queue)', {
-          awaitScan: claim.driveQueuePending === true
-        });
-        if (ranIdleDrive) {
-          if (once) break;
-          continue;
+        const dueForDriveScan = Boolean(driveCandidate) || (Date.now() - lastIdleDrivePassAt >= 30_000);
+        if (dueForDriveScan) {
+          lastIdleDrivePassAt = Date.now();
+          const ranIdleDrive = await tryDriveCloudQueuePass('CMS queue idle (Drive Cloud Queue)', {
+            awaitScan: claim.driveQueuePending === true && !driveScan
+          });
+          if (ranIdleDrive) {
+            if (once) break;
+            continue;
+          }
         }
       }
       if (once) break;
@@ -1653,7 +1663,7 @@ async function startCommand(args) {
       try {
         const outcome = await jobRunner.reportExecutionFailure(client, job.jobId, claim.attempt || 1, error, abort.signal);
         if (outcome.deferred) {
-          log.warn('CMS delivery or failure report deferred; saved work retained: ' + outcome.error);
+          log.warn('CMS delivery or failure report deferred; worker stays active for pool recovery: ' + outcome.error);
           await sleep(pollMs, abort.signal);
         }
       } catch (failError) {
@@ -1662,7 +1672,10 @@ async function startCommand(args) {
           abort.abort();
           break;
         }
-        throw failError;
+        log.warn(`Could not report failure for ${job.jobId} (${failError.message}); clearing local claim so worker stays free in pool`);
+        const active = config.readActiveJob();
+        if (active && active.jobId === job.jobId) config.clearActiveJob();
+        await sleep(pollMs, abort.signal);
       }
     } finally {
       current = null;

@@ -11,8 +11,10 @@ Remote Muse worker for Vidzeo CoSystems CMS, combining two strictly isolated vid
    - **Audio**: Edge TTS + SFX bed (`tools/mix_audio.py`).
    - **Renderer**: Headless Chrome CDP (`tools/capture.mjs video`).
 3. **Drive Queue Production** ([`drive-queue-production/SKILL.md`](./drive-queue-production/SKILL.md))
-   - **Hierarchy**: Root `Channels/<Channel Name>/{Titles & Production Queue, Videos/}`.
-   - **Deduplication**: Checks Sheet `Status`/`Video Link`/`Notes` and `<Channel>/Videos/<TaskID>_video.mp4` before claiming so no duplicate renders happen across workers or re-runs.
+   - **Hierarchy**: Root `Channels/<Channel Name>/{Titles & Production Queue, Videos/}` (and `Shorts Titles & Production Queue`, `Shorts/` for Shorts).
+   - **Single Shared Pool (1-by-1 Claiming)**: Every connected worker pulls strictly one job at a time from the shared pool (`Status = PROCESSING`, `Assigned Worker = <this worker>`, `Claim Time`, `Lease Expiry`, `#nonce`), uploads the finished MP4 to Drive (`COMPLETED`), and immediately checks the pool for the next waiting job. Queues are never split into static per-worker buckets.
+   - **Failure & Unstuck Handling**: Transient failures release the job back to `QUEUED` with cleared lease/worker so any free worker resumes from checkpoints; permanent/max-retry failures settle `UNCOMPLETED` / `failed`, clear the local active marker, and immediately return the worker to the pool so the remaining queue never stalls.
+   - **Deduplication**: Checks Sheet `Status`/`Video Link`/`Notes` and `<Channel>/Videos/<TaskID>_video.mp4` (`<Title> - <TaskID>.mp4`) before claiming so no duplicate renders happen across workers or re-runs.
    - **Offline + Online**: Streams progress over bridge when CMS is connected, or works through Drive title queues overnight when the user's laptop/CMS is off and hands off saved MP4s for Pikgen thumbnail + UploadIT upload later.
 
 ## One-Shot Setup (fresh Muse account / fresh device)
