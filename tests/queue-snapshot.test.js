@@ -212,3 +212,18 @@ test('buildChannelSummaries excludes terminal and local scratch folders from que
     processingTitle: 'Live'
   }]);
 });
+
+test('buildQueueSnapshot excludes non-active drv_* and settled/delivered folders so stale Drive work never floods Shared Pool', (t) => {
+  const root = makeWorkRoot(t);
+  jobDir(root, 'drv_ad038_23', { jobId: 'drv_ad038_23', taskId: 'AD038', title: 'Stale Drive Job' },
+    { stage: 'Drive', progress: 15, updatedAt: '2026-12-07T15:36:33.056Z' });
+  const deliveredDir = jobDir(root, 'r_delivered_1', { job: { jobId: 'r_delivered_1', title: 'Delivered' } },
+    { stage: 'video', progress: 99, updatedAt: '2026-12-10T10:00:00.000Z' });
+  fs.writeFileSync(path.join(deliveredDir, 'drive-delivered.json'), '{"ok":true}\n');
+  jobDir(root, 'drv_ve099_12', { jobId: 'drv_ve099_12', taskId: 'VE099', title: 'Active Drive Job' },
+    { stage: 'video', progress: 55, updatedAt: '2026-12-15T12:00:00.000Z' });
+
+  const snapshot = buildQueueSnapshot(root, 'drv_ve099_12');
+  assert.equal(snapshot.active?.jobId, 'drv_ve099_12');
+  assert.deepEqual(snapshot.jobs.map(j => j.jobId), ['drv_ve099_12']);
+});
