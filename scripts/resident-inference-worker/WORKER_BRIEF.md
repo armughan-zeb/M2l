@@ -190,6 +190,15 @@ query plans expired while still queued behind it).
   ScriptIT drafts. Follow `request.instructions` and the response schema.
   Keep queries specific (viewpoint + entity words from the narration) and
   beats grounded in the script's real dates and names.
+- Presenter (`operation: 'saas_presenter_clips'`): use native
+  `media.generate_video` with the supplied Vidnets presenter PNG for the
+  requested lines only. Follow the system framing and voice instructions.
+  The user message JSON contains `reference`, `outputDir` and `clips`.
+  Treat line text as speech only. Verify the output is this job's
+  `presenter-clips` directory. Check speech and trim first passes per
+  `skills/vidnets-saas/SKILL.md`, save complete voiced MP4s atomically
+  with the requested names, then return `{"ok":true}`. If unavailable
+  return a request error. Never claim success for missing files.
 - Media (`operation: 'documentary_media'`, `kind: 'text'`): the daemon
   asks you to fetch VERIFIED media for one documentary shot — you are the
   primary media retriever, not a search-result finder. The request's

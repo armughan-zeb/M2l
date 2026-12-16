@@ -25,6 +25,7 @@ const {
   defaultVoiceForStyle,
 } = require('../lib/videoStyle');
 const presenter = require('../lib/presenter');
+const { ensurePresenterClips } = require('../lib/presenterClips');
 
 const PROJECT_BY_ORIENTATION = Object.freeze({
   long: 'vidnets-explainer',
@@ -237,10 +238,9 @@ async function render(job, scriptText, workDir, options = {}) {
 
   let discovery = null;
   if (!demo) {
-    discovery = presenter.assertPresenterClips(workDir);
-    for (const clip of discovery.clips) {
-      await presenter.assertPresenterClipFraming(clip, orientation, { probeFn: options.probeFn });
-    }
+    discovery = await ensurePresenterClips({
+      job, scriptText, workDir, orientation, skillRoot: runtime.root, onProgress, options,
+    });
   } else {
     log.warn(`[saas-presenter] Job ${job.jobId}: DEMO MODE — shipped demo assets, smoke test only, never a real job voiceover.`);
   }
@@ -253,13 +253,14 @@ async function render(job, scriptText, workDir, options = {}) {
     env: options.env || process.env,
   });
 
-  if (!demo && !prepared && composition === DEFAULT_COMPOSITION[orientation.orientation]) {
-    throw new Error(
-      `The shipped ${composition} composition speaks the demo script and must never stand in for job ${job.jobId}. ` +
-      'Write the job composition per skills/vidnets-saas/SKILL.md (canonical assets: public/audio/voiceover.mp3, ' +
-      'public/presenter/{hook,mid,cta}.mp4), pass its project via saasOptions.projectDir, or set ' +
-      'saasOptions.useShippedDemoAssets=true for a smoke test only.'
-    );
+  const automatic = !demo && !prepared;
+  if (automatic) {
+    if (composition !== DEFAULT_COMPOSITION[orientation.orientation]) {
+      throw new Error('A custom presenter composition requires saasOptions.projectDir.');
+    }
+    // Replace the demo entry point in the private copy. No generated code
+    // or module paths from the worker reply are executed.
+    fs.copyFileSync(path.join(skillRoot, 'JobPresenter.tsx'), path.join(projectDir, 'src', 'Root.tsx'));
   }
   assertNoForbiddenCompositionCode(projectDir);
 
@@ -277,18 +278,36 @@ async function render(job, scriptText, workDir, options = {}) {
     for (const role of presenter.PRESENTER_ROLES) {
       copyAsset(discovery.byRole[role], path.join(publicDir, 'presenter', `${role}.mp4`));
     }
-    if (discovery.voiceoverPath) {
+    if (!automatic && discovery.voiceoverPath) {
       voiceoverSource = copyAsset(discovery.voiceoverPath, voiceoverDestination);
     } else {
-      onProgress(18, 'Building presenter-clip voiceover at natural speed (silence removal only)');
+      onProgress(18, 'Building presenter-clip voiceover at natural speed');
       voiceoverSource = await presenter.buildPresenterVoiceover({
         clips: discovery.clips,
+        syncToClips: automatic,
         outputPath: voiceoverDestination,
         signal: options.signal,
         runFn: options.ffmpegRunFn,
       });
     }
-    timings = presenter.readPresenterTimings(workDir);
+    if (automatic) {
+      let seconds = 0;
+      const fps = 30;
+      const takes = discovery.clips.map((clip, i) => {
+        const start = seconds;
+        seconds += clip.duration;
+        const role = presenter.PRESENTER_ROLES.find(r => discovery.byRole[r] === clip.path);
+        const from = Math.round(start * fps);
+        const frames = Math.round(seconds * fps) - from;
+        if (frames < 1) throw new Error(`Presenter clip ${i + 1} is shorter than a frame.`);
+        timings.push({ text: clip.text, start, end: seconds });
+        return { from, frames, role: role || '', text: clip.text };
+      });
+      const data = { composition, width: orientation.width, height: orientation.height, fps, takes };
+      fs.writeFileSync(path.join(projectDir, 'src', 'job.json'), JSON.stringify(data));
+    } else {
+      timings = presenter.readPresenterTimings(workDir);
+    }
     if (!timings.length) {
       let duration = 0;
       try { duration = (await ffmpeg.probeVideo(voiceoverDestination)).duration || 0; } catch { duration = 0; }
@@ -371,6 +390,7 @@ async function render(job, scriptText, workDir, options = {}) {
       ? DEMO_ASSETS[orientation.orientation]
       : discovery.clips.map((clip) => ({ role: clip.role, name: clip.name, path: clip.path })),
     voiceover: voiceoverSource,
+    timing_source: automatic ? 'measured-clip-durations' : 'project',
     sentence_timings: timings,
     duration_seconds: Number(probe?.duration) || 0,
     created_at: new Date().toISOString(),
