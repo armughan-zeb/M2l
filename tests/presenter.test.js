@@ -264,7 +264,8 @@ test('two concurrent requests stay inside one job, drain on quota error and keep
     peak = Math.max(peak, ++active);
     await new Promise(resolve => setTimeout(resolve, 25));
     active--;
-    return { ok: false, error: 'Video budget exhausted' };
+    const result = { ok: false, error: 'Your video limit for the last 7 days has been reached.' };
+    return require('../lib/museInference').parseInferenceAnswer(JSON.stringify(result), request);
   }};
   await assert.rejects(saasPresenter.render({ jobId: 'one-video', videoStyle: 'saas' },
     'Hook. Second. Third. Middle. Fifth. Sixth. Closing.', workDir, options), {code: 'PRESENTER_QUOTA'});
