@@ -177,3 +177,31 @@ test('CSV updates keep the existing Shorts filename and native writes never clea
   assert.doesNotMatch(calls[1][1].body, /"name"\s*:/);
   assert.match(calls[1][1].body, /TCS001/);
 });
+
+test('offline discovery uses saved sheet IDs despite a broken root scan, preserving assigned Shorts', async () => {
+  const seen = [];
+  const drive = {
+    findByQuery() { throw Error('root listing unavailable'); },
+    async readSpreadsheetValues({ spreadsheetId }) {
+      seen.push(spreadsheetId);
+      if (spreadsheetId === 'broken') throw Error('terminated');
+      const row = { taskId: 'TCS001', title: 'Snow', status: 'ASSIGNED', worker: 'one',
+        claimTime: new Date().toISOString(), leaseExpiry: new Date(Date.now()+600000).toISOString() };
+      return { values: client.serializeSheetRows(spreadsheetId === 'short' ? [row] :
+        [{taskId:'TC016', title:'Already done',status:'COMPLETED'}]) };
+    }
+  };
+  const opts = { channelFolderIds: ['train', 'bad'], workerName: 'one', queuedOnly: true,
+    retryUncompleted: true, channelDefaults: [
+      { driveFolderId: 'bad', titlesSheetId: 'broken' },
+      { driveFolderId: 'train', channelName: 'Train', titlesSheetId: 'long', shortsTitlesSheetId: 'short' },
+      { driveFolderId: 'outside', titlesSheetId: 'never' }
+    ] };
+  const result = await queue.selectNextRootChannelCandidate(drive, 'root', opts);
+  assert.equal(result.ownLease, true);
+  assert.equal(result.videoMode, 'shorts');
+  assert.equal(result.pickedEntry.row.taskId, 'TCS001');
+  assert.deepEqual(seen.sort(), ['broken','long','short']);
+  assert.equal(await queue.selectNextRootChannelCandidate(drive, 'root', {...opts,workerName:'two'}), null);
+  assert.equal(await queue.selectNextRootChannelCandidate(drive, 'root', {...opts,onlyPreferred:true,preferTaskIds:['TC016']}), null);
+});

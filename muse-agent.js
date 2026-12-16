@@ -879,6 +879,7 @@ async function startCommand(args) {
   let driveScan = null;
   let driveCandidate = null;
   let scanOffset = 0;
+  let catalogPass = 0;
   let nextIdleScanAt = 0;
   // Loud Drive fallback (Dec 7, 2026): the last completed scan's
   // one-line summary, so every pass can say WHY there was no
@@ -903,7 +904,8 @@ async function startCommand(args) {
     }
     const scanDeadline = AbortSignal.timeout(Math.max(5000, Number(process.env.MUSE_DRIVE_SCAN_MS) || 60000));
     const signal = AbortSignal.any([abort.signal, scanDeadline]);
-    const drive = driveClient.createDriveClient({ ...creds, signal });
+    const useCatalog = Array.isArray(creds.channelDefaults) && creds.channelDefaults.length && ++catalogPass % 12 !== 0;
+    const drive = driveClient.createDriveClient({ ...creds, signal, discovery: true, fetchTimeoutMs: 9000 });
     const channelReports = [];
     // Quota parks (Dec 8, 2026 — autocontinue): titles whose delivery
     // failed on a full Drive are excluded from the pick until their
@@ -914,10 +916,10 @@ async function startCommand(args) {
     const nextCand = await driveQueue.selectNextRootChannelCandidate(drive, rootId, {
       retryUncompleted: true, queuedOnly: true, workerName: saved.agentName || 'Muse Worker',
       preferTaskIds, preferTitles, excludeTaskIds, onlyPreferred, signal,
-      channelFolderIds: creds.liveDriveFolderIds, scanOffset, repairSheet: 'receipts',
+      channelDefaults: useCatalog ? creds.channelDefaults : [], channelFolderIds: creds.liveDriveFolderIds, scanOffset, repairSheet: 'receipts',
       onChannelScanned: (report) => { channelReports.push(report); }
     });
-    scanOffset = scanDeadline.aborted ? scanOffset + 3 : 0;
+    scanOffset = scanDeadline.aborted || channelReports.some(r => r.error) ? scanOffset + 3 : 0;
     // An empty, healthy scan covers Long and Shorts across the whole
     // fleet. Coalesce the idle timer and CMS/offline polls. Fresh work,
     // retries and an explicit CMS queue signal bypass the cooldown.
@@ -956,8 +958,14 @@ async function startCommand(args) {
     // priority path, worth one scan.
     if (preferTaskIds.length > 0 || preferTitles.length > 0 || onlyPreferred) {
       if (driveScan) await driveScan;
-      driveCandidate = null;
-      startDriveScan({ preferTaskIds, preferTitles, onlyPreferred });
+      // Recovery requests must not discard an assignment found by the
+      // startup/idle scan. Only the normal production pass can use it.
+      if (driveCandidate?.nextCand?.ownLease && !claimsPaused) {
+        if (onlyExistingMaster || onlyPreferred) return false;
+      } else {
+        driveCandidate = null;
+        startDriveScan({ preferTaskIds, preferTitles, onlyPreferred });
+      }
       awaitScan = true;
     }
     if (!driveCandidate && !driveScan) {
