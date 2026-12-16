@@ -205,3 +205,24 @@ test('offline discovery uses saved sheet IDs despite a broken root scan, preserv
   assert.equal(await queue.selectNextRootChannelCandidate(drive, 'root', {...opts,workerName:'two'}), null);
   assert.equal(await queue.selectNextRootChannelCandidate(drive, 'root', {...opts,onlyPreferred:true,preferTaskIds:['TC016']}), null);
 });
+
+test('concurrent discovery shares a confirmed disabled Sheets API result, isolated by Google project', async () => {
+  client.clearDriveCaches();
+  let probes = 0;
+  const make = clientId => client.createDriveClient({ clientId, discovery: true, accessToken: 'fixture', fetchImpl: async url => {
+    if (url.includes('sheets.googleapis.com')) {
+      probes++;
+      await new Promise(resolve => setTimeout(resolve, 10));
+      return Response.json({ error: { status:'SERVICE_DISABLED' } }, {status:403});
+    }
+    return new Response('Task ID,Title,Status\nTCS001,Snow,ASSIGNED');
+  } });
+  const drive = make('project1');
+  const result = await Promise.all(['a','b','c'].map(spreadsheetId => drive.readSpreadsheetValues({spreadsheetId})));
+  assert.ok(result.every(r=>r.source==='drive_csv'));
+  await make('project1').readSpreadsheetValues({spreadsheetId:'d'});
+  assert.equal(probes, 1);
+  await make('project2').readSpreadsheetValues({spreadsheetId:'e'});
+  assert.equal(probes, 2);
+  client.clearDriveCaches();
+});

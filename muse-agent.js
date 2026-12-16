@@ -902,10 +902,10 @@ async function startCommand(args) {
       log.warn(`[DriveFallback] ${lastDriveScanSummary}`);
       return false;
     }
-    const scanDeadline = AbortSignal.timeout(Math.max(5000, Number(process.env.MUSE_DRIVE_SCAN_MS) || 60000));
+    const scanDeadline = AbortSignal.timeout(Math.max(5000, Number(process.env.MUSE_DRIVE_SCAN_MS) || 180000));
     const signal = AbortSignal.any([abort.signal, scanDeadline]);
     const useCatalog = Array.isArray(creds.channelDefaults) && creds.channelDefaults.length && ++catalogPass % 12 !== 0;
-    const drive = driveClient.createDriveClient({ ...creds, signal, discovery: true, fetchTimeoutMs: 9000 });
+    const drive = driveClient.createDriveClient({ ...creds, signal, discovery: true, fetchTimeoutMs: Math.max(45000, Number(process.env.MUSE_DRIVE_FETCH_TIMEOUT_MS) || 0) });
     const channelReports = [];
     // Quota parks (Dec 8, 2026 — autocontinue): titles whose delivery
     // failed on a full Drive are excluded from the pick until their
@@ -960,7 +960,7 @@ async function startCommand(args) {
       if (driveScan) await driveScan;
       // Recovery requests must not discard an assignment found by the
       // startup/idle scan. Only the normal production pass can use it.
-      if (driveCandidate?.nextCand?.ownLease && !claimsPaused) {
+      if (driveCandidate?.nextCand?.ownLease && (!claimsPaused || driveCandidate.nextCand.pickedEntry?.row?.status === 'ASSIGNED')) {
         if (onlyExistingMaster || onlyPreferred) return false;
       } else {
         driveCandidate = null;
