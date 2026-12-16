@@ -450,24 +450,15 @@ test('a channel that fails to scan is reported, not silently skipped', async () 
 // so these assertions only pin the wiring in place).
 // ---------------------------------------------------------------------------
 
-test('daemon wires a timer-driven Drive pass that awaits the scan', () => {
+test('timer only warms discovery, the main loop exclusively owns claims', () => {
   const source = fs.readFileSync(path.join(__dirname, '..', 'muse-agent.js'), 'utf8');
-  assert.match(source, /MUSE_DRIVE_PASS_INTERVAL_MS/, 'timer interval must be env-configurable');
-  assert.match(source, /drivePassTimer = setInterval/, 'a Drive-pass timer must exist');
-  assert.match(
-    source,
-    /tryDriveCloudQueuePass\('Drive timer pass', \{ awaitScan: true \}\)/,
-    'the timer pass must await the candidate scan (no fire-and-forget first-call no-op)'
-  );
-  assert.match(source, /clearInterval\(drivePassTimer\)/, 'the timer must be cleared on shutdown');
-  // Dec 12, 2026: the active-job marker alone no longer disables
-  // the timer pass while the CMS is offline (sheet-claim starvation);
-  // a job actually running (current / drivePassRunning) still does,
-  // and the marker gates the pass while the CMS is reachable.
-  assert.match(source, /if \(stopping \|\| current \|\| drivePassRunning\) return;/,
-    'the timer pass must not run while a job is actually running');
-  assert.match(source, /if \(config\.readActiveJob\(\) && !cmsWasOffline && pollFailures < 1\) return;/,
-    'the active marker gates the timer pass only while the CMS is reachable');
+  const timer = source.slice(source.indexOf('drivePassTimer = setInterval'), source.indexOf('drivePassTimer.unref'));
+  assert.match(timer, /if \(stopping \|\| current \|\| drivePassRunning\) return;/);
+  assert.match(timer, /claimsPaused \|\| lastActiveState === false \|\| config.readActiveJob/);
+  assert.match(timer, /startDriveScan/);
+  assert.doesNotMatch(timer, /tryDriveCloudQueuePass|nextJob/);
+  assert.match(source, /clearInterval\(drivePassTimer\)/);
+  assert.match(source, /claimsPaused = !await refreshInboxHealth/);
 });
 
 test('daemon logs every fallback attempt outcome, never silently', () => {
@@ -478,4 +469,26 @@ test('daemon logs every fallback attempt outcome, never silently', () => {
     'an in-flight scan must be logged, not silently skipped');
   assert.match(source, /no Drive credentials or root folder configured/,
     'a missing-credentials scan must be logged, not silently return false');
+});
+
+test('an interrupted scan rotates the first batch without expanding the channel scope', async () => {
+  const fake = createFakeDrive();
+  const [ve, ad] = fake.channels;
+  const reads = [];
+  const original = fake.drive.getFile;
+  fake.drive.getFile = async id => {
+    if (id === ve.folderId || id === ad.folderId) reads.push(id);
+    return original(id);
+  };
+  fake.setRows(ve.sheetId, [sheetRow('VE100', 'First', 'QUEUED')]);
+  fake.setRows(ad.sheetId, [sheetRow('AD001', 'Second', 'QUEUED')]);
+  const result = await driveQueue.selectNextRootChannelCandidate(fake.drive, fake.rootId, {
+    queuedOnly: true, scanOffset: 3, channelFolderIds: [ve.folderId, ad.folderId]
+  });
+  assert.ok(result);
+  assert.equal(reads[0], ad.folderId);
+  const restricted = await driveQueue.selectNextRootChannelCandidate(fake.drive, fake.rootId, {
+    queuedOnly: true, scanOffset: 3, channelFolderIds: [ad.folderId]
+  });
+  assert.equal(restricted.pickedEntry.row.taskId, 'AD001');
 });

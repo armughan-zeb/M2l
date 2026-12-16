@@ -51,7 +51,7 @@ function runEnsure(sb, extraEnv = {}) {
       timeout: 15000,
       env: {
         ...process.env,
-        PATH: `${sb.bin}:${process.env.PATH}`,
+        PATH: `${sb.bin}${path.delimiter}${process.env.PATH}`,
         ENSURE_UNIT_PATH: sb.unitPath,
         ENSURE_UNIT_REPO: sb.repoUnit,
         ...extraEnv

@@ -33,7 +33,7 @@ test('resolveOverrideCommand keeps an absolute binary plus absolute script plus 
     // The daemon-progress case: `/usr/bin/node /abs/path/stub-render.js`
     // used to be parsed as one "path" (binary + space + script), so
     // existsSync failed and the override was silently discarded.
-    const command = `${process.execPath} ${stub} --flag`;
+    const command = `${quoteArg(process.execPath)} ${quoteArg(stub)} --flag`;
     assert.equal(resolveOverrideCommand(command, { warnOnStale: false }), command);
     assert.equal(resolveRenderCommand(command, root), command);
     const result = await runCommand(resolveRenderCommand(command, root), { timeoutMs: 5000 });

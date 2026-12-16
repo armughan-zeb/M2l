@@ -295,7 +295,7 @@ test('pre-grade (f): ffmpeg path untouched — a graded shot still renders from 
   const joined = args.join(' ');
   assert.ok(!joined.includes('.graded'), 'ffmpeg must never see a graded path (it grades the original itself)');
   assert.equal(prescaleJobs.length, 1, 'the still goes through the prescale step');
-  assert.ok(prescaleJobs[0].src.endsWith('images/shot-1.jpg'), `prescale input is the original asset (got ${prescaleJobs[0].src})`);
-  assert.ok(prescaleJobs[0].src.includes('/fake/proj/public/'), 'prescale input resolves under the project public dir');
+  assert.ok(prescaleJobs[0].src.replaceAll('\\', '/').endsWith('images/shot-1.jpg'), `prescale input is the original asset (got ${prescaleJobs[0].src})`);
+  assert.ok(prescaleJobs[0].src.replaceAll('\\', '/').includes('/fake/proj/public/'), 'prescale input resolves under the project public dir');
   assert.ok(joined.includes('lutrgb'), 'ffmpeg filtergraph still carries the grade (no dropped grade, no double grade)');
 });

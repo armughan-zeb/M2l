@@ -4,6 +4,9 @@ cd "$(dirname "$0")"
 REPO_ROOT="$(pwd -P)"
 
 export MUSE_AUTO_LOOP=1
+export VIDZEO_RUNTIME_ROOT="${VIDZEO_RUNTIME_ROOT:-$(dirname "$REPO_ROOT")/vidnets-runtime}"
+export MUSE_DAEMON_IDENTITY_FILE="${MUSE_DAEMON_IDENTITY_FILE:-$VIDZEO_RUNTIME_ROOT/secure/muse-daemon-identity.json}"
+
 export MUSE_AUTO_DRIVE_QUEUE="${MUSE_AUTO_DRIVE_QUEUE:-1}"
 export MUSE_INFERENCE_COMPULSORY=1
 # Startup self-verify (reboot hardening): a VM replacement wipes /etc,

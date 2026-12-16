@@ -10,6 +10,7 @@ User=root
 WorkingDirectory=/home/hatch/workspace/M2l
 ExecStart=/home/hatch/workspace/M2l/start-daemon.sh
 Restart=always
+RestartPreventExitStatus=78
 RestartSec=10
 KillMode=mixed
 TimeoutStopSec=30

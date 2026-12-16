@@ -40,6 +40,7 @@ function makeSandbox(t) {
 echo "systemctl $*" >> "${dir}/systemctl.log"
 ACTIVE_FILE="${dir}/systemctl-active"
 case "$1" in
+  show) echo "\${STUB_EXEC_STATUS:-0}" ;;
   is-active) [ -f "$ACTIVE_FILE" ] && exit 0 || exit 3 ;;
   start) if [ "\${STUB_SYSTEMCTL_START_OK:-1}" = "1" ]; then touch "$ACTIVE_FILE"; exit 0; else exit 1; fi ;;
   *) exit 0 ;;
@@ -64,10 +65,11 @@ function runScript(sb, extraEnv = {}) {
   if (STUB_SYSTEMCTL_ACTIVE === '1') fs.writeFileSync(path.join(sb.dir, 'systemctl-active'), '', 'utf8');
   return new Promise((resolve, reject) => {
     execFile('bash', [SCRIPT], {
-      timeout: 15000,
+      // Git Bash starts a separate Windows process for every shell utility.
+      timeout: process.platform === 'win32' ? 45000 : 15000,
       env: {
         ...process.env,
-        PATH: `${sb.bin}:${process.env.PATH}`,
+        PATH: `${sb.bin}${path.delimiter}${process.env.PATH}`,
         VIDZEO_RUNTIME_ROOT: sb.runtime,
         DAEMON_LIVENESS_STATE_DIR: sb.state,
         DAEMON_LIVENESS_UNIT_PATH: sb.unitPath,
@@ -141,4 +143,11 @@ test('a failed start is logged and exits 0 for the next tick', async (t) => {
   const res = await runScript(sb, { STUB_SYSTEMCTL_ACTIVE: '0', STUB_SYSTEMCTL_START_OK: '0' });
   assert.ok(res.systemctlLog.includes('start muse-daemon'), 'must attempt the start');
   assert.match(res.livenessLog, /start FAILED/);
+});
+
+test('liveness holds a revoked or mismatched worker until it is paired again', async t => {
+  const sb = makeSandbox(t);
+  const res = await runScript(sb, { STUB_EXEC_STATUS: '78' });
+  assert.ok(!res.systemctlLog.includes('start muse-daemon'));
+  assert.match(res.livenessLog, /wrong or revoked worker identity/);
 });

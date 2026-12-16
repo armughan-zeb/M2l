@@ -70,7 +70,10 @@ if (oIdx >= 0) {
 }
 `);
   fs.chmodSync(script, 0o755);
-  return script;
+  return {
+    pythonBin: process.execPath,
+    runProcessFn: (binary, args, options) => require('../lib/museBridgeInfer').runProcess(binary, [script, ...args], options)
+  };
 }
 
 function readFakeLog(logPath) {
@@ -204,7 +207,7 @@ test('downloadClipDirect: YouTube full download, merged video+audio, no sections
     const rawStem = path.join(dir, 'shot-1');
     const out = await documentary.downloadClipDirect(
       'https://www.youtube.com/watch?v=dQw4w9WgXcQ', rawStem,
-      { pythonBin: fake, timeoutMs: 30000 },
+      { ...fake, timeoutMs: 30000 },
     );
     assert.ok(out && out.endsWith('.mp4'), 'produces a raw file');
     assert.ok(fs.statSync(out).size >= 16384);
@@ -253,9 +256,11 @@ test('downloadClipDirect: audio-only download is REJECTED at download time (Leon
     // read 0 clips / 128 images with no alarm. The fixture below is
     // one of those real files — do not re-download it.
     const leonidaAudioOnly = path.join(__dirname, '..', 'work', 'r_mxa61kgmc82sx2', 'documentary-project', 'footage-raw', 'shot-3-pass1-0.mp4');
-    assert.ok(fs.existsSync(leonidaAudioOnly), 'Leonida audio-only fixture must exist on this VM');
     const fixtureCopy = path.join(dir, 'leonida-audio-only.mp4');
-    fs.copyFileSync(leonidaAudioOnly, fixtureCopy);
+    if (fs.existsSync(leonidaAudioOnly)) fs.copyFileSync(leonidaAudioOnly, fixtureCopy);
+    else await execFileAsync('ffmpeg', ['-v', 'error', '-f', 'lavfi',
+      '-i', 'sine=frequency=440:duration=8', '-vn', '-c:a', 'libopus', fixtureCopy]);
+    assert.ok(fs.statSync(fixtureCopy).size > 16384);
     const fixtureProbe = await ffprobeJson(fixtureCopy);
     assert.ok(!fixtureProbe.streams.some((s) => s.codec_type === 'video'), 'fixture must have no video stream');
     assert.ok(fixtureProbe.streams.some((s) => s.codec_type === 'audio'), 'fixture must have an audio stream');
@@ -267,7 +272,7 @@ test('downloadClipDirect: audio-only download is REJECTED at download time (Leon
     const rawStem = path.join(dir, 'shot-3');
     const out = await documentary.downloadClipDirect(
       'https://www.youtube.com/watch?v=QdBZY2fkU-0', rawStem,
-      { pythonBin: fake, timeoutMs: 30000 },
+      { ...fake, timeoutMs: 30000 },
     );
     assert.equal(out, null, 'audio-only file is a failed download, not a landed clip');
     assert.ok(!fs.existsSync(`${rawStem}.mp4`), 'the rejected file is deleted, not left behind');
@@ -294,7 +299,7 @@ test('downloadClipDirect: Commons uses best<=720p full download; a 429 stops the
     const fake = writeFakeYtdlp(dir);
     const out = await documentary.downloadClipDirect(
       'https://upload.wikimedia.org/test.webm', path.join(dir, 'commons-1'),
-      { pythonBin: fake, timeoutMs: 30000 },
+      { ...fake, timeoutMs: 30000 },
     );
     assert.ok(out && out.endsWith('.mp4'));
     const args = readFakeLog(logPath)[0];
@@ -317,7 +322,7 @@ test('downloadClipDirect: Commons uses best<=720p full download; a 429 stops the
       await assert.rejects(
         () => documentary.downloadClipDirect(
           'https://www.youtube.com/watch?v=dQw4w9WgXcQ', path.join(dir2, 's'),
-          { pythonBin: fake429, timeoutMs: 30000 },
+          { ...fake429, timeoutMs: 30000 },
         ),
         (err) => err.pdfSourceStopped === 'youtube',
       );
@@ -337,7 +342,7 @@ test('downloadClipDirect: Commons uses best<=720p full download; a 429 stops the
       await assert.rejects(
         () => documentary.downloadClipDirect(
           'https://upload.wikimedia.org/test.webm', path.join(dir3, 's'),
-          { pythonBin: fake403, timeoutMs: 30000 },
+          { ...fake403, timeoutMs: 30000 },
         ),
         (err) => err.pdfSourceStopped === 'wikimedia',
       );

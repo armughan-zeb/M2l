@@ -43,6 +43,9 @@ function applyEarlyWorkerDir(argv = process.argv.slice(2), env = process.env) {
   }
   return resolved;
 }
+const daemonIdentity = require('./lib/daemonIdentity');
+const identityFile = process.env.MUSE_DAEMON_IDENTITY_FILE;
+const pinnedAgentId = daemonIdentity.restore(identityFile);
 applyEarlyWorkerDir();
 
 const config = require('./lib/config');
@@ -680,17 +683,12 @@ async function failCommand(args) {
   console.log(JSON.stringify({ ok: true, jobId: job.jobId, error: log.redact(reason) }, null, 2));
 }
 
-function alive(pid) {
-  try { process.kill(pid, 0); return true; }
-  catch (error) { return error.code === 'EPERM'; }
-}
-
 function acquireLock(file = path.join(config.WORK_ROOT, 'worker.lock')) {
   fs.mkdirSync(path.dirname(file), { recursive: true });
   for (let attempt = 0; attempt < 3; attempt += 1) {
     try {
       const descriptor = fs.openSync(file, 'wx', 0o600);
-      fs.writeFileSync(descriptor, JSON.stringify({ pid: process.pid, hostname: os.hostname(), startedAt: new Date().toISOString() }));
+      fs.writeFileSync(descriptor, JSON.stringify({ pid: process.pid, executorIdentity: require('./lib/processIdentity').identity(process.pid), hostname: os.hostname(), startedAt: new Date().toISOString() }));
       fs.closeSync(descriptor);
       return () => {
         try {
@@ -702,7 +700,7 @@ function acquireLock(file = path.join(config.WORK_ROOT, 'worker.lock')) {
       if (error.code !== 'EEXIST') throw error;
       let holder = null;
       try { holder = JSON.parse(fs.readFileSync(file, 'utf8')); } catch { /* stale or partial */ }
-      if (holder?.pid && holder.hostname === os.hostname() && alive(holder.pid)) {
+      if (holder?.pid && holder.hostname === os.hostname() && require('./lib/processIdentity').alive(holder.pid, holder)) {
         throw new Error(`Another Muse worker is already running on this machine (pid ${holder.pid}).`);
       }
       try { fs.unlinkSync(file); } catch { /* retry */ }
@@ -716,6 +714,10 @@ async function startCommand(args) {
     process.env.MUSE_AUTO_LOOP = '1';
   }
   const { saved, client } = requireClient();
+  if (pinnedAgentId && saved.agentId !== pinnedAgentId) {
+    throw new Error('Worker identity mismatch. Restore the paired configuration before starting.');
+  }
+  let identitySaved = false;
   const { bridgeRoot } = require('./lib/museInference');
   const inboxRoot = path.resolve(bridgeRoot());
   fs.mkdirSync(inboxRoot, { recursive: true });
@@ -758,7 +760,7 @@ async function startCommand(args) {
   // workers, so a watchdog restart while claims are paused only churns
   // — the gate is the blocker, not a wedged poll loop. Tracked here so
   // the watchdog can refuse to restart while paused.
-  let claimsPaused = false;
+  let claimsPaused = true;
   const refreshInboxHealth = createInboxReadiness({
     probe: ({ needsFreshProof }) => probeInbox(process.env, {
       timeoutMs: needsFreshProof && transport ? Math.max(probeTimeoutMs, 60000) : probeTimeoutMs,
@@ -852,7 +854,7 @@ async function startCommand(args) {
       const d = res?.drive || res;
       if (localExisting.clientId && localExisting.source && localExisting.source !== 'cms') {
         if (Array.isArray(d?.channelDefaults)) {
-          driveClient.saveDriveConfig({ channelDefaults: d.channelDefaults });
+          driveClient.saveDriveConfig({ channelDefaults: d.channelDefaults, liveDriveFolderIds: d.liveDriveFolderIds });
         }
         lastDriveCredentialSync = Date.now();
         return;
@@ -866,6 +868,7 @@ async function startCommand(args) {
           rootFolderId: driveClient.extractDriveId(d.rootFolderId || ''),
           rootFolderName: d.rootFolderName || '',
           connectedEmail: d.connectedEmail || '',
+          liveDriveFolderIds: d.liveDriveFolderIds,
           channelDefaults: Array.isArray(d.channelDefaults) ? d.channelDefaults : (localExisting.channelDefaults || [])
         });
         lastDriveCredentialSync = Date.now();
@@ -875,6 +878,8 @@ async function startCommand(args) {
 
   let driveScan = null;
   let driveCandidate = null;
+  let scanOffset = 0;
+  let nextIdleScanAt = 0;
   // Loud Drive fallback (Dec 7, 2026): the last completed scan's
   // one-line summary, so every pass can say WHY there was no
   // candidate instead of returning false silently. Before this fix a
@@ -896,7 +901,9 @@ async function startCommand(args) {
       log.warn(`[DriveFallback] ${lastDriveScanSummary}`);
       return false;
     }
-    const drive = driveClient.createDriveClient(creds);
+    const scanDeadline = AbortSignal.timeout(Math.max(5000, Number(process.env.MUSE_DRIVE_SCAN_MS) || 60000));
+    const signal = AbortSignal.any([abort.signal, scanDeadline]);
+    const drive = driveClient.createDriveClient({ ...creds, signal });
     const channelReports = [];
     // Quota parks (Dec 8, 2026 — autocontinue): titles whose delivery
     // failed on a full Drive are excluded from the pick until their
@@ -906,12 +913,22 @@ async function startCommand(args) {
     const excludeTaskIds = [...autocontinue.readQuotaParks(config.WORK_ROOT, { parkMs: quotaParkMs }).keys()].filter(Boolean);
     const nextCand = await driveQueue.selectNextRootChannelCandidate(drive, rootId, {
       retryUncompleted: true, queuedOnly: true, workerName: saved.agentName || 'Muse Worker',
-      preferTaskIds, preferTitles, excludeTaskIds, onlyPreferred,
+      preferTaskIds, preferTitles, excludeTaskIds, onlyPreferred, signal,
+      channelFolderIds: creds.liveDriveFolderIds, scanOffset, repairSheet: 'receipts',
       onChannelScanned: (report) => { channelReports.push(report); }
     });
+    scanOffset = scanDeadline.aborted ? scanOffset + 3 : 0;
+    // An empty, healthy scan covers Long and Shorts across the whole
+    // fleet. Coalesce the idle timer and CMS/offline polls. Fresh work,
+    // retries and an explicit CMS queue signal bypass the cooldown.
+    if (!onlyPreferred && !preferTaskIds.length && !preferTitles.length) {
+      nextIdleScanAt = !nextCand && !signal.aborted && !channelReports.some(r => r.error)
+        ? Date.now() + 65000 + Math.floor(Math.random() * 10000) : 0;
+    }
     lastDriveScanSummary = driveQueue.formatDriveScanSummary(channelReports, nextCand);
     log.info(`[DriveFallback] ${lastDriveScanSummary}`);
-    return nextCand ? { drive, rootId, creds, nextCand } : null;
+    if (scanDeadline.aborted) log.warn('[DriveFallback] Scan deadline reached, using completed channel reads');
+    return nextCand ? { drive: driveClient.createDriveClient(creds), rootId, creds, nextCand } : null;
   };
 
   // One background Drive scan at most: the in-flight scan's result is
@@ -927,6 +944,7 @@ async function startCommand(args) {
 
   const tryDriveCloudQueuePass = async (reasonLabel, { awaitScan = false, preferTaskIds = [], preferTitles = [], onlyPreferred = false, onlyExistingMaster = false } = {}) => {
     if (args['no-drive-fallback'] === true || stopping || abort.signal.aborted) return false;
+    if (!onlyExistingMaster && (claimsPaused || lastActiveState === false)) return false;
     if (drivePassRunning) {
       log.info(`[DriveFallback] ${reasonLabel}: a Drive pass is already running — skipping this attempt`);
       return false;
@@ -937,11 +955,13 @@ async function startCommand(args) {
     // the preference and wait for it — the stuck divert is the
     // priority path, worth one scan.
     if (preferTaskIds.length > 0 || preferTitles.length > 0 || onlyPreferred) {
+      if (driveScan) await driveScan;
       driveCandidate = null;
       startDriveScan({ preferTaskIds, preferTitles, onlyPreferred });
       awaitScan = true;
     }
     if (!driveCandidate && !driveScan) {
+      if (!once && Date.now() < nextIdleScanAt) return false;
       startDriveScan({ onlyPreferred });
     }
     if ((awaitScan || once) && driveScan) await driveScan;
@@ -949,6 +969,7 @@ async function startCommand(args) {
       log.info(`[DriveFallback] ${reasonLabel}: Drive scan still running — outcome on the next pass`);
       return false;
     }
+    if (drivePassRunning || current || (!onlyExistingMaster && (claimsPaused || lastActiveState === false))) return false;
     if (!driveCandidate || stopping || abort.signal.aborted) {
       if (!driveScan) {
         log.info(`[DriveFallback] ${reasonLabel}: no Drive candidate — ${lastDriveScanSummary || 'no scan has completed yet'}`);
@@ -1159,6 +1180,17 @@ async function startCommand(args) {
         }),
         { isStopping: () => stopping, signal: abort.signal }
       );
+      if (!identitySaved && identityFile) {
+        if (response.agentId && saved.agentId && response.agentId !== saved.agentId) {
+          fatal = new Error('Worker identity mismatch on heartbeat. Check the paired configuration.');
+          abort.abort();
+          return;
+        }
+        try {
+          daemonIdentity.remember(identityFile, config, saved, inboxRoot);
+          identitySaved = true;
+        } catch { log.warn('Unable to persist the daemon identity for VM recovery'); }
+      }
       // The heartbeat landed: acknowledge exactly the outbox events it
       // carried, so they are never re-sent — and a failed heartbeat
       // leaves them queued for the next attempt.
@@ -1284,18 +1316,11 @@ async function startCommand(args) {
     const drivePassIntervalMs = Math.max(30_000, Number(process.env.MUSE_DRIVE_PASS_INTERVAL_MS) || 60 * 1000);
     drivePassTimer = setInterval(() => {
       if (stopping || current || drivePassRunning) return;
-      // Sheet-claim fix (Dec 12, 2026): an undelivered active-job
-      // marker used to disable this pass forever — with the CMS
-      // down, the worker neither delivered the active job nor
-      // claimed sheet work. The marker only gates the pass while
-      // the CMS is reachable (the resume path owns the job then);
-      // offline with nothing actually running, the sheet pass runs.
-      // Mutual exclusion with the main loop is drivePassRunning
-      // (checked there before resume/claim), so one video at a time
-      // still holds.
-      if (config.readActiveJob() && !cmsWasOffline && pollFailures < 1) return;
-      tryDriveCloudQueuePass('Drive timer pass', { awaitScan: true })
-        .catch(error => log.warn('[DriveFallback] timer pass failed: ' + String((error && error.message) || error)));
+      // The timer may warm a scan and wake the poll loop. Only the loop
+      // can claim. Otherwise jobs/next and a timer claim can both succeed.
+      if (claimsPaused || lastActiveState === false || config.readActiveJob()) return;
+      if (!driveScan && !driveCandidate && Date.now() >= nextIdleScanAt && process.env.MUSE_AUTO_DRIVE_QUEUE !== '0') startDriveScan();
+      pollRetryWake?.abort();
     }, drivePassIntervalMs);
     drivePassTimer.unref?.();
   }
@@ -1427,27 +1452,10 @@ async function startCommand(args) {
   const retryOptions = cmsRetryOptions();
   let resumeFailures = 0;
 
-  // Sheet-claim fix (Dec 12, 2026): after repeated deferred/skipped/
-  // failed resumes of the saved job, run one offline sheet pass
-  // before sleeping — the saved job must not starve sheet claiming
-  // while the CMS is unreachable. Bounded by the resume-failure
-  // backoff cadence; tryDriveCloudQueuePass itself refuses to stack.
-  const maybeOfflinePassAfterResumeFailure = async () => {
-    if (once || args['no-drive-fallback'] === true) return false;
-    if (resumeFailures < 2 || current || drivePassRunning) return false;
-    log.info(`[DriveFallback] saved-job resume failed ${resumeFailures}x — trying the offline sheet queue instead of only sleeping`);
-    return tryDriveCloudQueuePass('Saved-job resume blocked (offline sheet queue)', { awaitScan: true })
-      .catch(error => {
-        log.warn('[DriveFallback] offline sheet pass failed: ' + String((error && error.message) || error));
-        return false;
-      });
-  };
-
   while (!stopping) {
     if (fatal) break;
 
-    // One video at a time: while a Drive/sheet pass is executing a
-    // job (timer pass can start one while the CMS is offline), the
+    // One video at a time: while a Drive pass is executing a job, the
     // poll loop neither resumes the saved job nor claims a CMS job.
     if (drivePassRunning) {
       await sleep(pollMs, abort.signal);
@@ -1482,7 +1490,6 @@ async function startCommand(args) {
         resumeFailures += 1;
         const delay = retryDelayMs(resumeFailures - 1, { baseMs: pollMs, maxMs: retryOptions.maxMs });
         log.warn(`Saved-job resume probe failed (attempt ${resumeFailures}, ${error.message}); retrying in ${Math.round(delay / 1000)}s — saved work retained`);
-        await maybeOfflinePassAfterResumeFailure();
         await sleep(delay, abort.signal);
         continue;
       }
@@ -1493,15 +1500,19 @@ async function startCommand(args) {
         resumeFailures += 1;
         const delay = retryDelayMs(resumeFailures - 1, { baseMs: pollMs, maxMs: retryOptions.maxMs });
         log.warn(`Saved-job resume skipped for job ${retry.jobId} (already running under pid ${retry.executorPid}); re-attempting in ${Math.round(delay / 1000)}s — saved work retained`);
-        await maybeOfflinePassAfterResumeFailure();
         await sleep(delay, abort.signal);
         continue;
       }
       if (retry?.deferred) {
         resumeFailures += 1;
+        if (jobRunner.deferUnreadableClaim(retry, resumeFailures)) {
+          log.warn(`Preserved ${retry.jobId} for Sheet recovery after ${resumeFailures} failed reads. Checking other channels.`);
+          current = null;
+          resumeFailures = 0;
+          continue;
+        }
         const delay = retryDelayMs(resumeFailures - 1, { baseMs: pollMs, maxMs: retryOptions.maxMs });
         log.warn(`Saved-job resume deferred for job ${retry.jobId} (${retry.error || 'aborted'}); re-attempting in ${Math.round(delay / 1000)}s — saved work retained`);
-        await maybeOfflinePassAfterResumeFailure();
         await sleep(delay, abort.signal);
         continue;
       }
@@ -1532,7 +1543,7 @@ async function startCommand(args) {
     // so finish and replay completed deliveries even while claimsPaused is true.
     if (!once && args['no-drive-fallback'] !== true && Date.now() - lastFinishedDeliveryAt >= 60_000) {
       lastFinishedDeliveryAt = Date.now();
-      await jobRunner.flushCompletedReceipts(client).catch(() => {});
+      void jobRunner.flushCompletedReceipts(client).catch(() => {});
       const orphans = jobRunner.findOrphanedDriveDeliveries(config.WORK_ROOT);
       let deliveredAny = false;
       for (const orphan of orphans) {
@@ -1572,7 +1583,10 @@ async function startCommand(args) {
       if (deliveredAny) continue;
     }
 
-    if (!await refreshInboxHealth()) {
+    // A fresh pool heartbeat or real answer also grants readiness without
+    // invoking the probe callback. Mirror the actual result in both paths.
+    claimsPaused = !await refreshInboxHealth();
+    if (claimsPaused) {
       if (once) break;
       await sleep(pollMs, abort.signal);
       continue;
@@ -1626,8 +1640,8 @@ async function startCommand(args) {
       cmsWasOffline = true;
       // First failed poll already means CMS unreachable (cmsWasOffline
       // just set): claim from the sheet now, not after a second failure.
-      if (pollFailures >= 1 && cmsWasOffline && args['no-drive-fallback'] !== true) {
-        const ranDrive = await tryDriveCloudQueuePass('CMS offline (Cloud Drive continuation)');
+      if (pollFailures >= 1 && cmsWasOffline && args['no-drive-fallback'] !== true && process.env.MUSE_AUTO_DRIVE_QUEUE !== '0') {
+        const ranDrive = await tryDriveCloudQueuePass('CMS offline (Cloud Drive continuation)', { awaitScan: true });
         if (ranDrive) {
           if (once) break;
           continue;
@@ -1650,6 +1664,7 @@ async function startCommand(args) {
         const dueForDriveScan = Boolean(driveCandidate) || (Date.now() - lastIdleDrivePassAt >= 30_000);
         if (dueForDriveScan) {
           lastIdleDrivePassAt = Date.now();
+          if (claim.driveQueuePending === true) nextIdleScanAt = 0;
           const ranIdleDrive = await tryDriveCloudQueuePass('CMS queue idle (Drive Cloud Queue)', {
             awaitScan: claim.driveQueuePending === true && !driveScan
           });
@@ -1950,7 +1965,7 @@ if (require.main === module) {
   main().catch(error => {
     log.error(error.message);
     if (String(process.env.MUSE_LOG_LEVEL).toLowerCase() === 'debug' && error.stack) console.error(log.redact(error.stack));
-    process.exitCode = 1;
+    process.exitCode = /credential was revoked|Worker identity mismatch|not paired/i.test(error.message) ? 78 : 1;
   });
 }
 

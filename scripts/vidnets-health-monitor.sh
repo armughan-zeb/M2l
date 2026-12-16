@@ -1,22 +1,9 @@
 #!/usr/bin/env bash
 # Host monitor for the Muse worker daemon and Vidnets inbox.
 #
-# The daemon is supervised by systemd (muse-daemon.service). This monitor
-# only OBSERVES — with one narrow exception: after a VM replacement wipes
-# /etc, the unit file is gone, so the daemon never auto-starts on the
-# fresh VM (the unit did not exist at boot). When the self-heal below
-# restores the unit, it also starts the daemon — but only when no daemon
-# process is running and no render is in flight. It never stops or
-# restarts a running daemon, and it never starts one while a render runs.
-# If the daemon is down for any other reason, this script reports ALERT
-# and the parent restarts it with:
-#   systemctl start muse-daemon
-#
-# The retired :5010 Vidnets server is gone (92ab202 deleted vidnets/main.py),
-# so there is no :5010 probe and no VIDNETS_AGENT.sh restart path anymore,
-# and no restart-loop guard: nothing here restarts a running daemon, so
-# nothing can loop. Daemon health is: the systemd unit is active, OR the pid recorded
-# in agent-service.json is alive as `node muse-agent.js start`.
+# systemd supervises the daemon. Restore a wiped unit from the persistent
+# workspace and start only an unexpectedly stopped daemon with no active
+# render, manual stop marker or identity hold. Never restart a live daemon.
 set -uo pipefail
 
 if [ -n "${HATCH_HOOK_RUNTIME:-}" ] && [ -f "$HATCH_HOOK_RUNTIME" ]; then
@@ -27,7 +14,7 @@ fi
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd -P)"
 REPO="${VIDMON_REPO:-$(cd "$SCRIPT_DIR/.." && pwd -P)}"
-RUNTIME="${VIDMON_RUNTIME_ROOT:-${VIDZEO_RUNTIME_ROOT:-$HOME/workspace/vidnets-runtime}}"
+RUNTIME="${VIDMON_RUNTIME_ROOT:-${VIDZEO_RUNTIME_ROOT:-$(dirname "$REPO")/vidnets-runtime}}"
 BRIDGE="${VIDMON_BRIDGE_DIR:-${VIDNETS_AGENT_BRIDGE_DIR:-${VIDZEO_BRIDGE_ROOT:-$RUNTIME/temp/agent-bridge}}}"
 HOOK_DEF="${VIDMON_HOOK_DEF:-${MUSE_INBOX_HOOK_DEFINITION:-$HOME/hooks/definitions/vidnets-inbox-watch.json}}"
 HOOK_STATE_DIR="${VIDMON_HOOK_STATE_DIR:-${MUSE_INBOX_HOOK_STATE_DIR:-$HOME/hooks/state/vidnets-inbox-watch}}"
@@ -80,33 +67,12 @@ any_muse_agent_running() {
 }
 
 daemon_is_running() {
-  # VM replacements wipe /etc: if the unit is gone, restore it from the
-  # persistent copy in the workspace, then reload + enable. A wiped unit
-  # also means the daemon never auto-started on the fresh VM (the unit
-  # did not exist at boot), so — and only then — start it here, when no
-  # daemon process is running and no render is in flight. This is the
-  # monitor's one start path; it never stops or restarts a running
-  # daemon, and it never starts one while a render runs.
-  local unit_restored=0
-  if [ ! -f /etc/systemd/system/muse-daemon.service ] && [ -f "$RUNTIME/secure/muse-daemon.service" ]; then
-    cp "$RUNTIME/secure/muse-daemon.service" /etc/systemd/system/muse-daemon.service 2>/dev/null
-    systemctl daemon-reload 2>/dev/null
-    systemctl enable muse-daemon >/dev/null 2>&1
-    unit_restored=1
-  fi
-  if [ "$unit_restored" = 1 ]; then
-    if any_muse_agent_running; then
-      DAEMON_HEALTH_VIA='muse-agent.js process already running (unit was restored)'
-      return 0
-    fi
-    if live_render_child >/dev/null 2>&1; then
-      report 'NOTE daemon: unit was missing (fresh VM?) — restored it, but a render is still running, so not starting the daemon'
-    elif [ "$DRY_RUN" = 1 ]; then
-      report 'NOTE daemon: unit was missing (fresh VM?) — restored it; dry run, not starting the daemon'
-    elif systemctl start muse-daemon 2>/dev/null; then
-      report 'NOTE daemon: unit was missing (fresh VM?) — restored it and started the daemon'
-    else
-      report 'WARN daemon: unit was missing (fresh VM?) — restored it, but systemctl start failed'
+  # Unit restoration and daemon startup are separate. Both a restored
+  # unit and an ordinary stop pass through the same checks below.
+  if [ "$DRY_RUN" != 1 ] && [ ! -f /etc/systemd/system/muse-daemon.service ] && [ -f "$RUNTIME/secure/muse-daemon.service" ]; then
+    if cp "$RUNTIME/secure/muse-daemon.service" /etc/systemd/system/muse-daemon.service 2>/dev/null; then
+      systemctl daemon-reload 2>/dev/null
+      systemctl enable muse-daemon >/dev/null 2>&1
     fi
   fi
   if command -v systemctl >/dev/null 2>&1 && systemctl is-active --quiet muse-daemon 2>/dev/null; then
@@ -148,6 +114,10 @@ daemon_ok=0
 if daemon_is_running; then
   daemon_ok=1
   report "NOTE daemon: running ($DAEMON_HEALTH_VIA)"
+elif [ -f "$RUNTIME/secure/daemon-stopped-by-user" ]; then
+  report 'NOTE daemon: deliberately stopped, leaving it stopped'
+elif [ "$(systemctl show muse-daemon --property=ExecMainStatus --value 2>/dev/null)" = 78 ]; then
+  mark_problem 'daemon: identity hold, restore the intended pairing before manual startup'
 else
   if ! any_muse_agent_running && ! live_render_child >/dev/null 2>&1 && [ "$DRY_RUN" != 1 ] && command -v systemctl >/dev/null 2>&1 && systemctl start muse-daemon 2>/dev/null; then
     daemon_ok=1
@@ -187,6 +157,7 @@ fi
 # `status` sends the normal worker heartbeat and returns the connection state.
 # Bound it tightly so a slow CMS never blocks the monitor.
 if [ "$daemon_ok" = 1 ] && [[ "$cms_code" =~ ^[23][0-9][0-9]$ ]] && command -v timeout >/dev/null 2>&1 && command -v node >/dev/null 2>&1; then
+  export MUSE_DAEMON_IDENTITY_FILE="${MUSE_DAEMON_IDENTITY_FILE:-$RUNTIME/secure/muse-daemon-identity.json}"
   worker_status="$(cd "$REPO" && timeout 8s node muse-agent.js status 2>/dev/null || true)"
   if [ -n "$worker_status" ]; then
     connected="$(python3 -c 'import json,sys; print("true" if json.load(sys.stdin).get("connected") is True else "false")' <<< "$worker_status" 2>/dev/null || printf 'unknown')"

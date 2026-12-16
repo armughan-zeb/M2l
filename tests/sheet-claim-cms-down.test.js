@@ -255,7 +255,7 @@ test('Drive fetch: transient fetch failed is retried', async () => {
   assert.equal(calls, 2);
 });
 
-test('reconnect: offline drv completion carried by snapshot and receipt flush', async () => {
+test('reconnect: settled drv completion stays out of queued jobs and replays its receipt', async () => {
   const jobId = 'drv_ve108_1';
   const dir = path.join(workRoot, jobId);
   fs.mkdirSync(dir, { recursive: true });
@@ -274,10 +274,7 @@ test('reconnect: offline drv completion carried by snapshot and receipt flush', 
 
   const snapshot = buildQueueSnapshot(workRoot, '');
   const entry = snapshot.jobs.find(j => j.jobId === jobId);
-  assert.ok(entry, 'offline job visible in heartbeat snapshot');
-  assert.equal(entry.stage, 'completed');
-  assert.equal(entry.progress, 100);
-  assert.equal(entry.channel, 'VI Explainers');
+  assert.equal(entry, undefined, 'a settled Drive job must not reappear as queued');
 
   const completed = [];
   const flushed = await jobRunner.flushCompletedReceipts({
@@ -286,4 +283,17 @@ test('reconnect: offline drv completion carried by snapshot and receipt flush', 
   assert.ok(flushed.flushed >= 1);
   assert.ok(completed.some(c => c.id === jobId && c.payload.driveDelivery.taskId === 'VE108'));
   assert.equal(fs.existsSync(path.join(dir, 'drive-delivered.json')), false, 'receipt consumed after replay');
+});
+
+test('three deferred reads preserve the checkpoint and release only the matching Drive marker', () => {
+  const saved = { jobId: 'drv_deferred', payload: { title: 'Train' },
+    driveClaim: { taskId: 'TC123', spreadsheetId: 'temporarily-unavailable' }, executorPid: process.pid };
+  const result = { jobId: saved.jobId, deferred: true, reason: 'sheet-unreadable' };
+  config.writeActiveJob(saved);
+  assert.equal(jobRunner.deferUnreadableClaim(result, 2), false);
+  assert.equal(jobRunner.deferUnreadableClaim({ ...result, jobId: 'another' }, 3), false);
+  assert.equal(jobRunner.deferUnreadableClaim(result, 3), true);
+  assert.equal(config.readActiveJob(), null);
+  const checkpoint = JSON.parse(fs.readFileSync(path.join(workRoot, saved.jobId, 'deferred-drive-claim.json')));
+  assert.deepEqual(checkpoint.saved.driveClaim, saved.driveClaim);
 });

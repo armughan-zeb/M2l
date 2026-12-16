@@ -172,7 +172,9 @@ test('streamed render fails loudly when ffmpeg dies mid-stream', async () => {
   await assert.rejects(() => renderRemotionSectionStreamed({
     projectDir: TMP,
     serveUrl: 'http://localhost:1/bundle',
-    start: 0, end: 2, outputPath: path.join(TMP, 'y.mp4'), ffmpegBin: killer,
+    start: 0, end: 2, outputPath: path.join(TMP, 'y.mp4'), // Windows cannot execute a shebang. Node exits immediately on the
+    // FFmpeg-only arguments, exercising the same broken encoder path.
+    ffmpegBin: process.platform === 'win32' ? process.execPath : killer,
     renderer: stubRenderer(jpeg),
   }), /ffmpeg|stdin is closed/);
 });

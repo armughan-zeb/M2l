@@ -23,12 +23,12 @@
 # VIDZEO_RUNTIME_ROOT.
 set -uo pipefail
 
-RUNTIME="${VIDZEO_RUNTIME_ROOT:-$HOME/workspace/vidnets-runtime}"
+REPO="${VIDZEO_REPO:-$(cd "$(dirname "$0")/.." && pwd -P)}"
+RUNTIME="${VIDZEO_RUNTIME_ROOT:-$(dirname "$REPO")/vidnets-runtime}"
 STATE_DIR="${DAEMON_LIVENESS_STATE_DIR:-$HOME/hooks/state/daemon-liveness}"
 SECURE_UNIT="${DAEMON_LIVENESS_SECURE_UNIT:-$RUNTIME/secure/muse-daemon.service}"
 UNIT_PATH="${DAEMON_LIVENESS_UNIT_PATH:-/etc/systemd/system/muse-daemon.service}"
 STOP_MARKER="$RUNTIME/secure/daemon-stopped-by-user"
-REPO="${VIDZEO_REPO:-$HOME/workspace/M2l}"
 LOG="$STATE_DIR/liveness.log"
 
 mkdir -p "$STATE_DIR" 2>/dev/null || true
@@ -82,6 +82,13 @@ fi
 # Deliberate stop wins: never auto-start.
 if [ -f "$STOP_MARKER" ]; then
   log "daemon dead but stopped deliberately — not starting"
+  exit 0
+fi
+
+# Exit 78 is a configuration hold. Restart manually after pairing the
+# intended worker. Cron must not turn a revoked login into a crash loop.
+if [ "$(systemctl show muse-daemon --property=ExecMainStatus --value 2>/dev/null)" = 78 ]; then
+  log "wrong or revoked worker identity — waiting for explicit pairing"
   exit 0
 fi
 

@@ -1578,7 +1578,7 @@ function pdfIsHardBlockText(text) {
 // is a miss. A 429 stops Commons for the build (PDF discipline).
 async function searchCommonsVideos(query, { signal, timeoutMs, fetchFn } = {}) {
   const fetchImpl = fetchFn || fetch;
-  const api = `https://commons.wikimedia.org/w/api.php?action=query&format=json&generator=search&gsrsearch=${encodeURIComponent(`filetype:video ${query}`)}&gsrnamespace=6&gsrlimit=8&prop=videoinfo&viprop=url%7Csize%7Cmime%7Cderivatives&viurlwidth=1280`;
+  const api = `https://commons.wikimedia.org/w/api.php?action=query&format=json&generator=search&gsrsearch=${encodeURIComponent(`filetype:video ${query}`)}&gsrnamespace=6&gsrlimit=20&prop=videoinfo&viprop=url%7Csize%7Cmime%7Cderivatives&viurlwidth=1280`;
   const startedAt = Date.now();
   let res;
   try {
@@ -1694,7 +1694,7 @@ function pickCommonsVideo(page) {
 // bot-check throws a pdfSourceStopped error so the caller stops
 // that source for the build. rawStem has NO extension: yt-dlp
 // writes <stem>.<ext>.
-async function downloadClipDirect(url, rawStem, { signal, timeoutMs, pythonBin, label = '' } = {}) {
+async function downloadClipDirect(url, rawStem, { signal, timeoutMs, pythonBin, label = '', runProcessFn = runProcess } = {}) {
   const py = pythonBin || await resolvePython();
   const budgets = mediaBudgets();
   const isYoutube = /youtu\.?be/i.test(String(url || ''));
@@ -1735,7 +1735,7 @@ async function downloadClipDirect(url, rawStem, { signal, timeoutMs, pythonBin, 
   args.push('-o', `${rawStem}.%(ext)s`, '--no-check-certificates', url);
   let stderrText = '';
   try {
-    await runProcess(py, args, {
+    await runProcessFn(py, args, {
       timeoutMs: timeoutMs || budgets.ytDownloadTimeoutMs, signal,
       label: `yt-dlp direct clip${label}`,
       onStderrLine: (line) => { stderrText += `${line}\n`; },
@@ -1925,7 +1925,7 @@ function speakerNamedInTitle(title, speaker) {
 }
 function commonsTitleMatchesQuery(title, query) {
   const tokens = (s) => String(s || '').toLowerCase().normalize('NFKD')
-    .replace(/[̀-ͯ]/g, '').split(/[^a-z0-9]+/).filter((w) => w.length >= 4);
+    .replace(/\p{M}/gu, '').split(/[^\p{L}\p{N}]+/u).filter((w) => w.length >= 4);
   const queryTokens = new Set(tokens(query).filter((w) => !GENERIC_CLIP_TOKENS.has(w)));
   if (queryTokens.size === 0) return true;
   const titleTokens = new Set(tokens(title));
@@ -2078,7 +2078,12 @@ async function fetchCommonsClipPdf(query, destPath, rawStem, clipDur, ctx, opts 
       }
       cache.set(cacheKey, videos);
     }
-    const related = videos.filter((v) => isRelatedClipCandidate(v, jobForGate) && commonsTitleMatchesQuery(v.title, query)
+    // Apply the attempt limit to usable candidates. Already consumed clips,
+    // failed URLs and short files must not hide a viable fourth result or
+    // prevent the simplified search from running.
+    const related = videos.filter((v) => !usedMediaUrls.has(v.url) && !ctx.deadMediaUrls?.has(v.url)
+      && !(v.duration > 0 && v.duration < clipDur + (opts.soundbite ? Number(opts.sourceStartSec) || 0 : 0))
+      && isRelatedClipCandidate(v, jobForGate) && commonsTitleMatchesQuery(v.title, query)
       && (!opts.soundbite || speakerNamedInTitle(v.title, opts.speaker)));
     if (related.length !== videos.length) {
       log.info(`[documentary] Commons clip gate for "${q}": ${videos.length - related.length} video(s) rejected as unrelated — moving on`);
@@ -2105,7 +2110,7 @@ async function fetchCommonsClipPdf(query, destPath, rawStem, clipDur, ctx, opts 
       if (retry.timedOut) return null;
     }
   }
-  if (related.length === 0) {
+  if (related.length === 0 && !firstSearch.timedOut) {
     // Third try with the single most distinctive word: Commons video
     // search is literal — "Florida Everglades wetlands" returns
     // nothing, but "Everglades" returns an 6s airboating clip and an
@@ -2131,7 +2136,7 @@ async function fetchCommonsClipPdf(query, destPath, rawStem, clipDur, ctx, opts 
     related.sort((a, b) => Math.abs((Number(a.duration) || 0) - clipDur) - Math.abs((Number(b.duration) || 0) - clipDur));
   }
   if (related.length === 0) return null;
-  for (let k = 0; k < related.slice(0, 3).length; k += 1) {
+  for (let k = 0; k < Math.min(3, related.length); k += 1) {
     const video = related[k];
     // Dead-URL memory: a candidate that failed once in this build
     // is never re-extracted for another shot (TC039: same file,
@@ -2506,7 +2511,7 @@ const PDF_STOPWORDS = new Set(['the', 'a', 'an', 'of', 'in', 'on', 'with', 'and'
 // so the retry spends FRESH Commons candidates instead of repeating
 // the exact query that just missed.
 function simplifyQuery(query) {
-  const words = String(query || '').toLowerCase().split(/[^a-z0-9]+/).filter((w) => w && !PDF_STOPWORDS.has(w));
+  const words = String(query || '').toLowerCase().split(/[^\p{L}\p{N}\p{M}]+/u).filter((w) => w && !PDF_STOPWORDS.has(w));
   // Dedupe (order-preserving): a simplified retry must actually
   // simplify — repeated anchor/subject words wasted the 5-word
   // budget ("gta vi gta vi vice" -> "gta vi vice").

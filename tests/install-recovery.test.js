@@ -55,8 +55,10 @@ function runInstaller(sb, args = [], extraEnv = {}) {
   return new Promise((resolve) => {
     const env = {
       ...process.env,
-      PATH: `${sb.bin}:${process.env.PATH}`,
+      PATH: `${sb.bin}${path.delimiter}${process.env.PATH}`,
       VIDZEO_RUNTIME_ROOT: '',
+      INSTALL_RECOVERY_REPO_ROOT: REPO_ROOT.replaceAll('\\', '/'),
+      TMPDIR: sb.dir.replaceAll('\\', '/'),
       INSTALL_RECOVERY_ROOT: sb.root,
       INSTALL_RECOVERY_RUNTIME: sb.runtime,
       ...extraEnv
@@ -91,8 +93,8 @@ test('installs the unit + secure copy + both cron entries with the right schedul
   assert.equal(fs.readFileSync(p.unit, 'utf8'), REPO_UNIT, 'installed unit must equal the repo copy');
   assert.equal(fs.readFileSync(p.secureUnit, 'utf8'), REPO_UNIT, 'secure copy must equal the repo copy');
   const cron = fs.readFileSync(p.cron, 'utf8');
-  const liveness = path.join(REPO_ROOT, 'scripts', 'daemon-liveness.sh');
-  const monitor = path.join(REPO_ROOT, 'scripts', 'vidnets-health-monitor.sh');
+  const liveness = path.join(REPO_ROOT, 'scripts', 'daemon-liveness.sh').replaceAll('\\', '/');
+  const monitor = path.join(REPO_ROOT, 'scripts', 'vidnets-health-monitor.sh').replaceAll('\\', '/');
   assert.match(cron, new RegExp(`^\\*/2 \\* \\* \\* \\* root ${liveness.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}`, 'm'), 'liveness must run every 2 min');
   assert.match(cron, new RegExp(`^\\*/5 \\* \\* \\* \\* root ${monitor.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}`, 'm'), 'health monitor must run every 5 min');
   assert.ok(!cron.includes('/home/hatch/workspace/M2l/'), 'cron must point at this repo, not the live daemon tree');
@@ -142,7 +144,9 @@ test('dry-run writes to a temp dir and touches nothing real', async (t) => {
   assert.equal(res.code, 0, `dry-run must exit 0: ${res.stderr}`);
   const m = res.stdout.match(/dry-run: writing to (\S+)/);
   assert.ok(m, 'dry-run must print its temp root');
-  const dryRoot = m[1];
+  // Git Bash maps its /tmp prefix to a Windows path. TMPDIR is inside
+  // our sandbox, so resolve the generated basename against that directory.
+  const dryRoot = path.join(sb.dir, path.basename(m[1]));
   t.after(() => fs.rmSync(dryRoot, { recursive: true, force: true }));
   assert.equal(
     fs.readFileSync(path.join(dryRoot, 'etc', 'systemd', 'system', 'muse-daemon.service'), 'utf8'),
