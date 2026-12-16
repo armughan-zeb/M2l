@@ -166,9 +166,8 @@ test('generated clips resume after interruption and render only the job presenta
   await assert.rejects(saasPresenter.render(job, script + ' Changed.', workDir, options), /different narration/);
   const result = await saasPresenter.render(job, script, workDir, options);
   assert.equal(result.meta.demo, false);
-  assert.deepEqual(names.map(n => n.length), [6, 6]);
-  assert.equal(names[1][0], 'chunk-02.mp4');
-  assert.equal(names[1][5], 'chunk-07.mp4');
+  assert.deepEqual(names.map(n => n.length), [3, 3, 1, 1]);
+  assert.deepEqual(names.slice(2).flat(), ['chunk-02.mp4', 'chunk-03.mp4']);
 });
 
 test('partial named clips request only missing roles and reject silent takes', async () => {
@@ -181,7 +180,7 @@ test('partial named clips request only missing roles and reject silent takes', a
     options: {
       inferFn: async request => {
         const { clips } = JSON.parse(request.messages[1].content);
-        assert.deepEqual(clips.map(c => c.name), ['mid.mp4', 'cta.mp4']);
+        assert.ok(clips.length === 1 && ['mid.mp4', 'cta.mp4'].includes(clips[0].name));
         for (const { name } of clips) makeClip(path.join(dir, name));
         return { ok: true };
       },
@@ -255,4 +254,30 @@ test('demo mode is explicit and marked demo in the manifest', async () => {
   assert.ok(fs.existsSync(path.join(workDir, 'saas-presenter-project', 'src', 'Root.tsx')));
   assert.ok(fs.existsSync(path.join(workDir, 'vidnets-saas-ui-kit', 'src', 'index.ts')));
   assert.ok(!fs.existsSync(path.join(workDir, 'saas-presenter-project', 'node_modules')));
+});
+
+test('two concurrent requests stay inside one job, drain on quota error and keep the checkpoint', async () => {
+  const workDir = tmpWorkDir();
+  let active = 0, peak = 0;
+  const options = { inferFn: async request => {
+    assert.equal(request.job_id, 'one-video');
+    peak = Math.max(peak, ++active);
+    await new Promise(resolve => setTimeout(resolve, 25));
+    active--;
+    return { ok: false, error: 'Video budget exhausted' };
+  }};
+  await assert.rejects(saasPresenter.render({ jobId: 'one-video', videoStyle: 'saas' },
+    'Hook. Second. Third. Middle. Fifth. Sixth. Closing.', workDir, options), {code: 'PRESENTER_QUOTA'});
+  assert.equal(peak, 2);
+  assert.equal(active, 0);
+  assert.ok(fs.existsSync(path.join(workDir, 'presenter-clips', 'clip-plan.json')));
+  const drive = require('../lib/driveClient');
+  const rows = ['WAIT_PRESENTER_QUOTA', 'RETRY_UNCOMPLETED'].map(museAction =>
+    ({row: { museAction, attempts: 1 }, classification: {category: 'UNCOMPLETED'}}));
+  assert.deepEqual(drive.orderedSheetCandidates(rows, {retryUncompleted: true}), [rows[1]]);
+});
+
+test('Chrome resolver skips directories and accepts a working executable', () => {
+  const env = { REMOTION_BROWSER_EXECUTABLE: tmpWorkDir(), MUSE_REMOTION_CHROME: process.execPath };
+  assert.equal(saasPresenter.browserExecutablePath(env), fs.realpathSync(process.execPath));
 });

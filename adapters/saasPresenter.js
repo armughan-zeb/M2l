@@ -59,16 +59,32 @@ function saasOptions(job = {}) {
   };
 }
 
-function browserExecutablePath(env = process.env) {
+function browserCandidates(env = process.env) {
   const repoRoot = path.resolve(__dirname, '..');
   const candidates = [
     env.REMOTION_BROWSER_EXECUTABLE,
     env.MUSE_REMOTION_CHROME,
     '/opt/chrome-headless-shell-linux64/chrome-headless-shell',
-    path.join(process.env.HOME || '', 'chrome-headless-shell-linux64', 'chrome-headless-shell'),
+    path.join(env.HOME || process.env.HOME || '', 'chrome-headless-shell-linux64', 'chrome-headless-shell'),
+    '/home/hatch/chrome-headless-shell-linux64/chrome-headless-shell',
+    '/usr/bin/google-chrome-stable', '/usr/bin/google-chrome', '/usr/bin/chromium', '/usr/bin/chromium-browser',
+    path.join(repoRoot, 'node_modules', '.remotion', 'chrome-headless-shell', 'linux64', 'chrome-headless-shell-linux64', 'chrome-headless-shell'),
     path.join(repoRoot, 'node_modules', '.remotion', 'chrome-headless-shell'),
   ].filter(Boolean);
-  return candidates.find((candidate) => fs.existsSync(candidate)) || '';
+  const binaries = new Set();
+  for (const candidate of candidates) {
+    try {
+      const resolved = fs.realpathSync(candidate);
+      if (!fs.statSync(resolved).isFile()) continue;
+      fs.accessSync(resolved, fs.constants.X_OK);
+      binaries.add(resolved);
+    } catch { /* missing, directory or non-executable */ }
+  }
+  return [...binaries];
+}
+
+function browserExecutablePath(env = process.env) {
+  return browserCandidates(env)[0] || '';
 }
 
 function copyProjectTree(source, destination) {
@@ -327,14 +343,13 @@ async function render(job, scriptText, workDir, options = {}) {
   }
 
   const outputPath = path.join(workDir, 'video.mp4');
-  const browserExec = browserExecutablePath(options.env || process.env);
+  const browsers = browserCandidates(options.env || process.env);
   const npxBin = process.platform === 'win32' ? 'npx.cmd' : 'npx';
   const args = [
     'remotion', 'render', 'src/index.ts', composition,
     `--output=${outputPath}`,
     '--codec=h264', '--crf=18', '--concurrency=3', '--timeout=120000', '--overwrite',
   ];
-  if (browserExec) args.push(`--browser-executable=${browserExec}`);
   onProgress(35, `Rendering Vidnets SaaS ${composition} (${orientation.width}x${orientation.height})`);
   let maxFrame = -1;
   const onLine = (line, control) => {
@@ -351,7 +366,7 @@ async function render(job, scriptText, workDir, options = {}) {
   if (typeof options.renderFn === 'function') {
     await options.renderFn({ job, scriptText, workDir, projectDir, composition, orientation, outputPath, demo });
   } else {
-    await runFn(commandLine(npxBin, args), {
+    const launch = browser => runFn(commandLine(npxBin, browser ? [...args, `--browser-executable=${browser}`] : args), {
       cwd: projectDir,
       signal: options.signal,
       timeoutMs: null,
@@ -361,6 +376,14 @@ async function render(job, scriptText, workDir, options = {}) {
       onStderrLine: onLine,
       onSpawn: (spawn) => registerStageProcess(job.jobId, 'render', spawn),
     });
+    try {
+      await launch(browsers[0]);
+    } catch (error) {
+      if (options.signal?.aborted || maxFrame > 0 || !/failed to launch|spawn .*EACCES|failed to start.*browser/i.test(error.message)) throw error;
+      if (!browsers[1]) throw new Error('SaaS browser launch failed. Check Chrome executable and runtime libraries. Presenter clips retained.', { cause: error });
+      onProgress(35, 'Chrome launch failed. Trying another installed browser with the same clips');
+      await launch(browsers[1]);
+    }
   }
   if (!fs.existsSync(outputPath) || fs.statSync(outputPath).size === 0) {
     throw new Error(`Vidnets SaaS render finished without producing ${outputPath}.`);

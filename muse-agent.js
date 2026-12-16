@@ -700,6 +700,11 @@ function acquireLock(file = path.join(config.WORK_ROOT, 'worker.lock')) {
       if (error.code !== 'EEXIST') throw error;
       let holder = null;
       try { holder = JSON.parse(fs.readFileSync(file, 'utf8')); } catch { /* stale or partial */ }
+      if (!holder?.pid) {
+        // Another process may still be writing its freshly created lock.
+        try { if (Date.now() - fs.statSync(file).mtimeMs < 10000) throw Object.assign(new Error('Muse worker lock is being initialized.'), { code: 'EBUSY' }); }
+        catch (e) { if (e.code !== 'ENOENT') throw e; }
+      }
       if (holder?.pid && holder.hostname === os.hostname() && require('./lib/processIdentity').alive(holder.pid, holder)) {
         throw new Error(`Another Muse worker is already running on this machine (pid ${holder.pid}).`);
       }
@@ -1879,6 +1884,16 @@ async function driveStatusCommand(args) {
 }
 
 async function driveQueueCommand(args) {
+  if (args['dry-pick'] === true) return driveQueuePass(args);
+  const release = acquireLock();
+  try {
+    const active = config.readActiveJob();
+    if (active?.jobId) throw new Error('Resume the existing video before starting another Drive queue pass.');
+    return await driveQueuePass(args);
+  } finally { release(); }
+}
+
+async function driveQueuePass(args) {
   let cmsClient = null;
   try { ({ client: cmsClient } = requireClient()); } catch {}
   const creds = await driveClient.resolveDriveCredentials({ cmsClient });

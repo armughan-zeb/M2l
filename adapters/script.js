@@ -140,6 +140,7 @@ function buildScriptMessages(job) {
     ? [
         'Write a Vidnets SaaS presenter script (skills/vidnets-saas/SKILL.md).',
         'IMPORTANT: a fresh 85-140 word English script, sentence by sentence, hook in the first sentence, one clear Vidnets Studio feature story, closing call to action.',
+        'Aim for six short spoken beats of 16 to 21 words each, with complete sentences and one clear point per take.',
         'Rules:',
         '1. Never invent metrics, prices, or claims about Vidnets Studio; use only numbers given in the brief.',
         '2. The presenter clips carry the only voice — plain spoken sentences ONLY, no headings, no markdown, no stage directions.',
