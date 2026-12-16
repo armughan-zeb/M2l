@@ -159,3 +159,21 @@ test('Commons uses a fourth relevant result after consumed, broken and short cli
   });
   assert.deepEqual(requests, ['fresh']);
 });
+
+test('CSV updates keep the existing Shorts filename and native writes never clear the queue', async () => {
+  const calls = [];
+  const drive = client.createDriveClient({ accessToken: 'fixture', fetchImpl: async (url, opts) => {
+    calls.push([url, opts]);
+    if (url.includes('sheets.googleapis.com')) return Response.json({ error: { status: 'SERVICE_DISABLED' } }, { status: 403 });
+    return Response.json({ id: 'sheet' });
+  } });
+  const rows = [client.TITLE_SHEET_HEADERS, ['TCS001', 'Snow', 'ASSIGNED']];
+  const result = await drive.writeSpreadsheetValues({ spreadsheetId: 'sheet', rows });
+  assert.equal(result.source, 'drive_csv');
+  assert.equal(calls.length, 2);
+  assert.equal(calls[0][1].method, 'PUT');
+  assert.ok(!calls[0][0].includes(':clear'));
+  assert.equal(calls[1][1].method, 'PATCH');
+  assert.doesNotMatch(calls[1][1].body, /"name"\s*:/);
+  assert.match(calls[1][1].body, /TCS001/);
+});
