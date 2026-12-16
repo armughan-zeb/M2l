@@ -312,10 +312,43 @@ async function makeFixtureMp4(dir) {
   return out;
 }
 
+function mockDriveForChannel(channelName = 'Test Channel') {
+  const rootId = 'root_ckpt';
+  const chId = 'ch_ckpt_1';
+  const vidId = 'vid_ckpt_1';
+  const uploaded = [];
+  const entries = [
+    { id: rootId, name: 'Channels', mimeType: 'application/vnd.google-apps.folder', parents: [] },
+    { id: chId, name: channelName, mimeType: 'application/vnd.google-apps.folder', parents: [rootId], webViewLink: `https://drive.google.com/drive/folders/${chId}` },
+    { id: vidId, name: 'Videos', mimeType: 'application/vnd.google-apps.folder', parents: [chId], webViewLink: `https://drive.google.com/drive/folders/${vidId}` }
+  ];
+  return {
+    rootFolderId: rootId,
+    uploaded,
+    async getFile(id) { return entries.find(e => e.id === id) || null; },
+    async findByQuery({ parentId = '', name = '', mimeType = '' } = {}) {
+      return entries.filter(e =>
+        !e.trashed &&
+        (!parentId || (e.parents || []).includes(parentId)) &&
+        (!name || e.name === name) &&
+        (!mimeType || e.mimeType === mimeType)
+      );
+    },
+    async uploadFileResumable({ parentId, name, filePath }) {
+      const size = fs.statSync(filePath).size;
+      const rec = { id: `drv_ckpt_${uploaded.length + 1}`, name, parents: [parentId], size: String(size), webViewLink: `https://drive.google.com/file/d/drv_ckpt_${uploaded.length + 1}/view` };
+      uploaded.push(rec);
+      return rec;
+    }
+  };
+}
+
 function recordingClient() {
   const calls = { progress: [], uploads: [], completes: [], fails: [] };
+  const driveOverride = mockDriveForChannel('Test Channel');
   return {
     calls,
+    driveOverride,
     async progress(jobId, stage, progress, detail, advancing, extra) {
       calls.progress.push({ jobId, stage, progress, detail, advancing, logs: extra?.logs || null });
       return { ok: true };

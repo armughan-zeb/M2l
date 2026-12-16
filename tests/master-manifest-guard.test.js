@@ -44,10 +44,43 @@ function makeJob(overrides = {}) {
   };
 }
 
+function mockDriveForChannel(channelName = 'Documentary Channel') {
+  const rootId = 'root_guard';
+  const chId = 'ch_guard_1';
+  const vidId = 'vid_guard_1';
+  const uploaded = [];
+  const entries = [
+    { id: rootId, name: 'Channels', mimeType: 'application/vnd.google-apps.folder', parents: [] },
+    { id: chId, name: channelName, mimeType: 'application/vnd.google-apps.folder', parents: [rootId], webViewLink: `https://drive.google.com/drive/folders/${chId}` },
+    { id: vidId, name: 'Videos', mimeType: 'application/vnd.google-apps.folder', parents: [chId], webViewLink: `https://drive.google.com/drive/folders/${vidId}` }
+  ];
+  return {
+    rootFolderId: rootId,
+    uploaded,
+    async getFile(id) { return entries.find(e => e.id === id) || null; },
+    async findByQuery({ parentId = '', name = '', mimeType = '' } = {}) {
+      return entries.filter(e =>
+        !e.trashed &&
+        (!parentId || (e.parents || []).includes(parentId)) &&
+        (!name || e.name === name) &&
+        (!mimeType || e.mimeType === mimeType)
+      );
+    },
+    async uploadFileResumable({ parentId, name, filePath }) {
+      const size = fs.statSync(filePath).size;
+      const rec = { id: `drv_guard_${uploaded.length + 1}`, name, parents: [parentId], size: String(size), webViewLink: `https://drive.google.com/file/d/drv_guard_${uploaded.length + 1}/view` };
+      uploaded.push(rec);
+      return rec;
+    }
+  };
+}
+
 function stubClient() {
   const calls = { progress: [], upload: [], complete: [], fail: [] };
+  const driveOverride = mockDriveForChannel('Documentary Channel');
   return {
     calls,
+    driveOverride,
     async progress(jobId, stage, progress, detail) {
       calls.progress.push({ jobId, stage, progress, detail });
     },
@@ -139,7 +172,10 @@ test('deliverSaved refuses a documentary master stamped for a different job and 
     });
     const res = await jobRunner.deliverSaved({ client, job, attempt: 1, scriptFile, videoFile: video, skipThumbnail: true });
     assert.equal(res.ok, true);
+    assert.equal(res.destination, 'google_drive');
+    assert.equal(client.calls.upload.length, 0);
     assert.equal(client.calls.complete.length, 1);
+    assert.equal(client.calls.complete[0].body.driveDelivery?.ok, true);
     assert.equal(client.calls.complete[0].body.meta.productionEngine, 'documentary');
   } finally {
     restore();

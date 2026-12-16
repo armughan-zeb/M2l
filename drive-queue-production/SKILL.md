@@ -149,7 +149,7 @@ When the operator returns to CMS (`Production -> Muse production -> Saved in Dri
 
 ## 8. Exact Commands on the Muse VM (`lib/driveClient.js` & `lib/driveQueue.js`)
 
-When `saveToDrive: true` or `deliveryDestination: "google_drive"` is set on a CMS job, `muse-agent.js start` and `muse-agent.js deliver --save-to-drive` **never** upload the raw `.mp4` back to CMS: they stream the ORIGINAL master as-is directly to the channel's Drive `Videos/` folder (never shrunk, transcoded, or re-encoded — at any size), update `Titles & Production Queue` to `COMPLETED`, and send only the verified `driveDelivery` receipt to CMS.
+Every Muse job requires **mandatory Google Drive delivery**: `muse-agent.js start` and `muse-agent.js deliver` **never** upload completed `.mp4` masters back to CMS — they stream the ORIGINAL master as-is directly to the channel's Drive `Videos/` folder (never shrunk, transcoded, or re-encoded — at any size), update `Titles & Production Queue` to `COMPLETED`, and send only the verified `driveDelivery` receipt + metadata to CMS. Idle Drive Cloud Queue stays active across restarts by default unless `--no-drive-fallback` is explicitly set.
 
 ```bash
 # Connect Drive credentials once on the Muse VM (either copy from paired CMS OR pass a shared collaborator account)

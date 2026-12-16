@@ -109,10 +109,43 @@ function archiveWorkDir(jobId, state) {
   return archive;
 }
 
+function mockDriveForChannel(channelName = 'Train Crew') {
+  const rootId = 'root_reuse';
+  const chId = 'ch_reuse_1';
+  const vidId = 'vid_reuse_1';
+  const uploaded = [];
+  const entries = [
+    { id: rootId, name: 'Channels', mimeType: 'application/vnd.google-apps.folder', parents: [] },
+    { id: chId, name: channelName, mimeType: 'application/vnd.google-apps.folder', parents: [rootId], webViewLink: `https://drive.google.com/drive/folders/${chId}` },
+    { id: vidId, name: 'Videos', mimeType: 'application/vnd.google-apps.folder', parents: [chId], webViewLink: `https://drive.google.com/drive/folders/${vidId}` }
+  ];
+  return {
+    rootFolderId: rootId,
+    uploaded,
+    async getFile(id) { return entries.find(e => e.id === id) || null; },
+    async findByQuery({ parentId = '', name = '', mimeType = '' } = {}) {
+      return entries.filter(e =>
+        !e.trashed &&
+        (!parentId || (e.parents || []).includes(parentId)) &&
+        (!name || e.name === name) &&
+        (!mimeType || e.mimeType === mimeType)
+      );
+    },
+    async uploadFileResumable({ parentId, name, filePath }) {
+      const size = fs.statSync(filePath).size;
+      const rec = { id: `drv_reuse_${uploaded.length + 1}`, name, parents: [parentId], size: String(size), webViewLink: `https://drive.google.com/file/d/drv_reuse_${uploaded.length + 1}/view` };
+      uploaded.push(rec);
+      return rec;
+    }
+  };
+}
+
 function stubClient() {
   const calls = { progress: [], upload: [], complete: [], fail: [] };
+  const driveOverride = mockDriveForChannel('Train Crew');
   return {
     calls,
+    driveOverride,
     async progress(jobId, stage, progress, detail, advancing, extra) {
       calls.progress.push({ jobId, stage, progress, detail, advancing, logs: extra?.logs });
     },
@@ -280,14 +313,15 @@ test('resolveClaim delivers an archived finished master without starting script/
     const result = await jobRunner.resolveClaim({ client, job, attempt: 2, signal: undefined, onBusy: () => {} });
     assert.equal(result.decision, 'deliver');
     assert.equal(result.ok, true);
+    assert.equal(result.destination, 'google_drive');
     assert.equal(client.calls.complete.length, 1, 'the job must be marked complete on the CMS');
     assert.equal(client.calls.complete[0].jobId, job.jobId);
     assert.equal(client.calls.complete[0].body.wordCount, 200);
-    const videoUpload = client.calls.upload.find(call => call.kind === 'video');
-    assert.ok(videoUpload, 'the master must be uploaded');
-    assert.equal(videoUpload.filePath, path.join(workRoot, job.jobId, 'video.mp4'), 'the archived master is staged into the work dir and uploaded');
+    assert.equal(client.calls.complete[0].body.driveDelivery?.ok, true, 'Drive delivery receipt sent to CMS');
+    assert.equal(client.calls.upload.length, 0, 'raw CMS video upload must never run');
+    assert.equal(client.driveOverride.uploaded.length, 1, 'master uploaded directly to Google Drive');
     assert.equal(Boolean(client.calls.upload.find(call => call.kind === 'thumbnail')),
-      !jobRunner.thumbnailsSkipped(), 'respect the worker thumbnail configuration when resuming');
+      !jobRunner.thumbnailsSkipped() && result.destination !== 'google_drive', 'thumbnail is deferred for Drive delivery');
     assert.ok(
       client.calls.progress.some(call => call.detail.includes('Delivering the existing master')),
       'the CMS must be told an existing master is being delivered'

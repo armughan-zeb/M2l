@@ -137,10 +137,43 @@ function writeStubRender(dir, { fixture, jobId, slowMs = 0 }) {
 // A stub CMS client whose progress endpoint can be down for a while and
 // then recover. While down it throws a transient 530; while up it
 // records every delivered progress call in order.
+function mockDriveForChannel(channelName = 'Test Channel') {
+  const rootId = 'root_outbox';
+  const chId = 'ch_outbox_1';
+  const vidId = 'vid_outbox_1';
+  const uploaded = [];
+  const entries = [
+    { id: rootId, name: 'Channels', mimeType: 'application/vnd.google-apps.folder', parents: [] },
+    { id: chId, name: channelName, mimeType: 'application/vnd.google-apps.folder', parents: [rootId], webViewLink: `https://drive.google.com/drive/folders/${chId}` },
+    { id: vidId, name: 'Videos', mimeType: 'application/vnd.google-apps.folder', parents: [chId], webViewLink: `https://drive.google.com/drive/folders/${vidId}` }
+  ];
+  return {
+    rootFolderId: rootId,
+    uploaded,
+    async getFile(id) { return entries.find(e => e.id === id) || null; },
+    async findByQuery({ parentId = '', name = '', mimeType = '' } = {}) {
+      return entries.filter(e =>
+        !e.trashed &&
+        (!parentId || (e.parents || []).includes(parentId)) &&
+        (!name || e.name === name) &&
+        (!mimeType || e.mimeType === mimeType)
+      );
+    },
+    async uploadFileResumable({ parentId, name, filePath }) {
+      const size = fs.statSync(filePath).size;
+      const rec = { id: `drv_outbox_${uploaded.length + 1}`, name, parents: [parentId], size: String(size), webViewLink: `https://drive.google.com/file/d/drv_outbox_${uploaded.length + 1}/view` };
+      uploaded.push(rec);
+      return rec;
+    }
+  };
+}
+
 function flappingClient({ down = true } = {}) {
   const state = { down, progressCalls: [], uploads: [], completes: [], fails: [] };
+  const driveOverride = mockDriveForChannel('Test Channel');
   return {
     state,
+    driveOverride,
     setDown(value) { state.down = value; },
     async progress(jobId, stage, progress, detail, advancing, extra) {
       if (state.down) throw cmsError(530);
@@ -247,6 +280,9 @@ test('e2e: a whole run during a CMS outage queues every stage and replays it in 
     assert.equal(client.state.fails.length, 0);
     assert.deepEqual(client.state.progressCalls, [], 'no progress call landed while the CMS was down');
 
+    // Wait briefly for the fire-and-forget Drive pre-upload progress retry to settle into the outbox.
+    await new Promise(resolve => setTimeout(resolve, 150));
+
     // Every stage the run went through is in the outbox, in order —
     // nothing was silently dropped.
     const queued = jobRunner.readProgressOutbox(jobDir);
@@ -256,9 +292,8 @@ test('e2e: a whole run during a CMS outage queues every stage and replays it in 
       ['video', 2, 'Starting the 1080p render'],
       ['video', 96, 'Checking duration'],
       ['video', 100, 'Master validated locally'],
-      ['thumbnail', 100, 'Thumbnail skipped'],
-      ['video', 99, 'Uploading the master'],
-      ['video', 100, 'Delivered to the CMS']
+      ['thumbnail', 100, 'Thumbnail deferred'],
+      ['video', 100, 'Saved directly to Google Drive']
     ];
     let searchFrom = 0;
     for (const [stage, progress, detailStart] of milestones) {
@@ -417,6 +452,9 @@ test('daemon: a failed heartbeat at startup never kills the daemon', { timeout: 
       // (fake execFn, no network).
       MUSE_AUTO_UPDATE: '0'
     };
+    for (const k of ['OPENROUTER_API_KEY', 'VIDZEO_OPENROUTER_API_KEY', 'SCRIPTIT_API_KEY', 'SCRIPTIT_OPENROUTER_API_KEY']) {
+      delete env[k];
+    }
     const child = spawn(process.execPath, [path.join(__dirname, '..', 'muse-agent.js'), 'start', '--once'], {
       env, stdio: ['ignore', 'pipe', 'pipe']
     });
@@ -476,16 +514,16 @@ test('e2e: every stage of a job emits at least one progress report', { skip: !RU
     assert.ok(calls.some(call => call.stage === 'video' && call.detail.includes('Rendering scenes')), 'render phase reports');
     assert.ok(seen('video', 96, 'Checking duration'), 'validation reports');
     assert.ok(seen('video', 100, 'Master validated locally'), 'validation completion reports');
-    // Thumbnail stage (skipped by this worker).
-    assert.ok(seen('thumbnail', 100, 'Thumbnail skipped'), 'thumbnail stage reports even when skipped');
+    // Thumbnail stage (deferred for mandatory Google Drive delivery).
+    assert.ok(seen('thumbnail', 100, 'Thumbnail deferred'), 'thumbnail stage reports when deferred to Drive upload');
     // Delivery stage.
-    assert.ok(seen('video', 99, 'Uploading the master'), 'upload reports');
-    assert.ok(seen('video', 100, 'Delivered to the CMS'), 'delivery completion reports');
+    assert.ok(seen('video', 99, 'Uploading ORIGINAL master to Google Drive'), 'upload reports');
+    assert.ok(seen('video', 100, 'Saved directly to Google Drive'), 'delivery completion reports');
     // The live checkpoint ends at the delivery, not at the upload.
     const saved = jobRunner.readProgressCheckpoint(jobDir);
     assert.equal(saved.stage, 'video');
     assert.equal(saved.progress, 100);
-    assert.equal(saved.detail, 'Delivered to the CMS');
+    assert.match(saved.detail, /^Saved directly to Google Drive/);
     assert.deepEqual(jobRunner.readProgressOutbox(jobDir), [], 'nothing queued when the CMS is up');
     assert.equal(config.readActiveJob(), null, 'active marker cleared after delivery');
   } finally {

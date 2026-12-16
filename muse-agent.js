@@ -580,16 +580,13 @@ async function claimCommand(args) {
   // work exists the daemon re-attaches to it. Only a job with no local
   // work gets the script/render/deliver steps.
   let instructions;
-  const saveToDrive = summary.saveToDrive === true || summary.deliveryDestination === 'google_drive';
+  const saveToDrive = true;
   if (decision.decision === 'deliver' && existing) {
     const master = existing.masterPath || videoPath;
-    const deliverParts = [`node muse-agent.js deliver --job ${job.jobId}`, `--script ${path.join(existing.directory, 'script.txt')}`, `--video ${master}`];
-    if (jobRunner.thumbnailsSkipped() || saveToDrive) deliverParts.push('--skip-thumbnail');
-    else if (existing.thumbnailPath) deliverParts.push(`--thumbnail ${existing.thumbnailPath}`);
-    if (saveToDrive) deliverParts.push('--save-to-drive');
+    const deliverParts = [`node muse-agent.js deliver --job ${job.jobId}`, `--script ${path.join(existing.directory, 'script.txt')}`, `--video ${master}`, '--skip-thumbnail', '--save-to-drive'];
     instructions = [
       `EXISTING WORK FOUND (${decision.reason}). Do NOT regenerate the script or re-render the video.`,
-      ...(saveToDrive ? [`DESTINATION = GOOGLE DRIVE: delivers directly to "${summary.drive?.videosFolderId || 'Videos'}" as "${summary.outputLocations?.driveFileName || 'video.mp4'}" and updates "${summary.drive?.titlesSheetName || 'Titles & Production Queue'}".`] : []),
+      `DESTINATION = GOOGLE DRIVE (MANDATORY): delivers directly to "${summary.drive?.videosFolderId || 'Videos'}" as "${summary.outputLocations?.driveFileName || 'video.mp4'}" and updates "${summary.drive?.titlesSheetName || 'Titles & Production Queue'}". Never upload the raw video to CMS.`,
       `DELIVER: ${deliverParts.join(' ')}`
     ];
   } else if (decision.decision === 'resume') {
@@ -608,21 +605,10 @@ async function claimCommand(args) {
     const steps = [
       `1. STYLE (${style.label}): ${skillGuide}`,
       `2. SCRIPT: Write complete narration to scriptPath (${scriptPath}). Target: ~${summary.targetWordCount} words (minimum ${summary.minimumWords} words for ${summary.targetDurationMinutes}min).`,
-      `3. VIDEO: Render a ${videoMode.mode} master (${videoMode.width}x${videoMode.height}, ${videoMode.aspect}) with audio to videoPath (${videoPath}). CMS mode field: orientation/mode/format/aspect = long|landscape|16:9 or shorts|portrait|9:16 (default long).`
+      `3. VIDEO: Render a ${videoMode.mode} master (${videoMode.width}x${videoMode.height}, ${videoMode.aspect}) with audio to videoPath (${videoPath}). CMS mode field: orientation/mode/format/aspect = long|landscape|16:9 or shorts|portrait|9:16 (default long).`,
+      `4. DRIVE DESTINATION (MANDATORY): Target channel folder "${summary.drive?.channelFolderId || summary.channel}", Videos folder "${summary.drive?.videosFolderId || 'Videos'}", filename "${summary.outputLocations?.driveFileName || 'video.mp4'}".`,
+      `5. DELIVER TO DRIVE: Once script and video exist, run: node muse-agent.js deliver --job ${job.jobId} --skip-thumbnail --save-to-drive (uploads directly to Google Drive, updates Sheet COMPLETED, sends receipt to CMS without raw CMS upload).`
     ];
-    if (saveToDrive) {
-      steps.push(
-        `4. DRIVE DESTINATION: Target channel folder "${summary.drive?.channelFolderId || summary.channel}", Videos folder "${summary.drive?.videosFolderId || 'Videos'}", filename "${summary.outputLocations?.driveFileName || 'video.mp4'}".`,
-        `5. DELIVER TO DRIVE: Once script and video exist, run: node muse-agent.js deliver --job ${job.jobId} --skip-thumbnail --save-to-drive (uploads directly to Google Drive, updates Sheet COMPLETED, sends receipt to CMS without raw CMS upload).`
-      );
-    } else if (jobRunner.thumbnailsSkipped()) {
-      steps.push('4. DELIVER: Once script and video exist, run: node muse-agent.js deliver --job ' + job.jobId + ' --skip-thumbnail');
-    } else {
-      steps.push(
-        `4. THUMBNAIL: Create a 16:9 thumbnail to thumbnailPath (${thumbnailPath}).`,
-        `5. DELIVER: Once all files exist in workDir, run: node muse-agent.js deliver --job ${job.jobId}`
-      );
-    }
     instructions = steps;
   }
 
@@ -656,12 +642,12 @@ async function deliverCommand(args) {
     videoFile: args.video ? String(args.video) : '',
     thumbnailFile: args.thumbnail ? String(args.thumbnail) : '',
     skipThumbnail: args['skip-thumbnail'] === true,
-    saveToDrive: args['save-to-drive'] === true
+    saveToDrive: true
   });
   console.log(JSON.stringify({
     ok: result.ok === true,
     jobId: job.jobId,
-    destination: result.destination || (jobRunner.resolveDeliveryTarget(job, args['save-to-drive'] === true)),
+    destination: result.destination || (jobRunner.resolveDeliveryTarget(job, true)),
     driveDelivery: result.driveDelivery || null,
     scriptWords: result.scriptWords,
     abandoned: result.abandoned || false,
@@ -840,6 +826,7 @@ async function startCommand(args) {
   let pollFailures = 0;
   let lastStuckDivertAt = 0;
   let lastIdleDrivePassAt = 0;
+  let lastFinishedDeliveryAt = 0;
   // Expedited CMS re-probe while offline (Dec 3, 2026): one timer only,
   // so a recovered CMS is noticed within seconds, not on the next 20s
   // heartbeat tick.
@@ -894,7 +881,7 @@ async function startCommand(args) {
   // 3-hour CMS outage ran ~70 fallback attempts with zero log lines.
   let lastDriveScanSummary = '';
   let drivePassRunning = false;
-  const discoverDriveCandidate = async ({ preferTaskIds = [], preferTitles = [] } = {}) => {
+  const discoverDriveCandidate = async ({ preferTaskIds = [], preferTitles = [], onlyPreferred = false } = {}) => {
     let savedDrive = driveClient.loadSavedDriveConfig();
     if (!savedDrive.clientId || !savedDrive.refreshToken) {
       await syncDriveCredentialsFromCms({ force: true }).catch(() => {});
@@ -919,7 +906,7 @@ async function startCommand(args) {
     const excludeTaskIds = [...autocontinue.readQuotaParks(config.WORK_ROOT, { parkMs: quotaParkMs }).keys()].filter(Boolean);
     const nextCand = await driveQueue.selectNextRootChannelCandidate(drive, rootId, {
       retryUncompleted: true, queuedOnly: true, workerName: saved.agentName || 'Muse Worker',
-      preferTaskIds, preferTitles, excludeTaskIds,
+      preferTaskIds, preferTitles, excludeTaskIds, onlyPreferred,
       onChannelScanned: (report) => { channelReports.push(report); }
     });
     lastDriveScanSummary = driveQueue.formatDriveScanSummary(channelReports, nextCand);
@@ -938,7 +925,7 @@ async function startCommand(args) {
     return driveScan;
   };
 
-  const tryDriveCloudQueuePass = async (reasonLabel, { awaitScan = false, preferTaskIds = [], preferTitles = [] } = {}) => {
+  const tryDriveCloudQueuePass = async (reasonLabel, { awaitScan = false, preferTaskIds = [], preferTitles = [], onlyPreferred = false, onlyExistingMaster = false } = {}) => {
     if (args['no-drive-fallback'] === true || stopping || abort.signal.aborted) return false;
     if (drivePassRunning) {
       log.info(`[DriveFallback] ${reasonLabel}: a Drive pass is already running — skipping this attempt`);
@@ -949,13 +936,13 @@ async function startCommand(args) {
     // before the stuck work was found. Force a fresh scan carrying
     // the preference and wait for it — the stuck divert is the
     // priority path, worth one scan.
-    if (preferTaskIds.length > 0 || preferTitles.length > 0) {
+    if (preferTaskIds.length > 0 || preferTitles.length > 0 || onlyPreferred) {
       driveCandidate = null;
-      startDriveScan({ preferTaskIds, preferTitles });
+      startDriveScan({ preferTaskIds, preferTitles, onlyPreferred });
       awaitScan = true;
     }
     if (!driveCandidate && !driveScan) {
-      startDriveScan();
+      startDriveScan({ onlyPreferred });
     }
     if ((awaitScan || once) && driveScan) await driveScan;
     else if (driveScan) {
@@ -1010,6 +997,8 @@ async function startCommand(args) {
         retryUncompleted: true,
         preferTaskIds: candidateTaskIds,
         preferTitles,
+        onlyPreferred,
+        onlyExistingMaster,
         workerName: saved.agentName || 'Muse Worker',
         onProgress: (job, detail) => {
           current = { jobId: job.jobId, stage: 'Drive', progress: Number(detail.match(/(\d{1,3})%/)?.[1]) || 0, detail };
@@ -1538,6 +1527,51 @@ async function startCommand(args) {
       }
     }
 
+    // Finished-master Drive delivery recovery (TC006 / TC028 / VE011):
+    // uploading an already-rendered video.mp4 requires zero Muse inference,
+    // so finish and replay completed deliveries even while claimsPaused is true.
+    if (!once && args['no-drive-fallback'] !== true && Date.now() - lastFinishedDeliveryAt >= 60_000) {
+      lastFinishedDeliveryAt = Date.now();
+      await jobRunner.flushCompletedReceipts(client).catch(() => {});
+      const orphans = jobRunner.findOrphanedDriveDeliveries(config.WORK_ROOT);
+      let deliveredAny = false;
+      for (const orphan of orphans) {
+        if (stopping || abort.signal.aborted) break;
+        if (!String(orphan.jobId || '').startsWith('drv_') && orphan.hasJobPayload) {
+          log.info(`[DeliveryRecovery] Delivering finished master ${orphan.jobId}${orphan.taskId ? ` (${orphan.taskId})` : ''} "${orphan.title || ''}" directly to Google Drive`);
+          try {
+            current = { jobId: orphan.jobId, stage: 'Drive', progress: 99, detail: 'Delivering finished master to Google Drive' };
+            const res = await jobRunner.deliverParkedMaster({ client, jobId: orphan.jobId, signal: abort.signal });
+            if (res?.ok) deliveredAny = true;
+          } catch (err) {
+            if (err?.status === 401) {
+              fatal = new Error('This worker credential was revoked. Run "node muse-agent.js pair".');
+              abort.abort();
+              break;
+            }
+            log.warn(`[DeliveryRecovery] Delivery recovery failed for ${orphan.jobId}: ${err.message}`);
+          } finally {
+            current = null;
+          }
+        }
+      }
+      if (stopping || abort.signal.aborted) break;
+      const drvOrphans = orphans.filter(o => String(o.jobId || '').startsWith('drv_') || !o.hasJobPayload);
+      if (drvOrphans.length > 0) {
+        const orphanWork = autocontinue.orderStuckWork({ orphans: drvOrphans, stuckJobs: [] });
+        log.info(`[DeliveryRecovery] ${orphanWork.total} Drive master(s) awaiting upload/receipt: ${orphanWork.items.map(i => `${i.taskId || i.jobId} "${i.title || ''}"`).join('; ')}`);
+        const ranOrphanDrive = await tryDriveCloudQueuePass('Deliver orphaned Drive master', {
+          awaitScan: true,
+          preferTaskIds: orphanWork.taskIds,
+          preferTitles: orphanWork.titles,
+          onlyPreferred: true,
+          onlyExistingMaster: true
+        });
+        if (ranOrphanDrive) deliveredAny = true;
+      }
+      if (deliveredAny) continue;
+    }
+
     if (!await refreshInboxHealth()) {
       if (once) break;
       await sleep(pollMs, abort.signal);
@@ -1610,8 +1644,9 @@ async function startCommand(args) {
     }
 
     if (!claim.job) {
+      const autoDriveQueue = process.env.MUSE_AUTO_DRIVE_QUEUE !== '0' && args['no-drive-fallback'] !== true;
       if (claim.reason === 'idle' && lastActiveState !== false &&
-          (args['drive-queue'] === true || claim.driveQueuePending === true || process.env.MUSE_AUTO_DRIVE_QUEUE === '1')) {
+          (args['drive-queue'] === true || claim.driveQueuePending === true || autoDriveQueue)) {
         const dueForDriveScan = Boolean(driveCandidate) || (Date.now() - lastIdleDrivePassAt >= 30_000);
         if (dueForDriveScan) {
           lastIdleDrivePassAt = Date.now();

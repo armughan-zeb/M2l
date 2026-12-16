@@ -24,8 +24,9 @@ if ! command -v node >/dev/null 2>&1; then
   exit 1
 fi
 
-# Default to autonomous auto-looping without manual intervention
+# Default to autonomous auto-looping and Drive production across restarts
 export MUSE_AUTO_LOOP="${MUSE_AUTO_LOOP:-1}"
+export MUSE_AUTO_DRIVE_QUEUE="${MUSE_AUTO_DRIVE_QUEUE:-1}"
 case "${MUSE_RENDER_COMMAND:-}" in *render-vidnets-linux*|*render-linux*) unset MUSE_RENDER_COMMAND ;; esac
 case "${MUSE_SCRIPT_COMMAND:-}" in *scriptit*) unset MUSE_SCRIPT_COMMAND ;; esac
 
