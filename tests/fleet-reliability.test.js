@@ -226,3 +226,19 @@ test('concurrent discovery shares a confirmed disabled Sheets API result, isolat
   assert.equal(probes, 2);
   client.clearDriveCaches();
 });
+
+test('a CMS rename updates only the verified idle worker and never transfers an active lease', () => {
+  const saved = { agentId: 'paired', agentName: 'Primary Muse Worker' };
+  let disk = { ...saved, other: 'keep' };
+  const config = { loadConfig: () => disk, saveConfig: patch => { disk = { ...disk, ...patch }; } };
+  const heartbeat = { agentId: 'paired', agentName: 'ag 1' };
+  assert.equal(identity.syncWorkerName(config, saved, heartbeat, true), false);
+  assert.equal(identity.syncWorkerName(config, saved, { ...heartbeat, agentId: 'other' }, false), false);
+  disk.agentId = 'new-pairing';
+  assert.equal(identity.syncWorkerName(config, saved, heartbeat, false), false);
+  disk.agentId = 'paired';
+  assert.equal(identity.syncWorkerName(config, saved, heartbeat, false), true);
+  assert.deepEqual(disk, { ...heartbeat, other:'keep' });
+  assert.equal(saved.agentName, 'ag 1');
+  assert.equal(identity.syncWorkerName(config, saved, heartbeat, false), false);
+});

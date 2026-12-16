@@ -1188,12 +1188,19 @@ async function startCommand(args) {
         }),
         { isStopping: () => stopping, signal: abort.signal }
       );
-      if (!identitySaved && identityFile) {
-        if (response.agentId && saved.agentId && response.agentId !== saved.agentId) {
-          fatal = new Error('Worker identity mismatch on heartbeat. Check the paired configuration.');
-          abort.abort();
-          return;
+      if (response.agentId && saved.agentId && response.agentId !== saved.agentId) {
+        fatal = new Error('Worker identity mismatch on heartbeat. Check the paired configuration.');
+        abort.abort();
+        return;
+      }
+      try {
+        if (daemonIdentity.syncWorkerName(config, saved, response, Boolean(jobId || current || drivePassRunning || config.readActiveJob()))) {
+          driveCandidate = null;
+          nextIdleScanAt = 0;
+          log.info('Updated worker display name from paired CMS heartbeat');
         }
+      } catch { log.warn('Could not synchronize paired worker name. Check the saved config.'); }
+      if (!identitySaved && identityFile) {
         try {
           daemonIdentity.remember(identityFile, config, saved, inboxRoot);
           identitySaved = true;
