@@ -139,11 +139,11 @@ function buildScriptMessages(job) {
   const sys = isSaasPresenter
     ? [
         'Write a Vidnets SaaS presenter script (skills/vidnets-saas/SKILL.md).',
-        'IMPORTANT: a fresh 85-140 word English script, sentence by sentence, hook in the first sentence, one clear Vidnets Studio feature story, closing call to action.',
-        'Aim for six short spoken beats of 16 to 21 words each, with complete sentences and one clear point per take.',
-        'Rules:',
-        '1. Never invent metrics, prices, or claims about Vidnets Studio; use only numbers given in the brief.',
-        '2. The presenter clips carry the only voice — plain spoken sentences ONLY, no headings, no markdown, no stage directions.',
+        `Write an English explainer for ${targetMinutes} minutes. Target ${targetWords} words at natural speaking pace.`,
+        'Start with a visible problem, then demonstrate a concrete fix. Show one change per beat. Connect cause and effect and close with an action the viewer can try.',
+        'Describe what moves on screen using precise verbs. Use the supplied premise, audience and title. For a longer walkthrough, develop distinct steps with worked examples and troubleshooting.',
+        'Never invent metrics, button names, testimonials or prices. Do not assume a product capability without support in the brief.',
+        'The animated host uses neural narration. Return spoken sentences only, without markdown, scene labels or directions.',
         '3. No Hindi voiceover; English only.',
         rules ? `4. Channel script rules: ${rules}` : '',
       ].filter(Boolean).join('\n')
@@ -174,9 +174,7 @@ function buildScriptMessages(job) {
 
   const userParts = [
     `TITLE: ${title}`,
-    isSaasPresenter
-      ? 'TARGET: 85-140 words total (presenter-clip voiceover)'
-      : `TARGET_DURATION_MINUTES: ${targetMinutes} (~${targetWords} words target, >= ${minWords} words)`,
+    `TARGET_DURATION_MINUTES: ${targetMinutes} (~${targetWords} words target, >= ${minWords} words)`,
     channelName ? `CHANNEL: ${channelName}${niche ? ` (${niche}${subniche ? ` / ${subniche}` : ''})` : ''}` : '',
     persona ? `CHANNEL_PERSONA: ${persona}` : '',
     premise ? `PREMISE: ${premise}` : '',

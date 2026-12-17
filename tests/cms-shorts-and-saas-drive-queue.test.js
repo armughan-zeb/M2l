@@ -57,7 +57,8 @@ test('driveQueue.buildOfflineDriveJob builds conflict-free Shorts and SaaS Prese
   });
   assert.equal(saasShortJob.productionEngine, 'saas-presenter');
   assert.equal(saasShortJob.videoStyle, 'saas-presenter');
-  assert.equal(saasShortJob.voice, 'presenter-clips');
+  assert.equal(saasShortJob.voice, 'en-US-ChristopherNeural');
+  assert.equal(saasShortJob.saasOptions.presenterMode, 'animated');
   assert.equal(saasShortJob.saasOptions.presenter, true);
   assert.equal(saasShortJob.videoMode, 'shorts');
   const parsedSaasStyle = videoStyle.resolveVideoStyle(saasShortJob);

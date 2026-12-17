@@ -113,7 +113,7 @@ function capabilities() {
   try {
     const { presenterRuntimeStatus } = require('./lib/presenter');
     if (presenterRuntimeStatus().available) {
-      list.push('saas-presenter', 'style:saas-presenter', 'style:saas-presenter:mode:long', 'style:saas-presenter:mode:shorts');
+      list.push('saas-presenter:animated', 'saas-presenter', 'style:saas-presenter', 'style:saas-presenter:mode:long', 'style:saas-presenter:mode:shorts');
     }
   } catch { /* ignore if runtime incomplete */ }
   return list;
@@ -603,7 +603,7 @@ async function claimCommand(args) {
     const skillGuide = style.engine === ENGINES.STICKMAN
       ? 'Follow 2d-stickman/SKILL.md (write script.json -> voice_edge.py -> plan_captions.mjs -> src/shots.js -> capture.mjs check/lint -> mix_audio.py -> capture.mjs video).'
       : style.engine === ENGINES.SAAS_PRESENTER
-        ? 'Follow skills/vidnets-saas/SKILL.md + INTEGRATION.md (85-140 word script -> generate presenter clips into presenter-clips/ -> write the job composition -> render the CMS mode (Long 1920x1080 or Shorts 1080x1920); presenter-clip voice only, never Atlas TTS).'
+        ? 'Follow skills/vidnets-saas/SKILL.md and INTEGRATION.md. Write the requested runtime. The worker animates the host and product UI to the channel neural voice in either aspect ratio.'
         : 'Follow one_minute_documentary/SKILL.md (source yt-dlp footage + images -> write 5-beat script.txt -> synthesize voiceover -> build Remotion Documentary edit from one_minute_documentary/templates/remotion-project/ -> render 1080p mp4).';
     const steps = [
       `1. STYLE (${style.label}): ${skillGuide}`,

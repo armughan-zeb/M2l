@@ -20,8 +20,8 @@ This repository combines **three isolated video production styles** (index: `ski
    - Adapter: `adapters/stickman.js` (checkpoints: `data/stickman-input.json`, `data/checkpoint.json`, `script.json`, `data/mix.wav`, `data/shots-plan.json`, `data/mixed.wav`, sidecar `video.mp4.stickman-manifest.json`).
 
 3. **Vidnets SaaS Presenter Style (`saas-presenter`)** — implemented by [`skills/vidnets-saas/SKILL.md`](./skills/vidnets-saas/SKILL.md) + [`INTEGRATION.md`](./skills/vidnets-saas/INTEGRATION.md)
-   - Long 1920x1080 or Shorts 1080x1920 glassmorphism motion graphics; per-job presenter clips in `presenter-clips/` carry the only voice (never Atlas TTS); presenter appears at hook, one mid beat, and CTA.
-   - Adapter: `adapters/saasPresenter.js` + `lib/presenter.js`; missing presenter clips fail closed, shipped demo clips are smoke-test only (`saasOptions.useShippedDemoAssets`).
+   - A code-drawn animated host presents at 1920x1080 or 1080x1920. Use the CMS neural voice, measured word beats and Muse search for authentic product screens.
+   - `adapters/saasPresenter.js` builds the job locally in Remotion. The only creative requests are narration and optional visual research. No video generation or presenter footage is needed.
    - The presenter is SaaS-only: a presenter flag on documentary/stickman jobs is refused.
 
 4. **Drive Queue Production (`drive-queue-production`)** — implemented by [`drive-queue-production/SKILL.md`](./drive-queue-production/SKILL.md)

@@ -135,15 +135,18 @@ test('slim package: shared SaaS assets materialize byte-identical, never overwri
   try {
     const projectDir = path.join(dir, 'project');
     fs.mkdirSync(path.join(projectDir, 'public', 'presenter'), { recursive: true });
-    const sentinel = path.join(projectDir, 'public', 'presenter', 'vidnets-presenter.png');
+    const sentinel = path.join(projectDir, 'public', 'brand', 'vidnets-logo.png');
+    fs.mkdirSync(path.dirname(sentinel), {recursive:true});
     fs.writeFileSync(sentinel, 'agent-asset');
     const materialized = saasPresenter.materializeSharedAssets({ projectDir, skillRoot });
-    assert.ok(materialized.length >= 15);
+    assert.equal(materialized.length, saasPresenter.SHARED_ASSETS.length - 1);
+    assert.ok(materialized.includes('audio/modern_cinematic.mp3'));
+    assert.ok(!fs.existsSync(path.join(projectDir,'public','presenter','vidnets-presenter.png')));
     assert.equal(fs.readFileSync(sentinel, 'utf8'), 'agent-asset');
     for (const [sourceRel, destRel] of saasPresenter.SHARED_ASSETS) {
       const dest = path.join(projectDir, 'public', destRel);
       assert.ok(fs.existsSync(dest), destRel);
-      if (destRel !== 'presenter/vidnets-presenter.png') {
+      if (dest !== sentinel) {
         assert.deepEqual(fs.readFileSync(dest), fs.readFileSync(path.join(skillRoot, sourceRel)), destRel);
       }
     }

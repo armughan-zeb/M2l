@@ -80,20 +80,19 @@ test('router refuses presenter on documentary/stickman before rendering', async 
   );
 });
 
-test('saas voice is presenter clips; Atlas TTS is refused', () => {
-  assert.equal(defaultVoiceForStyle({ videoStyle: 'saas' }), 'presenter-clips');
-  assert.throws(
-    () => defaultVoiceForStyle({ videoStyle: 'saas', voice: 'avocado_v2:atlas' }),
-    /Atlas TTS must never be used/
-  );
+test('SaaS uses the saved neural voice and migrates clip-only jobs', () => {
+  assert.equal(defaultVoiceForStyle({videoStyle:'saas'}), 'en-US-ChristopherNeural');
+  assert.equal(defaultVoiceForStyle({videoStyle:'saas',voice:'presenter-clips',channel:{videoOptions:{voice:'en-GB-RyanNeural'}}}), 'en-GB-RyanNeural');
+  assert.throws(() => defaultVoiceForStyle({videoStyle:'saas',voice:'unavailable'}), /neural channel voice/);
 });
 
-test('saas script prompt is the 85-140 word presenter brief', () => {
-  const messages = buildScriptMessages({ jobId: 't3', videoStyle: 'saas', title: 'Queue explainer' });
-  const text = messages.map((message) => message.content).join('\n');
-  assert.match(text, /85-140 word/);
+test('SaaS prompt follows runtime and requires grounded narration', () => {
+  const messages = buildScriptMessages({jobId:'t3',videoStyle:'saas',title:'Queue explainer',targetDurationMinutes:10});
+  const text = messages.map(message => message.content).join('\n');
+  assert.match(text, /1500 words/);
   assert.match(text, /Never invent metrics/);
-  assert.match(text, /presenter clips carry the only voice/);
+  assert.match(text, /neural narration/);
+  assert.doesNotMatch(text, /85-140|presenter clips/);
   assert.throws(
     () => buildScriptMessages({ jobId: 't4', productionEngine: 'documentary', presenter: true, title: 'x' }),
     /Presenter is Vidnets SaaS only/

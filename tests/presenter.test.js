@@ -9,7 +9,8 @@ const { execFileSync } = require('child_process');
 // Exercise the isolated Muse transport with no provider environment.
 delete process.env.OPENROUTER_API_KEY;
 const presenter = require('../lib/presenter');
-const { ensurePresenterClips } = require('../lib/presenterClips');
+const { storyboard } = require('../lib/animatedPresenter');
+const { attachScreens } = require('../lib/presenterSources');
 const saasPresenter = require('../adapters/saasPresenter');
 const ffmpeg = require('../lib/ffmpeg');
 
@@ -28,257 +29,123 @@ function makeClip(file, { width = 640, height = 360, seconds = 1, freq = 440 } =
   return file;
 }
 
-test('clip discovery: named roles, chunks, partial set reported missing', () => {
-  const workDir = tmpWorkDir();
-  const dir = presenter.presenterClipsDir(workDir);
-  assert.deepEqual(presenter.discoverPresenterClips(workDir).missing, ['hook', 'mid', 'cta']);
-  assert.throws(() => presenter.assertPresenterClips(workDir), /Missing per-job presenter clips/);
-  assert.throws(() => presenter.assertPresenterClips(workDir), /media\.generate_video/);
 
-  makeClip(path.join(dir, 'hook.mp4'));
-  const partial = presenter.discoverPresenterClips(workDir);
-  assert.equal(partial.mode, 'named');
-  assert.deepEqual(partial.missing, ['mid', 'cta']);
+const timings = [{text:'Open',start:0,end:.42},{text:'Settings.',start:.43,end:1.5},
+  {text:'Choose',start:1.6,end:1.8},{text:'audio.',start:1.9,end:2.5}];
 
-  const chunkDir = tmpWorkDir();
-  const chunks = presenter.presenterClipsDir(chunkDir);
-  makeClip(path.join(chunks, 'chunk-02.mp4'));
-  makeClip(path.join(chunks, 'chunk-01.mp4'));
-  makeClip(path.join(chunks, 'chunk-03.mp4'));
-  const found = presenter.assertPresenterClips(chunkDir);
-  assert.equal(found.mode, 'chunks');
-  assert.deepEqual(found.clips.map((clip) => clip.name), ['chunk-01.mp4', 'chunk-02.mp4', 'chunk-03.mp4']);
-  assert.match(found.byRole.hook, /chunk-01/);
-  assert.match(found.byRole.cta, /chunk-03/);
+test('measured storyboard has contiguous frames, full text and both orientations', () => {
+  const scenes = storyboard(timings,2.55);
+  assert.equal(scenes.length,2);
+  assert.equal(scenes[0].end,scenes[1].from);
+  assert.equal(scenes[1].end,77);
+  assert.equal(scenes.map(x=>x.text).join(' '),'Open Settings. Choose audio.');
+  assert.equal(scenes[1].kind,'sound');
+  assert.equal(presenter.presenterRuntimeStatus().available,true);
 });
 
-test('presenter timings: measured file validated, estimate proportional', () => {
-  const workDir = tmpWorkDir();
-  const dir = presenter.presenterClipsDir(workDir);
-  fs.mkdirSync(dir, { recursive: true });
-  fs.writeFileSync(path.join(dir, 'presenter-timings.json'), JSON.stringify({
-    sentences: [
-      { text: 'Second.', start: 2, end: 4 },
-      { text: 'First.', start: 0, end: 2 },
-    ],
-  }));
-  assert.deepEqual(presenter.readPresenterTimings(workDir).map((s) => s.text), ['First.', 'Second.']);
-  fs.writeFileSync(path.join(dir, 'presenter-timings.json'), '{"sentences":[{"text":"x","start":3,"end":3}]}');
-  assert.throws(() => presenter.readPresenterTimings(workDir), /invalid/);
-
-  const estimated = presenter.estimateSentenceTimings('One two three. Four five.', 10);
-  assert.equal(estimated.length, 2);
-  assert.equal(estimated[0].start, 0);
-  assert.equal(estimated[1].end, 10);
-  assert.ok(estimated[0].end > estimated[1].end - estimated[0].end);
+test('real UI search accepts decoded local images and reuses matching receipts',async()=>{
+  const workDir=tmpWorkDir();
+  let calls=0;
+  const go=async()=>{
+    const scenes=storyboard(timings,2.55);
+    const sources=await attachScreens({job:{jobId:'screen1'},scenes,projectDir:workDir,workDir,onProgress:()=>{},
+      options:{inferFn:async req=>{
+        calls++;
+        assert.equal(req.operation,'saas_ui_sources');
+        const {outputDir,beats}=JSON.parse(req.messages[1].content);
+        assert.equal(beats[0].i,0);
+        execFileSync('ffmpeg',['-v','error','-y','-f','lavfi','-i','testsrc=size=960x540','-frames:v','1',path.join(outputDir,'screen-0.png')]);
+        return {sources:[{scene:0,verified:true,sourcePage:'https://docs.example.org/editor',imageUrl:'https://docs.example.org/screen.png',visible:'Test fixture'}]};
+      }}});
+    assert.equal(sources[0].width,960);
+    assert.equal(scenes[0].screen.host,'docs.example.org');
+    assert.equal(sources[0].sha256.length,64);
+    assert.equal(fs.existsSync(path.join(workDir,'public',scenes[0].screen.file)),true);
+  };
+  await go();await go();assert.equal(calls,1);
 });
 
-test('voiceover build concatenates clip audio at natural speed, no atempo', async () => {
-  const workDir = tmpWorkDir();
-  const dir = presenter.presenterClipsDir(workDir);
-  const clips = [
-    makeClip(path.join(dir, 'hook.mp4'), { freq: 440 }),
-    makeClip(path.join(dir, 'mid.mp4'), { freq: 550 }),
-    makeClip(path.join(dir, 'cta.mp4'), { freq: 660 }),
-  ];
-  let seenArgs = null;
-  const outputPath = path.join(workDir, 'voiceover.mp3');
-  await presenter.buildPresenterVoiceover({
-    clips,
-    outputPath,
-    runFn: async (binary, args, opts) => {
-      seenArgs = args;
-      const { execFile } = require('child_process');
-      await new Promise((resolve, reject) => {
-        execFile(binary, args, opts, (error) => (error ? reject(error) : resolve()));
-      });
-    },
-  });
-  assert.ok(!seenArgs.join(' ').includes('atempo'));
-  assert.match(seenArgs.join(' '), /silenceremove/);
-  const probe = await ffmpeg.probeVideo(outputPath);
-  assert.ok(probe.hasAudio);
-  assert.ok(probe.duration > 2 && probe.duration < 3.5, `duration ${probe.duration}`);
+test('unverified, private, corrupt or unrelated source images never enter the public project',async()=>{
+  const workDir=tmpWorkDir(), scenes=storyboard(timings,2.55);
+  const sources=await attachScreens({job:{jobId:'test'}, scenes, projectDir:workDir,workDir,onProgress:()=>{},
+    options:{inferFn:async req=>{
+      const {outputDir}=JSON.parse(req.messages[1].content);
+      fs.writeFileSync(path.join(outputDir,'screen-0.png'),Buffer.alloc(2000));
+      const item={scene:0,sourcePage:'https://example.org',imageUrl:'https://example.org/x.png',visible:'test',verified:true};
+      return {sources:[{...item,verified:false},{...item,sourcePage:'https://127.0.0.1/image'},{...item,scene:33},item]};
+    }}});
+  assert.deepEqual(sources,[]);
+  assert.equal(scenes[0].screen,undefined);
 });
 
-test('framing guard refuses landscape-on-vertical and vice versa', async () => {
-  const workDir = tmpWorkDir();
-  const landscape = makeClip(path.join(workDir, 'landscape.mp4'), { width: 640, height: 360 });
-  const portrait = makeClip(path.join(workDir, 'portrait.mp4'), { width: 360, height: 640 });
-  await presenter.assertPresenterClipFraming(landscape, 'long');
-  await presenter.assertPresenterClipFraming(portrait, 'shorts');
-  await assert.rejects(presenter.assertPresenterClipFraming(landscape, 'shorts'), /native vertical 9:16/);
-  await assert.rejects(presenter.assertPresenterClipFraming(portrait, 'long'), /requires landscape/);
-});
-
-test('runtime status finds the committed skill hierarchy', () => {
-  const status = presenter.presenterRuntimeStatus();
-  assert.equal(status.available, true, status.missing.join(', '));
-  assert.match(status.root, /skills[/\\]vidnets-saas$/);
-});
-
-test('a successful text reply cannot substitute for actual media', async () => {
-  const workDir = tmpWorkDir();
-  await assert.rejects(saasPresenter.render(
-    { jobId: 'saas-missing', videoStyle: 'saas-presenter' },
-    'Hook sentence. Middle sentence. Closing sentence.', workDir,
-    { skipDependencyInstall: true, inferFn: async () => ({ ok: true }) }
-  ), /did not save chunk-01/);
-  assert.ok(!fs.existsSync(path.join(workDir, 'video.mp4')));
-});
-
-test('generated clips resume after interruption and render only the job presentation', async () => {
-  const workDir = tmpWorkDir();
-  const job = { jobId: 'saas-auto', videoStyle: 'saas', orientation: 'shorts' };
-  const script = 'Hook. Second. Third. Middle. Fifth. Sixth. Closing.';
-  const names = [];
-  const source = makeClip(path.join(workDir, 'test.mp4'), { width: 360, height: 640 });
-  const options = {
-    skipDependencyInstall: true,
-    inferFn: async (request, { timeoutMs }) => {
-      assert.equal(request.operation, 'saas_presenter_clips');
-      assert.match(request.messages[0].content, /9:16/);
-      assert.equal(timeoutMs, 900000);
-      const { reference, outputDir, clips } = JSON.parse(request.messages[1].content);
-      assert.equal(path.basename(reference), 'vidnets-presenter.png');
-      assert.equal(outputDir, presenter.presenterClipsDir(workDir));
-      names.push(clips.map(c => c.name));
-      for (const { name } of clips) {
-        fs.copyFileSync(source, path.join(outputDir, name));
-        if (names.length === 1) throw new Error('interrupted');
+for(const mode of ['long','shorts'])test('animated '+mode+' renders without generated video or a working search service',async()=>{
+  const workDir=tmpWorkDir();
+  const portrait=mode==='shorts',width=portrait?1080:1920,height=portrait?1920:1080;
+  const requests=[];
+  const result=await saasPresenter.render({jobId:'animated',videoStyle:'saas',videoMode:mode,voice:'en-GB-RyanNeural'},
+    'Open Settings. Choose audio.',workDir,{
+      skipDependencyInstall:true,
+      inferFn:async req=>{requests.push(req.operation);throw new Error('Search unavailable');},
+      narrateFn:async({voice})=>{
+        assert.equal(voice,'en-GB-RyanNeural');
+        const wav=path.join(workDir,'test.wav');
+        execFileSync('ffmpeg',['-v','error','-y','-f','lavfi','-i','sine=duration=2.5',wav]);
+        return {words:timings,envelope:[0,.8],duration:2.5,wav,hash:'a'.repeat(64)};
+      },
+      renderFn:async({projectDir,outputPath})=>{
+        const data=JSON.parse(fs.readFileSync(path.join(projectDir,'src','job.json')));
+        assert.equal(data.width,width);assert.equal(data.height,height);
+        assert.ok(fs.existsSync(path.join(projectDir,'src','Host.tsx')));
+        assert.ok(fs.existsSync(path.join(projectDir,'tsconfig.json')));
+        assert.ok(!fs.existsSync(path.join(projectDir,'public','presenter')));
+        makeClip(outputPath,{width,height,seconds:2.5});
       }
-      return { ok: true };
-    },
-    renderFn: async ({ projectDir, outputPath, composition }) => {
-      const timeline = JSON.parse(fs.readFileSync(path.join(projectDir, 'src', 'job.json')));
-      assert.equal(timeline.composition, composition);
-      assert.equal(timeline.takes.map(c => c.text).join(' '), script);
-      assert.deepEqual(timeline.takes.filter(c => c.role).map(c => c.role), ['hook', 'mid', 'cta']);
-      assert.equal(timeline.takes[3].from, 90);
-      const root = fs.readFileSync(path.join(projectDir, 'src', 'Root.tsx'), 'utf8');
-      assert.match(root, /job\.json/);
-      assert.doesNotMatch(root, /-100|OffthreadVideo/);
-      makeClip(outputPath, { width: 1080, height: 1920, seconds: 1 });
-    },
-  };
-  await assert.rejects(saasPresenter.render(job, script, workDir, options), /interrupted/);
-  assert.throws(() => presenter.assertPresenterClips(workDir), /chunk-02/);
-  await assert.rejects(saasPresenter.render(job, script + ' Changed.', workDir, options), /different narration/);
-  const result = await saasPresenter.render(job, script, workDir, options);
-  assert.equal(result.meta.demo, false);
-  assert.deepEqual(names.map(n => n.length), [3, 3, 1, 1]);
-  assert.deepEqual(names.slice(2).flat(), ['chunk-02.mp4', 'chunk-03.mp4']);
-});
-
-test('partial named clips request only missing roles and reject silent takes', async () => {
-  const workDir = tmpWorkDir();
-  const dir = presenter.presenterClipsDir(workDir);
-  makeClip(path.join(dir, 'hook.mp4'));
-  const req = {
-    workDir, job: { jobId: 'saas-named' }, scriptText: 'Hook. Middle. Close.',
-    orientation: { orientation: 'long' }, skillRoot: presenter.saasSkillRoot(), onProgress: () => {},
-    options: {
-      inferFn: async request => {
-        const { clips } = JSON.parse(request.messages[1].content);
-        assert.ok(clips.length === 1 && ['mid.mp4', 'cta.mp4'].includes(clips[0].name));
-        for (const { name } of clips) makeClip(path.join(dir, name));
-        return { ok: true };
-      },
-      probeFn: async file => ({ width: 640, height: 360, duration: 1, hasAudio: !file.endsWith('mid.mp4') }),
-    },
-  };
-  await assert.rejects(ensurePresenterClips(req), /mid.mp4 needs audible/);
-});
-
-test('adapter materializes canonical assets and stamps provenance (prepared project)', async () => {
-  const workDir = tmpWorkDir();
-  const dir = presenter.presenterClipsDir(workDir);
-  makeClip(path.join(dir, 'hook.mp4'));
-  makeClip(path.join(dir, 'mid.mp4'));
-  makeClip(path.join(dir, 'cta.mp4'));
-  const projectDir = path.join(workDir, 'job-project');
-  fs.mkdirSync(path.join(projectDir, 'src'), { recursive: true });
-  fs.writeFileSync(path.join(projectDir, 'package.json'), '{"name":"job-project"}');
-  fs.writeFileSync(path.join(projectDir, 'src', 'index.ts'), 'export {};');
-  fs.writeFileSync(path.join(projectDir, 'src', 'Main.tsx'), 'export const Main = () => null;');
-
-  const result = await saasPresenter.render(
-    {
-      jobId: 'saas-prepared',
-      videoStyle: 'saas-presenter',
-      saasOptions: { composition: 'JobMaster', projectDir },
-    },
-    'Hook sentence here. Middle sentence follows. Closing call to action.',
-    workDir,
-    {
-      skipDependencyInstall: true,
-      renderFn: async ({ outputPath }) => {
-        makeClip(outputPath, { width: 1920, height: 1080, seconds: 1 });
-      },
-    }
-  );
-  assert.equal(result.meta.engine, 'saas-presenter');
-  assert.equal(result.meta.demo, false);
-  for (const asset of ['public/audio/voiceover.mp3', 'public/presenter/hook.mp4', 'public/presenter/mid.mp4', 'public/presenter/cta.mp4']) {
-    assert.ok(fs.existsSync(path.join(projectDir, asset)), asset);
-  }
-  const manifest = JSON.parse(fs.readFileSync(result.meta.saasManifestPath, 'utf8'));
-  assert.equal(manifest.engine, 'saas-presenter');
-  assert.equal(manifest.demo, false);
-  assert.equal(manifest.presenter_clips.length, 3);
-  assert.ok(manifest.sentence_timings.length >= 3);
-});
-
-test('demo mode is explicit and marked demo in the manifest', async () => {
-  const workDir = tmpWorkDir();
-  const result = await saasPresenter.render(
-    {
-      jobId: 'saas-demo',
-      videoStyle: 'saas',
-      saasOptions: { useShippedDemoAssets: true },
-    },
-    'Demo script.',
-    workDir,
-    {
-      skipDependencyInstall: true,
-      renderFn: async ({ outputPath, demo }) => {
-        assert.equal(demo, true);
-        makeClip(outputPath, { width: 1920, height: 1080, seconds: 1 });
-      },
-    }
-  );
-  assert.equal(result.meta.demo, true);
-  const manifest = JSON.parse(fs.readFileSync(result.meta.saasManifestPath, 'utf8'));
-  assert.equal(manifest.demo, true);
-  // Template copy carries the ui-kit sibling the remotion config aliases.
-  assert.ok(fs.existsSync(path.join(workDir, 'saas-presenter-project', 'src', 'Root.tsx')));
-  assert.ok(fs.existsSync(path.join(workDir, 'vidnets-saas-ui-kit', 'src', 'index.ts')));
-  assert.ok(!fs.existsSync(path.join(workDir, 'saas-presenter-project', 'node_modules')));
-});
-
-test('two concurrent requests stay inside one job, drain on quota error and keep the checkpoint', async () => {
-  const workDir = tmpWorkDir();
-  let active = 0, peak = 0;
-  const options = { inferFn: async request => {
-    assert.equal(request.job_id, 'one-video');
-    peak = Math.max(peak, ++active);
-    await new Promise(resolve => setTimeout(resolve, 25));
-    active--;
-    const result = { ok: false, error: 'Your video limit for the last 7 days has been reached.' };
-    return require('../lib/museInference').parseInferenceAnswer(JSON.stringify(result), request);
-  }};
-  await assert.rejects(saasPresenter.render({ jobId: 'one-video', videoStyle: 'saas' },
-    'Hook. Second. Third. Middle. Fifth. Sixth. Closing.', workDir, options), {code: 'PRESENTER_QUOTA'});
-  assert.equal(peak, 2);
-  assert.equal(active, 0);
-  assert.ok(fs.existsSync(path.join(workDir, 'presenter-clips', 'clip-plan.json')));
-  const drive = require('../lib/driveClient');
-  const rows = ['WAIT_PRESENTER_QUOTA', 'RETRY_UNCOMPLETED'].map(museAction =>
-    ({row: { museAction, attempts: 1 }, classification: {category: 'UNCOMPLETED'}}));
-  assert.deepEqual(drive.orderedSheetCandidates(rows, {retryUncompleted: true}), [rows[1]]);
+    });
+  assert.deepEqual(requests,['saas_ui_sources']);
+  const manifest=JSON.parse(fs.readFileSync(result.meta.saasManifestPath));
+  assert.equal(manifest.presenter,'animated-vector');
+  assert.equal(manifest.voice,'en-GB-RyanNeural');
+  assert.equal(manifest.demo,false);
+  const check = require('../lib/masterManifestGuard').validateMasterManifest;
+  const expected = {engine:'saas-presenter',jobId:'animated'};
+  assert.ok(check(result.videoPath,expected).ok);
+  assert.ok(!check(result.videoPath,{...expected,jobId:'foreign'}).ok);
+  assert.ok(!check(result.videoPath,{...expected,engine:'documentary'}).ok);
+  fs.writeFileSync(result.meta.saasManifestPath,JSON.stringify({...manifest,demo:true}));
+  assert.ok(!check(result.videoPath,expected).ok);
 });
 
 test('Chrome resolver skips directories and accepts a working executable', () => {
   const env = { REMOTION_BROWSER_EXECUTABLE: tmpWorkDir(), MUSE_REMOTION_CHROME: process.execPath };
   assert.equal(saasPresenter.browserExecutablePath(env), fs.realpathSync(process.execPath));
+});
+
+test('short measured speech expands once, saves the actual script and resumes without inference',async()=>{
+  const {timedNarration}=require('../lib/animatedPresenter');
+  const workDir=tmpWorkDir();
+  const job={jobId:'expand',videoStyle:'saas',title:'Cut the intro',targetDurationMinutes:1};
+  const request={script:'Cut the intro.',workDir,voice:'en-US-ChristopherNeural',minimumSeconds:60};
+  const expanded='Cut the intro. Open with the finished edit.';
+  let calls=0;
+  const options={narrateFn: async ({script})=>{
+    if(script!==expanded)throw Object.assign(new Error('short'),{code:'SHORT_SPEECH'});
+    return {duration:61};
+  },inferFn:async r=>{calls++;assert.equal(r.operation,'saas_presenter_script');return expanded;}};
+  await timedNarration(job,request,options);
+  assert.equal(require('../adapters/script').readSavedScript(workDir),expanded);
+  await timedNarration(job,request,options);
+  await timedNarration(job,{...request,script:expanded},options);
+  assert.equal(calls,1);
+});
+
+test('research prioritizes specific product controls and skips narration without UI',async()=>{
+  const workDir=tmpWorkDir();
+  let request;
+  const run = texts => attachScreens({job:{jobId:'components'},scenes:texts.map(text=>({text})),projectDir:workDir,workDir,
+    options:{inferFn:async req=>{request=JSON.parse(req.messages[1].content);return {sources:[]};}}});
+  await run(['A viewer wants a quick answer.']);
+  assert.equal(request,undefined);
+  await run(['Open your eyes.','Open your mind.','Find the answer.','Choose the Radix accordion component.','Check the result.']);
+  assert.ok(request.beats.some(b=>b.i===3 && b.next==='Check the result.'));
+  assert.ok(request.beats.length<=2);
 });
