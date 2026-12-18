@@ -116,6 +116,9 @@ function capabilities() {
       list.push('saas-presenter:animated', 'saas-presenter', 'style:saas-presenter', 'style:saas-presenter:mode:long', 'style:saas-presenter:mode:shorts');
     }
   } catch { /* ignore if runtime incomplete */ }
+  if (require('./adapters/adaptiveExplainer').available()) {
+    list.push('adaptive-explainer','style:adaptive-explainer','style:adaptive-explainer:mode:long','style:adaptive-explainer:mode:shorts');
+  }
   return list;
 }
 
@@ -600,7 +603,9 @@ async function claimCommand(args) {
   } else {
     const style = resolveVideoStyle(job);
     const videoMode = resolveVideoMode(job, style);
-    const skillGuide = style.engine === ENGINES.STICKMAN
+    const skillGuide = style.engine === ENGINES.ADAPTIVE
+      ? 'Follow skills/adaptive-explainer/SKILL.md. Use the built-in renderer and preserve its measured speech, storyboard, provenance and manifest.'
+      : style.engine === ENGINES.STICKMAN
       ? 'Follow 2d-stickman/SKILL.md (write script.json -> voice_edge.py -> plan_captions.mjs -> src/shots.js -> capture.mjs check/lint -> mix_audio.py -> capture.mjs video).'
       : style.engine === ENGINES.SAAS_PRESENTER
         ? 'Follow skills/vidnets-saas/SKILL.md and INTEGRATION.md. Write the requested runtime. The worker animates the host and product UI to the channel neural voice in either aspect ratio.'
@@ -852,14 +857,14 @@ async function startCommand(args) {
 
   let lastDriveCredentialSync = 0;
   const syncDriveCredentialsFromCms = async ({ force = false } = {}) => {
-    if (!force && Date.now() - lastDriveCredentialSync < 10 * 60 * 1000) return;
+    if (!force && Date.now() - lastDriveCredentialSync < 2 * 60 * 1000) return;
     try {
       const localExisting = driveClient.loadSavedDriveConfig();
       const res = await client.driveCredentials();
       const d = res?.drive || res;
       if (localExisting.clientId && localExisting.source && localExisting.source !== 'cms') {
         if (Array.isArray(d?.channelDefaults)) {
-          driveClient.saveDriveConfig({ channelDefaults: d.channelDefaults, liveDriveFolderIds: d.liveDriveFolderIds });
+          driveClient.saveDriveConfig({ sharedQueueSheetId: d.sharedQueueSheetId || '', channelDefaults: d.channelDefaults, liveDriveFolderIds: d.liveDriveFolderIds });
         }
         lastDriveCredentialSync = Date.now();
         return;
@@ -873,6 +878,7 @@ async function startCommand(args) {
           rootFolderId: driveClient.extractDriveId(d.rootFolderId || ''),
           rootFolderName: d.rootFolderName || '',
           connectedEmail: d.connectedEmail || '',
+          sharedQueueSheetId: d.sharedQueueSheetId || '',
           liveDriveFolderIds: d.liveDriveFolderIds,
           channelDefaults: Array.isArray(d.channelDefaults) ? d.channelDefaults : (localExisting.channelDefaults || [])
         });
@@ -921,6 +927,8 @@ async function startCommand(args) {
     const nextCand = await driveQueue.selectNextRootChannelCandidate(drive, rootId, {
       retryUncompleted: true, queuedOnly: true, workerName: saved.agentName || 'Muse Worker',
       preferTaskIds, preferTitles, excludeTaskIds, onlyPreferred, signal,
+      sharedQueueSheetId: useCatalog && !onlyPreferred && !preferTaskIds.length && !preferTitles.length
+        ? creds.sharedQueueSheetId : '',
       channelDefaults: useCatalog ? creds.channelDefaults : [], channelFolderIds: creds.liveDriveFolderIds, scanOffset, repairSheet: 'receipts',
       onChannelScanned: (report) => { channelReports.push(report); }
     });
@@ -930,7 +938,7 @@ async function startCommand(args) {
     // retries and an explicit CMS queue signal bypass the cooldown.
     if (!onlyPreferred && !preferTaskIds.length && !preferTitles.length) {
       nextIdleScanAt = !nextCand && !signal.aborted && !channelReports.some(r => r.error)
-        ? Date.now() + 65000 + Math.floor(Math.random() * 10000) : 0;
+        ? Date.now() + (creds.sharedQueueSheetId ? 15000 : 65000) + Math.floor(Math.random() * 5000) : 0;
     }
     lastDriveScanSummary = driveQueue.formatDriveScanSummary(channelReports, nextCand);
     log.info(`[DriveFallback] ${lastDriveScanSummary}`);
@@ -965,9 +973,19 @@ async function startCommand(args) {
       if (driveScan) await driveScan;
       // Recovery requests must not discard an assignment found by the
       // startup/idle scan. Only the normal production pass can use it.
-      if (driveCandidate?.nextCand?.ownLease && (!claimsPaused || driveCandidate.nextCand.pickedEntry?.row?.status === 'ASSIGNED')) {
+      // Exception (Dec 18, 2026): when the cached own-lease candidate
+      // IS one of the preferred orphan masters, the recovery pass is
+      // exactly the path that must deliver it — blocking here left
+      // finished masters listed forever with no upload attempt.
+      const cachedTaskId = String(driveCandidate?.nextCand?.pickedEntry?.row?.taskId || '').toUpperCase();
+      const cachedTitle = String(driveCandidate?.nextCand?.pickedEntry?.row?.title || '').trim().toLowerCase();
+      const cachedIsPreferred = Boolean(
+        (cachedTaskId && preferTaskIds.some(id => String(id).toUpperCase() === cachedTaskId))
+        || (cachedTitle && preferTitles.some(t => String(t).trim().toLowerCase() === cachedTitle))
+      );
+      if (driveCandidate?.nextCand?.ownLease && !cachedIsPreferred && (!claimsPaused || driveCandidate.nextCand.pickedEntry?.row?.status === 'ASSIGNED')) {
         if (onlyExistingMaster || onlyPreferred) return false;
-      } else {
+      } else if (!cachedIsPreferred) {
         driveCandidate = null;
         startDriveScan({ preferTaskIds, preferTitles, onlyPreferred });
       }
@@ -1564,7 +1582,34 @@ async function startCommand(args) {
     if (!once && args['no-drive-fallback'] !== true && Date.now() - lastFinishedDeliveryAt >= 60_000) {
       lastFinishedDeliveryAt = Date.now();
       void jobRunner.flushCompletedReceipts(client).catch(() => {});
-      const orphans = jobRunner.findOrphanedDriveDeliveries(config.WORK_ROOT);
+      let orphans = jobRunner.findOrphanedDriveDeliveries(config.WORK_ROOT);
+      // Receipt reconciliation FIRST (Dec 18, 2026): masters already
+      // in Drive (exact name+size, or sheet row COMPLETED/PUBLISHED
+      // with a Drive link) adopt their receipt locally and stop
+      // being listed every cycle. Only genuinely undelivered
+      // masters go to the claim+upload pass below.
+      if (orphans.length > 0) {
+        try {
+          const savedCreds = driveClient.loadSavedDriveConfig();
+          if (savedCreds?.clientId && savedCreds?.clientSecret && savedCreds?.refreshToken) {
+            const recDrive = driveClient.createDriveClient(savedCreds);
+            const rec = await jobRunner.reconcileOrphanReceipts(recDrive, config.WORK_ROOT, orphans, {
+              channelDefaults: savedCreds.channelDefaults || []
+            });
+            if (rec.adopted.length > 0) {
+              log.info(`[DeliveryRecovery] Receipt reconciliation adopted ${rec.adopted.length} Drive receipt(s): ${rec.adopted.map(a => `${a.jobId} (${a.taskId})`).join('; ')}`);
+              orphans = jobRunner.findOrphanedDriveDeliveries(config.WORK_ROOT);
+            }
+            for (const p of rec.parked) {
+              log.info(`[DeliveryRecovery] ${p.jobId} (${p.taskId || '?'}) parked: ${p.reason}; next retry next recovery cycle`);
+            }
+          } else {
+            log.warn('[DeliveryRecovery] No saved Drive credentials — receipt reconciliation skipped, orphan upload pass still runs');
+          }
+        } catch (err) {
+          log.warn(`[DeliveryRecovery] Receipt reconciliation failed (${err.message}); orphan upload pass still runs, retry next cycle`);
+        }
+      }
       let deliveredAny = false;
       for (const orphan of orphans) {
         if (stopping || abort.signal.aborted) break;
@@ -1599,6 +1644,9 @@ async function startCommand(args) {
           onlyExistingMaster: true
         });
         if (ranOrphanDrive) deliveredAny = true;
+        else {
+          log.info(`[DeliveryRecovery] Orphan upload attempt did not run this cycle for ${orphanWork.items.map(i => i.taskId || i.jobId).join(', ')} — row not claimable (closed/max-attempts/live-held) or scan found no candidate; masters preserved, retry next recovery cycle (60s), never abandoned`);
+        }
       }
       if (deliveredAny) continue;
     }

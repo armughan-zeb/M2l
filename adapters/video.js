@@ -137,6 +137,9 @@ async function render(job, scriptText, workDir, options = {}) {
     return stickman.render(job, scriptText, workDir, options);
   }
 
+  if (style.engine === ENGINES.ADAPTIVE) {
+    return require('./adaptiveExplainer').render(job, scriptText, workDir, options);
+  }
   if (style.engine === ENGINES.SAAS_PRESENTER) {
     return saasPresenter.render(job, scriptText, workDir, options);
   }

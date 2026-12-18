@@ -1,11 +1,11 @@
 ---
 name: vidzeo-muse-worker
-description: Unified Muse video production worker supporting One-Minute Documentary (`skills/documentary/SKILL.md`), 2D Stickman Cartoon Studio (`skills/stickman/SKILL.md`), and Vidnets SaaS Presenter (`skills/vidnets-saas/SKILL.md`), strictly routed by CMS channel style without Vidnets or OpenRouter.
+description: Unified Muse video production worker supporting One-Minute Documentary (`skills/documentary/SKILL.md`), 2D Stickman Cartoon Studio (`skills/stickman/SKILL.md`), Adaptive Explainer (`skills/adaptive-explainer/SKILL.md`), and Vidnets SaaS Presenter (`skills/vidnets-saas/SKILL.md`), strictly routed by CMS channel style without Vidnets or OpenRouter.
 ---
 
 # Vidzeo Muse Production Worker — Combined Skills
 
-This repository combines **three isolated video production styles** (index: `skills/README.md`) and the **Google Drive Queue Production workflow** for the Vidzeo CMS Muse worker (`muse-agent.js`), all driven dynamically by CMS channel settings (`targetDurationMinutes` from 1 min to 20+ min, neural voice, aspect ratio, captions, and script rules) with full stage/shot checkpoints:
+This repository combines **four isolated video production styles** (index: `skills/README.md`) and the **Google Drive Queue Production workflow** for the Vidzeo CMS Muse worker (`muse-agent.js`), all driven dynamically by CMS channel settings (`targetDurationMinutes` from 1 min to 20+ min, neural voice, aspect ratio, captions, and script rules) with full stage/shot checkpoints:
 
 1. **Documentary Style (`documentary`)** — implemented by [`one_minute_documentary/SKILL.md`](./one_minute_documentary/SKILL.md)
    - Scales shot counts and narration cleanly to the full CMS `targetDurationMinutes` (e.g. ~9 shots for 1 min, ~170 shots for 20 min).
@@ -24,7 +24,9 @@ This repository combines **three isolated video production styles** (index: `ski
    - `adapters/saasPresenter.js` builds the job locally in Remotion. The only creative requests are narration and optional visual research. No video generation or presenter footage is needed.
    - The presenter is SaaS-only: a presenter flag on documentary/stickman jobs is refused.
 
-4. **Drive Queue Production (`drive-queue-production`)** — implemented by [`drive-queue-production/SKILL.md`](./drive-queue-production/SKILL.md)
+4. **Adaptive Explainer (`adaptive-explainer`)** follows [the skill](./skills/adaptive-explainer/SKILL.md). Use Muse speech and a custom storyboard for each script in either canvas. The local Remotion renderer animates validated layer data. Keep every verified screenshot citation with the job.
+
+5. **Drive Queue Production (`drive-queue-production`)** — implemented by [`drive-queue-production/SKILL.md`](./drive-queue-production/SKILL.md)
    - Connects the Muse VM via Google Drive OAuth Connector (main account or shared access to the `Channels` root folder).
    - Strictly verifies each `<Channel Name>` subfolder, its `Titles & Production Queue` spreadsheet, and its `Videos/` subfolder.
    - Deduplicates fresh vs completed titles across both Sheet rows and `Videos/<TaskID>_video.mp4`, claims fresh rows with atomic lease locks, renders full queue batches (online with live CMS bridge progress or offline when laptop/CMS is off), saves validated 1080p MP4s as `<TaskID>_video.mp4` into `<Channel>/Videos/`, and marks `COMPLETED` with the Drive link so CMS **Saved in Drive -> Start Uploading Selected** can generate Pikgen thumbnails and upload later.

@@ -1,0 +1,5 @@
+name: drive-delivery
+title: Drive Delivery
+description: Sheet/pool auto-pick, lease renewal through upload and completion, checkpointed resumable Drive upload with receipt adoption, orphan recovery. Max-attempts and PLANNED rows stay human-gated.
+category: Work and knowledge
+include_in_prompt: true

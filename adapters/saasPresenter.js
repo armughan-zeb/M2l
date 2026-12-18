@@ -70,10 +70,10 @@ const SHARED_ASSETS = [
         ['vidnets-saas-ui-kit/assets/' + file, file])
 ];
 
-function prepareProject({ workDir, orientation, env = process.env }) {
+function prepareProject({ workDir, orientation, env = process.env, adaptiveRoot = null }) {
   const skillRoot = presenter.saasSkillRoot(env);
   const templateDir = path.join(skillRoot, PROJECT_BY_ORIENTATION[orientation.orientation]);
-  const projectDir = path.resolve(workDir, 'saas-animated-project');
+  const projectDir = path.resolve(workDir, adaptiveRoot ? 'adaptive-project' : 'saas-animated-project');
   fs.mkdirSync(path.join(projectDir, 'src'), {recursive:true});
   for (const name of ['package.json', 'remotion.config.ts', 'src/index.ts']) {
     fs.copyFileSync(path.join(templateDir, name), path.join(projectDir, name));
@@ -82,7 +82,9 @@ function prepareProject({ workDir, orientation, env = process.env }) {
     target:'ES2022',module:'ESNext',moduleResolution:'Bundler',jsx:'react-jsx',
     strict:true,skipLibCheck:true,resolveJsonModule:true,esModuleInterop:true,noEmit:true
   },include:['src']});
-  for (const [name, dest] of [['JobPresenter.tsx','Root.tsx'],['Host.tsx','Host.tsx'],['Panels.tsx','Panels.tsx']]) {
+  if (adaptiveRoot) {
+    fs.copyFileSync(path.join(adaptiveRoot,'Root.tsx'),path.join(projectDir,'src','Root.tsx'));
+  } else for (const [name, dest] of [['JobPresenter.tsx','Root.tsx'],['Host.tsx','Host.tsx'],['Panels.tsx','Panels.tsx']]) {
     fs.copyFileSync(path.join(skillRoot,name),path.join(projectDir,'src',dest));
   }
   materializeSharedAssets({projectDir, skillRoot});
@@ -194,57 +196,7 @@ async function render(job, scriptText, workDir, options = {}) {
     music: job.videoOptions?.musicEnabled !== false };
   writeJsonAtomic(path.join(projectDir, 'src', 'job.json'), data);
   writeJsonAtomic(path.join(workDir, 'presenter-storyboard.json'), {voice, ...data, envelope:undefined});
-  if (!options.skipDependencyInstall) {
-    onProgress(30, 'Checking Vidnets SaaS Remotion dependencies');
-    await ensureDependencies({ projectDir, templateDir, skillRoot, signal: options.signal, runFn });
-  }
-
-  const outputPath = path.resolve(workDir, 'video.mp4');
-  const browsers = browserCandidates(options.env || process.env);
-  const npxBin = process.platform === 'win32' ? 'npx.cmd' : 'npx';
-  const args = [
-    'remotion', 'render', 'src/index.ts', composition,
-    `--output=${outputPath}`,
-    '--codec=h264', '--crf=18', '--concurrency=3', '--timeout=120000', '--overwrite',
-  ];
-  onProgress(35, `Rendering Vidnets SaaS ${composition} (${orientation.width}x${orientation.height})`);
-  let maxFrame = -1;
-  const onLine = (line, control) => {
-    const match = String(line || '').match(/(\d+)\s*\/\s*(\d+)/);
-    if (!match) return;
-    const done = Number(match[1]) || 0;
-    const total = Number(match[2]) || 0;
-    if (done > maxFrame) {
-      maxFrame = done;
-      control?.touchActivity?.();
-    }
-    if (total > 0) onProgress(35 + Math.round((done / total) * 60), `Rendering Vidnets SaaS frames ${done}/${total}`);
-  };
-  if (typeof options.renderFn === 'function') {
-    await options.renderFn({ job, scriptText, workDir, projectDir, composition, orientation, outputPath, demo: false });
-  } else {
-    const launch = browser => runFn(commandLine(npxBin, browser ? [...args, `--browser-executable=${browser}`] : args), {
-      cwd: projectDir,
-      signal: options.signal,
-      timeoutMs: null,
-      inactivityTimeoutMs: Number(process.env.MUSE_REMOTION_INACTIVITY_MS) || 20 * 60 * 1000,
-      label: `Vidnets SaaS Remotion render (${composition})`,
-      onStdoutLine: onLine,
-      onStderrLine: onLine,
-      onSpawn: (spawn) => registerStageProcess(job.jobId, 'render', spawn),
-    });
-    try {
-      await launch(browsers[0]);
-    } catch (error) {
-      if (options.signal?.aborted || maxFrame > 0 || !/failed to launch|spawn .*EACCES|failed to start.*browser/i.test(error.message)) throw error;
-      if (!browsers[1]) throw new Error('SaaS browser launch failed. Check Chrome executable and runtime libraries. Narration retained.', { cause: error });
-      onProgress(35, 'Chrome launch failed. Trying another installed browser with the same narration');
-      await launch(browsers[1]);
-    }
-  }
-  if (!fs.existsSync(outputPath) || fs.statSync(outputPath).size === 0) {
-    throw new Error(`Vidnets SaaS render finished without producing ${outputPath}.`);
-  }
+  const outputPath = await renderComposition({job,scriptText,workDir,projectDir,templateDir,skillRoot,composition,orientation,options,onProgress,runFn});
 
   let probe = null;
   if (!options.skipProbe) {
@@ -300,7 +252,64 @@ async function render(job, scriptText, workDir, options = {}) {
   };
 }
 
+async function renderComposition({job,scriptText,workDir,projectDir,templateDir,skillRoot,composition,orientation,options,onProgress,runFn=runCommand,label='Vidnets SaaS'}) {
+  if (!options.skipDependencyInstall) {
+    onProgress(30, `Checking ${label} Remotion dependencies`);
+    await ensureDependencies({ projectDir, templateDir, skillRoot, signal: options.signal, runFn });
+  }
+
+  const outputPath = path.resolve(workDir, 'video.mp4');
+  const browsers = browserCandidates(options.env || process.env);
+  const npxBin = process.platform === 'win32' ? 'npx.cmd' : 'npx';
+  const args = [
+    'remotion', 'render', 'src/index.ts', composition,
+    `--output=${outputPath}`,
+    '--codec=h264', '--crf=18', '--concurrency=3', '--timeout=120000', '--overwrite',
+  ];
+  onProgress(35, `Rendering ${label} ${composition} (${orientation.width}x${orientation.height})`);
+  let maxFrame = -1;
+  const onLine = (line, control) => {
+    const match = String(line || '').match(/(\d+)\s*\/\s*(\d+)/);
+    if (!match) return;
+    const done = Number(match[1]) || 0;
+    const total = Number(match[2]) || 0;
+    if (done > maxFrame) {
+      maxFrame = done;
+      control?.touchActivity?.();
+    }
+    if (total > 0) onProgress(35 + Math.round((done / total) * 60), `Rendering ${label} frames ${done}/${total}`);
+  };
+  if (typeof options.renderFn === 'function') {
+    await options.renderFn({ job, scriptText, workDir, projectDir, composition, orientation, outputPath, demo: false });
+  } else {
+    const launch = browser => runFn(commandLine(npxBin, browser ? [...args, `--browser-executable=${browser}`] : args), {
+      cwd: projectDir,
+      signal: options.signal,
+      timeoutMs: null,
+      inactivityTimeoutMs: Number(process.env.MUSE_REMOTION_INACTIVITY_MS) || 20 * 60 * 1000,
+      label: `${label} Remotion render (${composition})`,
+      onStdoutLine: onLine,
+      onStderrLine: onLine,
+      onSpawn: (spawn) => registerStageProcess(job.jobId, 'render', spawn),
+    });
+    try {
+      await launch(browsers[0]);
+    } catch (error) {
+      if (options.signal?.aborted || maxFrame > 0 || !/failed to launch|spawn .*EACCES|failed to start.*browser/i.test(error.message)) throw error;
+      if (!browsers[1]) throw new Error('Remotion browser launch failed. Check Chrome executable and runtime libraries. Narration retained.', { cause: error });
+      onProgress(35, 'Chrome launch failed. Trying another installed browser with the same narration');
+      await launch(browsers[1]);
+    }
+  }
+  if (!fs.existsSync(outputPath) || fs.statSync(outputPath).size === 0) {
+    throw new Error(`${label} render finished without producing ${outputPath}.`);
+  }
+
+  return outputPath;
+}
+
 module.exports = {
+  renderComposition,
   SHARED_ASSETS,
   materializeSharedAssets,
   render,

@@ -108,9 +108,9 @@ async function runScriptCommand(command, job, workDir, { signal, onDetail, expan
 function buildScriptMessages(job) {
   const style = resolveVideoStyle(job);
   assertPresenterAllowed(job, style);
-  const targetMinutes = Math.max(1, Number(job.targetDurationMinutes) || 1);
+  const targetMinutes = Math.max(style.engine === ENGINES.ADAPTIVE ? .5 : 1, Number(job.targetDurationMinutes) || 1);
   const targetWords = Number(job.targetWordCount) || Math.round(targetMinutes * 150);
-  const minWords = minimumWords(job);
+  const minWords = style.engine === ENGINES.ADAPTIVE ? Math.round(targetMinutes*135) : minimumWords(job);
   const title = String(job.title || 'Untitled').trim();
   const premise = String(job.premise || job.description || '').trim();
   const hook = String(job.titlePackage?.hook || '').trim();
@@ -136,7 +136,12 @@ function buildScriptMessages(job) {
   const structureLine = structure.beats
     .map((b, i) => `${i + 1}) ${b.label} (~${Math.round(b.share * 100)}%)`)
     .join(', ');
-  const sys = isSaasPresenter
+  const sys = style.engine === ENGINES.ADAPTIVE ? [
+    'Write a bespoke Adaptive Explainer. Return only the spoken narration, no scene labels, markup or production notes.',
+    'Hook with a concrete problem in two seconds. Demonstrate the fix step by step with specific visual actions. End with one practical next step.',
+    'Write short, energetic complete sentences, about 150 words per minute. Use only supported product controls, facts and results. No invented numbers.',
+    rules
+  ].filter(Boolean).join('\n') : isSaasPresenter
     ? [
         'Write a Vidnets SaaS presenter script (skills/vidnets-saas/SKILL.md).',
         `Write an English explainer for ${targetMinutes} minutes. Target ${targetWords} words at natural speaking pace.`,
@@ -350,7 +355,7 @@ async function generateScript(job, workDir, { signal, onDetail, onProgress, infe
   }
 
   const style = resolveVideoStyle(job);
-  const operation = style.engine === ENGINES.STICKMAN ? 'stickman_script' : style.engine === ENGINES.SAAS_PRESENTER ? 'saas_presenter_script' : 'documentary_script';
+  const operation = style.engine === ENGINES.ADAPTIVE ? 'adaptive_explainer_script' : style.engine === ENGINES.STICKMAN ? 'stickman_script' : style.engine === ENGINES.SAAS_PRESENTER ? 'saas_presenter_script' : 'documentary_script';
   const targetMinutes = Math.max(1, Number(job.targetDurationMinutes) || 1);
   if (style.engine === ENGINES.DOCUMENTARY && targetMinutes >= SCRIPT_PARALLEL_MIN_MINUTES) {
     onProgress?.(12, `Generating ${style.label} narration via Muse inference (5 sections in parallel)`);
