@@ -105,6 +105,20 @@ async function runScriptCommand(command, job, workDir, { signal, onDetail, expan
   return normalized;
 }
 
+// Documentary long-VO pattern: per-section word budgets by share, summing
+// exactly to the target (largest section absorbs rounding), so a long
+// Adaptive script is written section by section instead of undershooting
+// as one blob.
+function adaptiveSectionBudgets(targetWords) {
+  const sections = [
+    ['hook', .08], ['problem', .12], ['step one', .20], ['step two', .20],
+    ['step three', .20], ['payoff', .12], ['close', .08]
+  ].map(([label, share]) => ({label, words: Math.max(1, Math.round(targetWords * share))}));
+  const drift = targetWords - sections.reduce((sum, x) => sum + x.words, 0);
+  sections.reduce((a, b) => b.words > a.words ? b : a).words += drift;
+  return sections;
+}
+
 function buildScriptMessages(job) {
   const style = resolveVideoStyle(job);
   assertPresenterAllowed(job, style);
@@ -144,6 +158,9 @@ function buildScriptMessages(job) {
     'Write a bespoke Adaptive Explainer. Return only the spoken narration, no scene labels, markup or production notes.',
     'Hook with a concrete problem in two seconds. Demonstrate the fix step by step with specific visual actions. End with one practical next step.',
     `Write short, energetic complete sentences for ${targetMinutes} minute(s) (target ~${targetWords} words, minimum ${minWords} words, since silence trimming compresses spoken audio). Use only supported product controls, facts and results. No invented numbers.`,
+    'Write section by section to these word budgets (each section at least its budget, budgets sum to the target): ' +
+      adaptiveSectionBudgets(targetWords).map(x => `${x.label} ${x.words} words`).join(', ') +
+      '. Do not return section labels; return only the spoken narration.',
     rules
   ].filter(Boolean).join('\n') : isSaasPresenter
     ? [
@@ -415,6 +432,7 @@ module.exports = {
   normalizeScriptResult,
   validateScript,
   buildScriptMessages,
+  adaptiveSectionBudgets,
   scriptBeatPlans,
   buildScriptBeatMessages,
   generateScriptParallel,

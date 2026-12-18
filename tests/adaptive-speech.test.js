@@ -193,4 +193,18 @@ test('short receipt is accepted from cache by narrate validation', async () => {
   assert.equal(speech.shortfallSeconds, 17.5);
 });
 
+test('adaptive section budgets sum exactly to target and reach the prompt', () => {
+  const script = require('../adapters/script');
+  for (const target of [93, 185, 370, 925, 1850]) {
+    const budgets = script.adaptiveSectionBudgets(target);
+    assert.equal(budgets.reduce((sum, x) => sum + x.words, 0), target);
+    assert.ok(budgets.every(x => x.words >= 1));
+  }
+  const msgs = script.buildScriptMessages({jobId: 'ad-budget', title: 'Long VO',
+    productionEngine: 'adaptive-explainer', videoMode: 'long', targetDurationMinutes: 5});
+  assert.match(msgs[0].content, /section by section to these word budgets/);
+  assert.match(msgs[0].content, /hook 74 words/);
+  assert.match(msgs[0].content, /close 74 words/);
+});
+
 test.after(() => fs.rmSync(dir, {recursive: true, force: true}));
