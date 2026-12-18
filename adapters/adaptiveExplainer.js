@@ -33,9 +33,12 @@ async function narrate({workDir,script,voice,minimumSeconds,signal}) {
   const wav = path.join(dir,'speech.wav');
   function read() {
     const data = JSON.parse(fs.readFileSync(path.join(dir,'timings.json'),'utf8'));
-    if (data.voice !== voice || !data.words.length || !(data.duration >= minimumSeconds) ||
+    // Short speech never fails (documentary fallback): a receipt below the
+    // minimum is valid when voice/words/hash check out; shortfall is labelled.
+    if (data.voice !== voice || !data.words.length || !(data.duration > 0) ||
         data.hash !== digest(fs.readFileSync(wav))) throw new Error('Invalid Adaptive Explainer speech cache');
-    return {...data,wav};
+    return {...data,wav,minimumSeconds,metMinimum:data.duration >= minimumSeconds,
+      shortfallSeconds:Math.max(0,minimumSeconds-data.duration)};
   }
   try { return read(); } catch { /* resume individual sentence takes */ }
   if (!available()) throw new Error('Adaptive Explainer needs the Muse TTS CLI and skill runtime on this worker.');
@@ -45,7 +48,6 @@ async function narrate({workDir,script,voice,minimumSeconds,signal}) {
       {signal,windowsHide:true,timeout:Math.max(900000,minimumSeconds*3000)});
   } catch (cause) {
     signal?.throwIfAborted();
-    if (cause.stderr?.includes('SHORT_SPEECH')) throw Object.assign(new Error('Measured speech still falls short at speed 100.'),{code:'SHORT_SPEECH'});
     throw new Error('Adaptive voice failed. Check Muse TTS and FFmpeg. Completed sentences are saved.',{cause});
   }
   return read();
@@ -129,7 +131,9 @@ async function render(job,scriptText,workDir,options={}) {
   const speech=await timedNarration(job,{script:scriptText,workDir,voice,minimumSeconds,signal:options.signal,engine},
     {...options,narrateFn:options.narrateFn || narrate,onScriptExpanded(text){scriptText=text;options.onScriptExpanded?.(text);}});
   const scenes=storyboard(speech.words,speech.duration);
-  if(!scenes.length || speech.duration<minimumSeconds) throw new Error('Adaptive narration has no usable timed scenes.');
+  if(!scenes.length) throw new Error('Adaptive narration has no usable timed scenes.');
+  if(speech.duration<minimumSeconds) onProgress(26,'Speech '+speech.duration.toFixed(1)+'s vs minimum '+
+    minimumSeconds+'s — proceeding (documentary fallback)');
   const voiceSilences=await checkMedia(speech.wav,options.signal,true);
   fs.copyFileSync(speech.wav,path.join(projectDir,'public/audio/speech.wav'));
   const sources=await attachScreens({job,scenes,workDir,projectDir,options:{...options,adaptive:true},onProgress});
@@ -145,12 +149,15 @@ async function render(job,scriptText,workDir,options={}) {
   const videoPath=await renderComposition({job,scriptText,workDir,projectDir,templateDir,skillRoot,composition,
     orientation,options,onProgress,label:'Adaptive Explainer'});
   const m=await ffmpeg.probeVideo(videoPath);
+  // Duration below the minimum is labelled, never a failure; canvas, fps,
+  // codecs and duration matching the measured speech are still verified.
   if(m.width!==orientation.width || m.height!==orientation.height || m.fps!==30 || m.videoCodec!=='h264' ||
-     m.audioCodec!=='aac' || !(m.duration>=minimumSeconds) || Math.abs(m.duration-speech.duration)>.35)
+     m.audioCodec!=='aac' || Math.abs(m.duration-speech.duration)>.35)
     throw new Error('Adaptive master failed the canvas, audio, codec or runtime checks.');
   const finalSilences=await checkMedia(videoPath,options.signal);
   const manifest={engine,style:engine,job_id:job.jobId,voice,speed:speech.speed,voice_sha256:speech.hash,
-    storyboard_sha256:digest(board),narration_seconds:speech.duration,duration_seconds:m.duration,
+    storyboard_sha256:digest(board),narration_seconds:speech.duration,duration_seconds:m.duration,minimumSeconds,
+    metMinimum:speech.duration>=minimumSeconds,shortfallSeconds:Math.max(0,minimumSeconds-speech.duration),
     silence_removed_seconds:speech.removedSeconds,voiceSilences,finalSilences,beats:scenes.length,sources,
     ...orientation,fps:30,decoded:true,reviewPerformed:false,factualAudit:null};
   writeJsonAtomic(path.join(workDir,'video.adaptive-explainer-manifest.json'),manifest);

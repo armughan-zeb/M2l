@@ -84,18 +84,48 @@ def assemble(speed):
 
 
 minimum = job['minimumSeconds']
-for speed in (106, 100):
+# Energetic floor: below this the voice stops sounding like the directed
+# young/energetic read. A bigger deficit is never a failure (documentary
+# fallback: proceed with the best measured track, label the shortfall).
+SPEED_FLOOR = 84
+attempts = []
+
+
+def measure(speed):
     track, words, raw = assemble(speed)
     duration = len(track) / (2 * rate)
-    if duration >= minimum:
-        break
+    attempts.append({'speed': speed, 'duration': round(duration, 3)})
+    return track, words, raw, duration
+
+
+track, words, raw, duration = measure(106)
+speed = 106
 if duration < minimum:
-    raise RuntimeError('SHORT_SPEECH')
+    track, words, raw, duration = measure(100)
+    speed = 100
+# Small deficit: duration scales ~inverse to speed, so one computed step
+# lands on the floor instead of failing the job. A second computed step
+# absorbs synthesis variance; never crawl below SPEED_FLOOR.
+rescues = 0
+while duration < minimum and rescues < 2:
+    computed = int(100 * duration / (minimum * 1.01)) if speed == 100 else \
+        int(speed * duration / (minimum * 1.01))
+    if computed >= speed:
+        computed = speed - 1
+    if computed < SPEED_FLOOR:
+        break  # proceed at speed 100; shortfall recorded in the receipt
+    speed = computed
+    track, words, raw, duration = measure(speed)
+    rescues += 1
+# Never fail on short speech: ship the best measured track and label it.
+met_minimum = duration >= minimum
+shortfall = round(max(0.0, minimum - duration), 3)
 wav = root / 'speech.wav'
 with wave.open(str(wav), 'wb') as f:
     f.setparams((1, 2, rate, 0, 'NONE', ''))
     f.writeframes(track)
-receipt = dict(voice=voice, speed=speed, words=words, duration=duration,
+receipt = dict(voice=voice, speed=speed, attempts=attempts, words=words, duration=duration,
+               minimumSeconds=minimum, metMinimum=met_minimum, shortfallSeconds=shortfall,
                rawSeconds=raw / (rate * 2), removedSeconds=(raw - len(track)) / (rate * 2) + .05*(len(sentences)-1),
                hash=digest(wav.read_bytes()))
 atomic(root / 'timings.json', json.dumps(receipt).encode())

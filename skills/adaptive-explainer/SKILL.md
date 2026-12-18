@@ -29,8 +29,17 @@ Use `adaptive_explainer_script` for narration, `saas_ui_sources` for verified UI
 - Muse TTS is the voice: `/opt/hatch/bin/tts speak --voice
   avocado_v2:vd2_r8_rep1k_0424_v068_28k_g5k` (Zippy Bell, masculine
   American, energetic) `--speed 106`. If narration lands under the
-  duration floor, drop to speed 100 before adding words; add at most
-  one grounded sentence for a substantial deficit.
+  duration floor, measure at speed 100, then rescue a small deficit
+  with one computed speed step (duration scales ~inverse to speed;
+  energetic floor 84, at most two computed steps) before adding words.
+  Short speech **never fails the job** (documentary fallback, user
+  order 2026-12-18: "dont fail it, let it go"): a deficit too large
+  for speed 84 ships the best measured track at speed 100, with
+  `metMinimum:false` and `shortfallSeconds` recorded in the receipt
+  and manifest and stated plainly in progress/logs. Script expansion
+  is best-effort improvement only — measured-pace targets, up to 3
+  persisted rounds, undershoot retried — and any still-short outcome
+  proceeds to render. Label the shortfall honestly; never block.
 - Synthesize **per sentence**, then remove silence per sentence:
   ffmpeg `silenceremove` at −42 dB, internal pauses > 0.05s removed,
   5 ms end fades, rejoin with 0.05s gaps.
