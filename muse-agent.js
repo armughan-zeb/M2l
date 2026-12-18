@@ -1711,7 +1711,8 @@ async function startCommand(args) {
       const autoDriveQueue = process.env.MUSE_AUTO_DRIVE_QUEUE !== '0' && args['no-drive-fallback'] !== true;
       if (claim.reason === 'idle' && lastActiveState !== false &&
           (args['drive-queue'] === true || claim.driveQueuePending === true || autoDriveQueue)) {
-        const dueForDriveScan = Boolean(driveCandidate) || (Date.now() - lastIdleDrivePassAt >= 30_000);
+        const idleDriveIntervalMs = claim.driveQueuePending === true ? 10_000 : 30_000;
+        const dueForDriveScan = Boolean(driveCandidate) || (Date.now() - lastIdleDrivePassAt >= idleDriveIntervalMs);
         if (dueForDriveScan) {
           lastIdleDrivePassAt = Date.now();
           if (claim.driveQueuePending === true) nextIdleScanAt = 0;

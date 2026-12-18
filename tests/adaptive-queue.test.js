@@ -85,4 +85,28 @@ test('workers without the speech runtime leave adaptive tasks in the queue',t=>{
   status.mock.mockImplementation(()=>true);
   assert.equal(client.orderedSheetCandidates(candidates).length,2);
 });
+test('Adaptive Explainer script targets silence-trimmed word count and expands beyond a single sentence',async()=>{
+  const script=require('../adapters/script');
+  const {timedNarration}=require('../lib/animatedPresenter');
+  const job={jobId:'ad-short-1',title:'Shorts Retention',productionEngine:'adaptive-explainer',videoMode:'shorts',targetDurationMinutes:1};
+  const msgs=script.buildScriptMessages(job);
+  assert.match(msgs[0].content,/target ~185 words, minimum 165 words/);
+  assert.match(msgs[1].content,/TARGET_DURATION_MINUTES: 1 \(~185 words target, >= 165 words\)/);
+  let expandPayload=null;
+  const workDir=fs.mkdtempSync(path.join(dir,'expand-'));
+  const initial='Short opening hook sentence.';
+  const expanded=Array.from({length:195},(_,i)=>'word'+i).join(' ')+'.';
+  await timedNarration(job,{script:initial,voice:styles.ADAPTIVE_VOICE,minimumSeconds:60,workDir,engine:'adaptive-explainer'},{
+    narrateFn:async({script:s})=>{
+      if(s!==expanded)throw Object.assign(new Error('short'),{code:'SHORT_SPEECH'});
+      return {wav:path.join(workDir,'speech.wav'),duration:61,words:[{text:'word0',start:0,end:1}],speed:100,hash:'h'};
+    },
+    inferFn:async req=>{
+      expandPayload=JSON.parse(req.messages.at(-1).content);
+      return expanded;
+    }
+  });
+  assert.ok(expandPayload.targetWords>=189);
+  assert.doesNotMatch(expandPayload.request,/add one useful grounded sentence/i);
+});
 test.after(()=>fs.rmSync(dir,{recursive:true,force:true}));

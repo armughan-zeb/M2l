@@ -108,9 +108,13 @@ async function runScriptCommand(command, job, workDir, { signal, onDetail, expan
 function buildScriptMessages(job) {
   const style = resolveVideoStyle(job);
   assertPresenterAllowed(job, style);
-  const targetMinutes = Math.max(style.engine === ENGINES.ADAPTIVE ? .5 : 1, Number(job.targetDurationMinutes) || 1);
-  const targetWords = Number(job.targetWordCount) || Math.round(targetMinutes * 150);
-  const minWords = style.engine === ENGINES.ADAPTIVE ? Math.round(targetMinutes*135) : minimumWords(job);
+  const isAdaptive = style.engine === ENGINES.ADAPTIVE;
+  const targetMinutes = Math.max(isAdaptive ? .5 : 1, Number(job.targetDurationMinutes) || 1);
+  // Adaptive Explainer strips silences (>50ms) in speech.py, compressing ~15-20%
+  // off raw duration; target ~185 words/min so the first narration pass meets
+  // minimumSeconds cleanly without triggering SHORT_SPEECH.
+  const targetWords = Number(job.targetWordCount) || Math.round(targetMinutes * (isAdaptive ? 185 : 150));
+  const minWords = isAdaptive ? Math.round(targetMinutes * 165) : minimumWords(job);
   const title = String(job.title || 'Untitled').trim();
   const premise = String(job.premise || job.description || '').trim();
   const hook = String(job.titlePackage?.hook || '').trim();
@@ -136,10 +140,10 @@ function buildScriptMessages(job) {
   const structureLine = structure.beats
     .map((b, i) => `${i + 1}) ${b.label} (~${Math.round(b.share * 100)}%)`)
     .join(', ');
-  const sys = style.engine === ENGINES.ADAPTIVE ? [
+  const sys = isAdaptive ? [
     'Write a bespoke Adaptive Explainer. Return only the spoken narration, no scene labels, markup or production notes.',
     'Hook with a concrete problem in two seconds. Demonstrate the fix step by step with specific visual actions. End with one practical next step.',
-    'Write short, energetic complete sentences, about 150 words per minute. Use only supported product controls, facts and results. No invented numbers.',
+    `Write short, energetic complete sentences for ${targetMinutes} minute(s) (target ~${targetWords} words, minimum ${minWords} words, since silence trimming compresses spoken audio). Use only supported product controls, facts and results. No invented numbers.`,
     rules
   ].filter(Boolean).join('\n') : isSaasPresenter
     ? [
