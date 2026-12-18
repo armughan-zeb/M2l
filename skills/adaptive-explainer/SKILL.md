@@ -1,4 +1,4 @@
-# Adaptive Explainer — bespoke motion-graphics video
+# Adaptive Explainer — professional SaaS explainer, bespoke motion graphics
 
 Select `adaptive-explainer` in CMS Muse mode. Both Sheet jobs and CMS jobs use `adapters/adaptiveExplainer.js`. The worker advertises support for each orientation when the local Muse speech executable and skill files are installed.
 
@@ -23,6 +23,49 @@ Use `adaptive_explainer_script` for narration, `saas_ui_sources` for verified UI
 - **Real frames/screenshots where needed.** Show the actual product UI
   the narration names, verified (below). Drawn graphics explain verbs;
   they are never passed off as real UI.
+
+
+## Professional SaaS explainer style (user order 2026-12-18)
+
+- Deep navy/slate stage, glass cards, soft shadows, clean professional
+  typography, one vivid accent per beat, white headline text. Polished
+  product-demo feel, never a generic template.
+- **Component per beat** from the catalogue in
+  `adapters/adaptiveExplainer.js`: hero, stat (progress ring), checklist,
+  comparison (split + VS), workflow (nodes + draw-on line), browser-frame,
+  logo-chip, progress, callout (draw-on arrow), operator-pill, timeline,
+  end-card (CTA). **No component repeats on consecutive beats** and no
+  identical layout hash — enforced locally by rotation, never by failing.
+- **Background unique per beat**: mesh-gradient, dot-grid, glow-orbs,
+  diagonal, rings, blueprint-grid, aurora, spotlight, contour, halftone,
+  beam, vignette-grid (per-index hue/angle shift beyond the catalogue).
+- Effects for engagement: spring entries, staggered reveals, count-ups,
+  draw-on lines/arrows, punch-in zoom + slow pan on screenshots, check
+  ticks, progress fills. Motion every second; captions karaoke, clear of
+  mobile zones; music/whoosh low under voice.
+- **Real logos**: official press/brand pages first, Wikimedia second,
+  visually verified, provenance recorded, rendered as a white logo chip.
+  Never draw/trace/generate a logo; no verified logo means a text
+  wordmark chip on a labelled illustration beat.
+
+## Parallel workers (like documentaries)
+
+- **Script (long, >= 2 min)**: sections written by parallel workers,
+  bounded to 4, per-section word budgets summing exactly to the
+  ~185 wpm target, one retry of failed sections, deterministic order,
+  single-pass fallback. Shorts stay single-pass.
+- **Storyboard design**: batches of 4 beats designed concurrently
+  (cap 4 = pool size), allSettled + one retry, per-batch checkpoints
+  (cached batches never re-asked), order deterministic.
+- **TTS**: sentence takes synthesized with 4 bounded threads, per-key
+  cache locks, unique atomic temps, deterministic assembly; computed-
+  speed rescue and shortfall labelling unchanged.
+- **Screenshot/logo sourcing**: accepts/conversions in parallel (cap 4),
+  synchronous scene/logo reservations prevent double-claims; failures
+  fall back to labelled illustration.
+- Manifest records `parallel.{design,tts,sourcing}` with concurrency,
+  max in-flight and wall ms — parallelism is proven by numbers, not
+  claimed. Components/backgrounds per beat are in the manifest too.
 
 ## Voice — young, energetic, silence removed
 
@@ -117,3 +160,45 @@ Use `adaptive_explainer_script` for narration, `saas_ui_sources` for verified UI
   silence removed, beat count, verified screenshots (beat / source /
   what it shows) vs illustration beats.
 - For CMS jobs, follow the existing Drive destination, lease and receipt contract. Keep the master private. Report the measured quiet intervals and any manual inspection actually completed. Automated renders record technical checks separately from human review.
+
+## CMS progress logging (documentary standard, all skills)
+
+Real-time progress to the CMS through the existing
+progress/heartbeat/outbox path (`lib/jobRunner.js` forwards every
+`onProgress` event; offline events queue and replay in order). Use the
+shared reporter `lib/progress.js` (`createProgressReporter`) — do not
+invent per-engine copies.
+
+- **True stage names, engine-prefixed** (`[documentary]`,
+  `[adaptive-explainer]`, `[vidnets-saas]`, `[2d-stickman]`): script,
+  narration/TTS, sourcing, design/choreography, render, verify, upload,
+  receipt. Upload state is distinct from render (99% + live upload
+  percent until the Drive receipt verifies; 100 only on verified
+  master + receipt).
+- **Percent tied to real work, monotonic**: counts done/total for
+  sections, sentence takes, beats/shots, design batches, frames
+  (`createFrameProgressReporter`), screens attempted/landed (media
+  attempted/landed/on-topic kept separate), upload percent.
+- **Parallel stages report workers**: sections/batches/takes done+total
+  and workers in flight (cap 4), retries labelled.
+- **No silent stages, no lying labels**: voice, speed, measured
+  duration, shortfall, screenshot/logo landed counts and illustration
+  fallback stated plainly; manifest labels match what actually ran.
+- **Throttled, not spammed**: stage change, percent/count change, or
+  ~2.5s heartbeat; keepalives and failures carry `advancing:false` so
+  they never masquerade as progress. Errors name the stage.
+
+## Drive media routing (Longs / Shorts)
+
+Per channel, masters route by CMS mode only (`resolveVideoMode`:
+orientation/mode/format/aspect or width+height, conflict fails closed,
+never a duration guess): long/landscape saves to `<channel>/Longs`,
+shorts/portrait to `<channel>/Shorts`. The mode folder is created if
+missing; duplicate mode folders are a plain error, never a silent
+pick. Legacy `<channel>/Videos` is read-only fallback for existing
+masters, receipts and dedupe — new saves never go there and nothing
+is moved or deleted. Sheet names are unchanged. Progress/CMS logs
+name the destination (`<channel>/Longs` or `<channel>/Shorts`).
+All engines share `resolveChannelTarget` in `lib/driveClient.js`.
+
+Style default (Dec 18, 2026): DARK background stage (deep navy/slate, brand-tinted unique background per beat), image-led beats (>=70% beats carry a real image/screenshot, hero-sized, source-labelled), adaptive non-templated compositions, light text, captions on dark pill contrast-checked.

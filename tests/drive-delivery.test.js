@@ -69,6 +69,13 @@ function createMockDriveState() {
       sheetValues.set(spreadsheetId, rows);
       return { source: 'drive_csv', sheetsApiDisabled: true };
     },
+    async createFolder({ name, parentId }) {
+      const id = `fld_created_${String(nextSeq++).padStart(4, '0')}`;
+      const rec = { id, name, mimeType: driveClient.FOLDER_MIME, parents: [parentId],
+        webViewLink: `https://drive.google.com/drive/folders/${id}` };
+      files.set(id, rec);
+      return rec;
+    },
     async uploadFileResumable({ parentId, name, filePath, appProperties = {} }) {
       const stat = fs.statSync(filePath);
       const id = `drv_uploaded_${String(nextSeq++).padStart(4, '0')}`;
@@ -179,7 +186,9 @@ test('bridge job with saveToDrive uploads directly to Google Drive Videos folder
   assert.equal(res.destination, 'google_drive');
   assert.ok(res.driveDelivery?.fileId);
   assert.equal(res.driveDelivery.fileName, 'What Happens Seconds After Death - AD010.mp4');
-  assert.equal(res.driveDelivery.videosFolderId, videosFolderId);
+  assert.equal(res.driveDelivery.videosFolderName, 'Longs');
+  assert.notEqual(res.driveDelivery.videosFolderId, videosFolderId, 'new long saves never go to legacy Videos');
+  assert.equal(files.get(res.driveDelivery.videosFolderId)?.name, 'Longs');
   assert.ok(completedPayload?.body?.driveDelivery?.fileId, 'CMS complete() must receive driveDelivery receipt');
 
   const sheetAfter = driveClient.parseSheetRows(sheetValues.get(sheetId));
@@ -347,7 +356,8 @@ test('multi-worker Sheet claim verification prioritizes QUEUED, prevents duplica
   });
   assert.equal(delivRes.destination, 'google_drive');
   assert.equal(delivRes.cmsOfflineDeferred, true);
-  assert.equal([...files.values()].some(f => f.name === 'CMS Submitted Priority Title - AD012.mp4' && f.parents.includes(videosFolderId)), true);
+  assert.equal([...files.values()].some(f => f.name === 'CMS Submitted Priority Title - AD012.mp4'
+    && f.parents.some(pid => files.get(pid)?.name === 'Longs')), true, 'long master saved in Longs, not legacy Videos');
 
   cmsOnline = true;
   const replay = await jobRunner.flushCompletedReceipts(flakyCmsClient);

@@ -8,7 +8,8 @@ const videoStyle = require('../lib/videoStyle');
 
 test('driveClient exposes separate Long and Shorts sheet & folder defaults', () => {
   assert.equal(driveClient.TITLES_SHEET_NAME, 'Titles & Production Queue');
-  assert.equal(driveClient.VIDEOS_FOLDER_NAME, 'Videos');
+  assert.equal(driveClient.VIDEOS_FOLDER_NAME, 'Longs');
+  assert.equal(driveClient.LEGACY_VIDEOS_FOLDER_NAME, 'Videos');
   assert.equal(driveClient.SHORTS_TITLES_SHEET_NAME, 'Shorts Titles & Production Queue');
   assert.equal(driveClient.SHORTS_VIDEOS_FOLDER_NAME, 'Shorts');
 });
@@ -72,7 +73,7 @@ test('driveQueue.buildOfflineDriveJob builds conflict-free Shorts and SaaS Prese
     rootFolderId: 'root_folder_0001',
     target: {
       channelFolder: { id: 'fld_ch_vs_0001', name: 'Vidnets Studio' },
-      videosFolder: { id: 'fld_vs_videos_01', name: 'Videos' },
+      videosFolder: { id: 'fld_vs_videos_01', name: 'Longs' },
       sheetFile: { id: 'sht_vs_long_01', name: 'Titles & Production Queue' },
       videoMode: 'long'
     },
@@ -83,7 +84,7 @@ test('driveQueue.buildOfflineDriveJob builds conflict-free Shorts and SaaS Prese
   assert.equal(saasLongJob.videoMode, 'long');
   assert.equal(saasLongJob.width, 1920);
   assert.equal(saasLongJob.height, 1080);
-  assert.equal(saasLongJob.drive.videosFolderName, 'Videos');
+  assert.equal(saasLongJob.drive.videosFolderName, 'Longs');
   assert.equal(saasLongJob.drive.titlesSheetName, 'Titles & Production Queue');
   const parsedSaasLongStyle = videoStyle.resolveVideoStyle(saasLongJob);
   const parsedSaasLongMode = videoStyle.resolveVideoMode(saasLongJob, parsedSaasLongStyle);

@@ -19,6 +19,7 @@ const { writeJsonAtomic } = require('../lib/config');
 const { resolveScriptStructure, SCRIPT_STRUCTURES } = require('../lib/variation');
 const { resolveVideoStyle, assertPresenterAllowed, ENGINES } = require('../lib/videoStyle');
 const { inferWithMuse, resolveOverrideCommand } = require('../lib/museBridgeInfer');
+const { mapLimit } = require('../lib/parallel');
 
 function minimumWords(job) {
   return minimumScriptWords(job.targetDurationMinutes || 1);
@@ -306,7 +307,7 @@ async function generateScriptParallel(job, workDir, { signal, onDetail, onProgre
     const text = String(reply.data || '').trim();
     if (!text) throw new Error(`Beat ${plan.id} returned empty narration`);
     done.add(plan.id);
-    onProgress?.(12 + Math.round((done.size / plans.length) * 80), `Narration: ${done.size}/${plans.length} sections ready`);
+    onProgress?.(15 + Math.round((done.size / plans.length) * 75), `Narration sections ${done.size}/${plans.length} ready · parallel workers (cap 4)`);
     return { id: plan.id, text, inferRequestId: reply.id };
   };
   let results = await Promise.allSettled(plans.map(runBeat));
@@ -328,6 +329,85 @@ async function generateScriptParallel(job, workDir, { signal, onDetail, onProgre
     sections,
     inferRequestIds: sections.map((s) => s.inferRequestId),
   };
+}
+
+
+// Adaptive long scripts mirror the documentary pattern: sections written
+// by parallel workers (bounded to the 4-worker pool), one retry of failed
+// sections, deterministic order, per-section word budgets summing exactly
+// to the target. Shorts stay single-pass (fan-out overhead, no gain).
+const ADAPTIVE_PARALLEL_MIN_MINUTES = 2;
+const ADAPTIVE_SECTION_BRIEFS = {
+  hook: 'Open on the concrete problem in two seconds; name the product and the pain.',
+  problem: 'Show why the obvious approach wastes time; one specific failed attempt.',
+  'step one': 'First fix step: exact control, exact action, what changes on screen.',
+  'step two': 'Second fix step: exact control, exact action, what changes on screen.',
+  'step three': 'Third fix step: exact control, exact action, what changes on screen.',
+  payoff: 'The result the viewer can verify; no invented metrics.',
+  close: 'One practical next step the viewer can do now.'
+};
+
+function adaptiveSectionPlans(job) {
+  const targetMinutes = Math.max(.5, Number(job.targetDurationMinutes) || 1);
+  const targetWords = Number(job.targetWordCount) || Math.round(targetMinutes * 185);
+  return adaptiveSectionBudgets(targetWords).map((section, index) => ({
+    ...section, index, id: section.label.replace(/\s+/g, '-'),
+    brief: ADAPTIVE_SECTION_BRIEFS[section.label] || ''
+  }));
+}
+
+function buildAdaptiveSectionMessages(job, plan, plans) {
+  const title = String(job.title || 'Untitled').trim();
+  const premise = String(job.premise || job.description || '').trim();
+  const rules = String(job.channel?.scriptSettings?.rules || '').trim();
+  const outline = plans.map(p => `${p.index + 1}) ${p.label} (~${p.words} words)`).join(', ');
+  const sys = [
+    `You are writing section ${plan.index + 1} of ${plans.length} of one continuous Adaptive Explainer narration (professional SaaS explainer, young energetic voice).`,
+    `The full narration runs: ${outline}. You write ONLY the ${plan.label} section, at least ${plan.words} words (silence trimming compresses speech, so do not undershoot).`,
+    'Short, energetic complete sentences. Specific visual actions and exact product controls. Only supported facts; never invent metrics, prices, button names or benchmarks.',
+    'Return only spoken narration for this section: no labels, markup or production notes. No whole-video introduction except in the first section, no conclusion except in the last.',
+    rules
+  ].filter(Boolean).join('\n');
+  const user = [`TITLE: ${title}`, premise ? `PREMISE: ${premise}` : '',
+    `YOUR SECTION: ${plan.label} — ${plan.brief}`,
+    `Write only this section, at least ${plan.words} words.`].filter(Boolean).join('\n\n');
+  return [{role: 'system', content: sys}, {role: 'user', content: user}];
+}
+
+async function generateAdaptiveScriptParallel(job, workDir, {signal, onDetail, onProgress, inferFn} = {}) {
+  const plans = adaptiveSectionPlans(job);
+  const done = new Set();
+  const runSection = async (plan) => {
+    const reply = await inferWithMuse({
+      operation: 'adaptive_explainer_script', kind: 'text',
+      messages: buildAdaptiveSectionMessages(job, plan, plans),
+      jobId: job.jobId, workDir, timeoutMs: SCRIPT_BEAT_TIMEOUT_MS, signal, inferFn, json: false
+    });
+    const text = String(reply.data || '').trim();
+    if (!text) throw new Error(`Adaptive section ${plan.id} returned empty narration`);
+    done.add(plan.id);
+    onProgress?.(15 + Math.round((done.size / plans.length) * 75),
+      `Adaptive narration sections ${done.size}/${plans.length} ready · parallel workers (cap 4)`);
+    return {id: plan.id, label: plan.label, text, words: text.split(/\s+/).length,
+      budget: plan.words, inferRequestId: reply.id};
+  };
+  let {results, stats} = await mapLimit(plans, 4, runSection);
+  let failed = plans.filter((_, i) => results[i].status === 'rejected');
+  let retried = 0;
+  if (failed.length) {
+    retried = failed.length;
+    onDetail?.(`Retrying ${failed.length} Adaptive narration section(s)`);
+    const retry = await mapLimit(failed, 4, runSection);
+    retry.results.forEach((r, i) => { results[plans.indexOf(failed[i])] = r; });
+    stats = {...stats, maxInFlight: Math.max(stats.maxInFlight, retry.stats.maxInFlight),
+      wallMs: stats.wallMs + retry.stats.wallMs};
+    failed = plans.filter((_, i) => results[i].status === 'rejected');
+  }
+  if (failed.length) throw new Error(`Adaptive narration sections failed: ${failed.map(p => p.id).join(', ')}`);
+  const sections = plans.map((plan, i) => results[i].value);
+  return {scriptText: sections.map(x => x.text).join('\n\n'), sections,
+    inferRequestIds: sections.map(x => x.inferRequestId),
+    parallel: {...stats, retried}};
 }
 
 function saveScript(workDir, scriptText, meta = {}) {
@@ -378,6 +458,23 @@ async function generateScript(job, workDir, { signal, onDetail, onProgress, infe
   const style = resolveVideoStyle(job);
   const operation = style.engine === ENGINES.ADAPTIVE ? 'adaptive_explainer_script' : style.engine === ENGINES.STICKMAN ? 'stickman_script' : style.engine === ENGINES.SAAS_PRESENTER ? 'saas_presenter_script' : 'documentary_script';
   const targetMinutes = Math.max(1, Number(job.targetDurationMinutes) || 1);
+  if (style.engine === ENGINES.ADAPTIVE && targetMinutes >= ADAPTIVE_PARALLEL_MIN_MINUTES) {
+    onProgress?.(12, `Generating ${style.label} narration via Muse inference (sections in parallel)`);
+    try {
+      const parallel = await generateAdaptiveScriptParallel(job, workDir, {signal, onDetail, onProgress, inferFn});
+      const check = validateScript(parallel.scriptText, job);
+      if (!check.ok) throw new Error(check.error);
+      if (check.warnings.length) onDetail?.(check.warnings.join('; '));
+      saveScript(workDir, parallel.scriptText, {engine: 'muse-inference-parallel', operation,
+        inferRequestIds: parallel.inferRequestIds, words: check.words, parallel: parallel.parallel});
+      onDetail?.(`Narration ready (${check.words} words, ${parallel.sections.length} parallel sections, max ${parallel.parallel.maxInFlight} in flight)`);
+      return {scriptText: parallel.scriptText, words: check.words, resumed: false,
+        meta: {engine: 'muse-inference-parallel', operation, inferRequestIds: parallel.inferRequestIds,
+          parallel: parallel.parallel, publishable: true}};
+    } catch (error) {
+      onDetail?.(`Parallel Adaptive narration failed (${String(error.message).slice(0, 200)}); falling back to a single narration request`);
+    }
+  }
   if (style.engine === ENGINES.DOCUMENTARY && targetMinutes >= SCRIPT_PARALLEL_MIN_MINUTES) {
     onProgress?.(12, `Generating ${style.label} narration via Muse inference (5 sections in parallel)`);
     try {
@@ -436,6 +533,10 @@ module.exports = {
   scriptBeatPlans,
   buildScriptBeatMessages,
   generateScriptParallel,
+  adaptiveSectionPlans,
+  buildAdaptiveSectionMessages,
+  generateAdaptiveScriptParallel,
+  ADAPTIVE_PARALLEL_MIN_MINUTES,
   generateScript,
   saveScript,
   readSavedScript,

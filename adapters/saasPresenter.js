@@ -176,12 +176,12 @@ async function render(job, scriptText, workDir, options = {}) {
     throw new Error(`Vidnets SaaS skill runtime is incomplete; missing: ${runtime.missing.join(', ')}`);
   }
 
-  onProgress(21, 'Preparing the animated presenter and motion graphics');
+  onProgress(21, '[vidnets-saas] Preparing animated presenter and motion graphics');
   const { projectDir, skillRoot, templateDir } = prepareProject({workDir,orientation,env:options.env || process.env});
   assertNoForbiddenCompositionCode(projectDir);
   const minimumSeconds = Number(job.minimumDurationSeconds || job.minimumSeconds || job.requirements?.minimumSeconds ||
     (job.targetDurationMinutes ? Number(job.targetDurationMinutes) * 60 : 0));
-  onProgress(23, `Preparing ${voice} narration and word timings`);
+  onProgress(23, `[vidnets-saas] Synthesizing narration (${voice}) and word timings`);
   const speech = await timedNarration(job, {
     script: scriptText, voice, workDir, skillRoot, minimumSeconds,
     signal: options.signal, pythonBin: options.pythonBin,
@@ -189,7 +189,7 @@ async function render(job, scriptText, workDir, options = {}) {
   const scenes = storyboard(speech.words, speech.duration);
   if (!scenes.length) throw new Error('Presenter narration has no timed scenes.');
   fs.copyFileSync(speech.wav, path.join(projectDir, 'public', 'audio', 'speech.wav'));
-  onProgress(27, `Timed ${scenes.length} scenes to ${speech.duration.toFixed(1)}s of speech`);
+  onProgress(27, `[vidnets-saas] Timed ${scenes.length} scenes to ${speech.duration.toFixed(1)}s measured speech`);
   const sources = await attachScreens({job, scenes, workDir, projectDir, options, onProgress});
   const data = {composition, fps, width:orientation.width, height:orientation.height, scenes,
     envelope:speech.envelope, captions: job.videoOptions?.captionsEnabled !== false,
@@ -234,7 +234,7 @@ async function render(job, scriptText, workDir, options = {}) {
   };
   const manifestPath = path.join(workDir, 'video.saas-presenter-manifest.json');
   writeJsonAtomic(manifestPath, manifest);
-  onProgress(100, 'Vidnets SaaS render finished');
+  onProgress(100, `[vidnets-saas] Verified master · ${scenes.length} scenes · ${sources.length} real assets`);
   return {
     videoPath: outputPath,
     thumbnailPath: '',
@@ -277,7 +277,14 @@ async function renderComposition({job,scriptText,workDir,projectDir,templateDir,
       maxFrame = done;
       control?.touchActivity?.();
     }
-    if (total > 0) onProgress(35 + Math.round((done / total) * 60), `Rendering ${label} frames ${done}/${total}`);
+    if (total > 0) {
+      const pct = 35 + Math.round((done / total) * 60);
+      // Real-time but not spammy: emit on >=2% steps and at completion.
+      if (pct >= (onLine.lastPct || 0) + 2 || done >= total) {
+        onLine.lastPct = pct;
+        onProgress(pct, `Rendering ${label} frames ${done}/${total}`);
+      }
+    }
   };
   if (typeof options.renderFn === 'function') {
     await options.renderFn({ job, scriptText, workDir, projectDir, composition, orientation, outputPath, demo: false });

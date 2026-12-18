@@ -5,8 +5,10 @@ import os
 import re
 import subprocess
 import sys
+import threading
 import time
 import wave
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 root = Path(sys.argv[1])
@@ -25,12 +27,23 @@ def digest(data):
 
 
 def atomic(file, data):
-    temp = file.with_suffix('.partial')
+    # Unique temp per writer: parallel takes never share a partial file.
+    temp = file.with_suffix(f'.partial-{os.getpid()}-{threading.get_ident()}')
     temp.write_bytes(data)
     os.replace(temp, file)
 
 
-def take(sentence, speed):
+# One lock per cache key so duplicate sentences cannot race the same mp3.
+_key_locks = {}
+_key_locks_guard = threading.Lock()
+
+
+def key_lock(key):
+    with _key_locks_guard:
+        return _key_locks.setdefault(key, threading.Lock())
+
+
+def _take(sentence, speed):
     key = digest(json.dumps([voice, speed, sentence]).encode())
     pcm, meta = cache / (key + '.pcm'), cache / (key + '.json')
     if pcm.exists() and meta.exists():
@@ -65,10 +78,41 @@ def take(sentence, speed):
     return data, len(raw)
 
 
+def take(sentence, speed):
+    key = digest(json.dumps([voice, speed, sentence]).encode())
+    with key_lock(key):
+        return _take(sentence, speed)
+
+
+TTS_WORKERS = 4
+parallel_stats = {'workers': TTS_WORKERS, 'maxInFlight': 0, 'assembleSeconds': 0.0}
+_in_flight = 0
+_in_flight_lock = threading.Lock()
+
+
 def assemble(speed):
+    # Sentence takes synthesize in parallel (bounded, like documentary
+    # section workers); assembly order stays deterministic.
+    global _in_flight
+    started = time.time()
+
+    def tracked(sentence):
+        global _in_flight
+        with _in_flight_lock:
+            _in_flight += 1
+            parallel_stats['maxInFlight'] = max(parallel_stats['maxInFlight'], _in_flight)
+        try:
+            return take(sentence, speed)
+        finally:
+            with _in_flight_lock:
+                _in_flight -= 1
+
+    with ThreadPoolExecutor(max_workers=TTS_WORKERS) as pool:
+        takes = list(pool.map(tracked, sentences))
+    parallel_stats['assembleSeconds'] = round(
+        parallel_stats['assembleSeconds'] + time.time() - started, 3)
     track, words, raw = bytearray(), [], 0
-    for sentence in sentences:
-        data, size = take(sentence, speed)
+    for sentence, (data, size) in zip(sentences, takes):
         raw += size
         if track:
             track.extend(bytes(rate // 10))
@@ -124,7 +168,7 @@ wav = root / 'speech.wav'
 with wave.open(str(wav), 'wb') as f:
     f.setparams((1, 2, rate, 0, 'NONE', ''))
     f.writeframes(track)
-receipt = dict(voice=voice, speed=speed, attempts=attempts, words=words, duration=duration,
+receipt = dict(voice=voice, speed=speed, attempts=attempts, parallel=parallel_stats, words=words, duration=duration,
                minimumSeconds=minimum, metMinimum=met_minimum, shortfallSeconds=shortfall,
                rawSeconds=raw / (rate * 2), removedSeconds=(raw - len(track)) / (rate * 2) + .05*(len(sentences)-1),
                hash=digest(wav.read_bytes()))
