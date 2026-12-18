@@ -71,3 +71,59 @@ test('mode conflict fails closed before routing', () => {
   assert.equal(driveClient.folderNameForMode(resolveVideoMode({ mode: 'portrait' }).mode), 'Shorts');
   assert.equal(driveClient.folderNameForMode(resolveVideoMode({ aspect: '16:9' }).mode), 'Longs');
 });
+
+test('resolveDriveCredentials refreshes live sharedQueueSheetId and channelDefaults from CMS over stale local file', async () => {
+  const fs = require('node:fs');
+  const os = require('node:os');
+  const path = require('node:path');
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'drive-cred-refresh-'));
+  const prevDriveFile = process.env.MUSE_DRIVE_FILE;
+  const prevEnv = {};
+  for (const k of ['MUSE_DRIVE_CLIENT_ID', 'MUSE_DRIVE_CLIENT_SECRET', 'MUSE_DRIVE_REFRESH_TOKEN']) {
+    prevEnv[k] = process.env[k];
+    delete process.env[k];
+  }
+  const driveFile = path.join(tmpDir, '.muse-drive.json');
+  process.env.MUSE_DRIVE_FILE = driveFile;
+  try {
+    fs.writeFileSync(driveFile, JSON.stringify({
+      clientId: 'cid', clientSecret: 'sec', refreshToken: 'ref', rootFolderId: 'root_old',
+      sharedQueueSheetId: '', liveDriveFolderIds: ['old_ch']
+    }));
+    driveClient.clearDriveCaches();
+    const cmsClient = {
+      async driveCredentials() {
+        return {
+          drive: {
+            enabled: true, clientId: 'cid', clientSecret: 'sec', refreshToken: 'ref',
+            rootFolderId: 'root_live_1234', sharedQueueSheetId: 'shared_sheet_live_99',
+            liveDriveFolderIds: ['ch_a', 'ch_b'],
+            channelDefaults: [{ channelId: 'c1', channelName: 'Vidnets Studios', driveFolderId: 'ch_a' }]
+          }
+        };
+      }
+    };
+    const refreshed = await driveClient.resolveDriveCredentials({ cmsClient });
+    assert.equal(refreshed.source, 'cms');
+    assert.equal(refreshed.sharedQueueSheetId, 'shared_sheet_live_99');
+    assert.deepEqual(refreshed.liveDriveFolderIds, ['ch_a', 'ch_b']);
+    assert.equal(refreshed.channelDefaults.length, 1);
+
+    // Persisted locally so subsequent CMS outage retains the fresh sharedQueueSheetId
+    driveClient.clearDriveCaches();
+    const fallback = await driveClient.resolveDriveCredentials({
+      cmsClient: { async driveCredentials() { throw new Error('CMS offline'); } }
+    });
+    assert.equal(fallback.source, 'local');
+    assert.equal(fallback.sharedQueueSheetId, 'shared_sheet_live_99');
+    assert.deepEqual(fallback.liveDriveFolderIds, ['ch_a', 'ch_b']);
+  } finally {
+    driveClient.clearDriveCaches();
+    if (prevDriveFile === undefined) delete process.env.MUSE_DRIVE_FILE;
+    else process.env.MUSE_DRIVE_FILE = prevDriveFile;
+    for (const [k, v] of Object.entries(prevEnv)) {
+      if (v === undefined) delete process.env[k]; else process.env[k] = v;
+    }
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});

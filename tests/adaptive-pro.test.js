@@ -148,3 +148,36 @@ test('design seed varies palette/component rotation across videos', () => {
   const b = designSeed({title: 'Figma components', jobId: 'b'});
   assert.notEqual(a % COMPONENTS.length, b % COMPONENTS.length);
 });
+
+test('plan validates beats before caching, recovers malformed batch via retry, and disambiguates parallel visual strings', async () => {
+  const workDir = tmp();
+  const list = scenes(8); // 2 batches of 4
+  let firstBatchAttempts = 0;
+  const inferFn = async req => {
+    const input = JSON.parse(req.messages.at(-1).content);
+    const isFirstBatch = input.beats[0].id === 0;
+    if (isFirstBatch) firstBatchAttempts++;
+    if (isFirstBatch && firstBatchAttempts === 1) {
+      // Malformed layer type on attempt 1: must NOT be written to cache, must trigger retry.
+      return {beats: input.beats.map(b => ({
+        id: b.id, component: 'hero', background: 'mesh-gradient', accent: '#5EEAD4',
+        visual: 'Shared parallel visual',
+        layers: [{type: 'iframe', x: 50, y: 50, w: 50, h: 50, color: '#FFFFFF', motion: 'pop', cue: 0}]
+      }))};
+    }
+    return {beats: input.beats.map(b => ({
+      id: b.id, component: COMPONENTS[b.id % COMPONENTS.length], background: BACKGROUNDS[b.id % BACKGROUNDS.length], accent: '#5EEAD4',
+      // Deliberately return the same visual summary across parallel batches
+      visual: 'Shared parallel visual',
+      layers: [
+        {type: 'text', text: 'BEAT ' + b.id, x: 50, y: 25 + (b.id % 5) * 4, w: 70, h: 16, color: '#FFFFFF', motion: 'pop', cue: 0},
+        {type: 'rect', x: 50, y: 65, w: 50 + b.id, h: 20, color: '#1E3A5F', motion: 'grow', cue: 1}
+      ]
+    }))};
+  };
+  const stats = await plan({jobId: 'pro-validate-before-cache', title: 'Vidnets Automation'}, list,
+    {mode: 'shorts', width: 1080, height: 1920}, workDir, {inferFn});
+  assert.equal(firstBatchAttempts, 2, 'malformed batch must be retried rather than cached');
+  assert.equal(stats.retriedBatches, 1);
+  assert.equal(new Set(list.map(s => s.visual.toLowerCase())).size, list.length, 'disambiguated visuals remain unique');
+});

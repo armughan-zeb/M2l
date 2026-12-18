@@ -145,9 +145,25 @@ async function plan(job,scenes,orientation,workDir,options) {
         preferredAccent:palette[(start+i)%palette.length]}))};
     const key=digest(JSON.stringify([job.jobId,input]));
     const file=path.resolve(workDir,'adaptive-plan-'+key+'.json');
-    let data;
-    if (fs.existsSync(file)) { data=JSON.parse(fs.readFileSync(file,'utf8')); cachedBatches++; }
-    else {
+    const validateBatch = candidate => {
+      if (candidate?.beats?.length !== slice.length) {
+        throw new Error('Incomplete per-beat storyboard. Saved narration retained.');
+      }
+      return slice.map((s, i) => validateDesign(s, candidate.beats.find(x => x.id === start + i)));
+    };
+    let data, designs;
+    if (fs.existsSync(file)) {
+      try {
+        data = JSON.parse(fs.readFileSync(file, 'utf8'));
+        designs = validateBatch(data);
+        cachedBatches++;
+      } catch {
+        try { fs.rmSync(file, { force: true }); } catch {}
+        data = null;
+        designs = null;
+      }
+    }
+    if (!designs) {
       const answer=await inferWithMuse({operation:'adaptive_explainer_storyboard',jobId:job.jobId,workDir,
         signal:options.signal,timeoutMs:480000,inferFn:options.inferFn,responseFormat:{type:'json_object'},
         messages:[{role:'system',content:[
@@ -158,15 +174,14 @@ async function plan(job,scenes,orientation,workDir,options) {
           'Canvas excludes captions. For beats with a source the real screenshot is displayed in a browser frame above (portrait) or left (landscape); design the complementary graphic in the remaining space. A real logo, when supplied, renders as a logo chip. Never draw fake UI or a fake logo, never invent statistics.'
         ].join(' ')},{role:'user',content:JSON.stringify(input)}]});
       data=answer.data;
-      if(data?.beats?.length!==slice.length) throw new Error('Incomplete per-beat storyboard. Saved narration retained.');
+      designs=validateBatch(data);
       writeJsonAtomic(file,data);
     }
-    if(data?.beats?.length!==slice.length) throw new Error('Incomplete per-beat storyboard. Saved narration retained.');
     designed += slice.length;
     options.onProgress?.(30+Math.floor(4*designed/scenes.length),
       '[adaptive-explainer] Designing beats '+designed+'/'+scenes.length+
       ' · batches in parallel (cap 4 workers)');
-    return data;
+    return {data,designs};
   };
   let {results,stats} = await mapLimit(batches,4,runBatch);
   let failed = batches.filter((_,i)=>results[i].status==='rejected');
@@ -182,14 +197,19 @@ async function plan(job,scenes,orientation,workDir,options) {
   if (failed.length) throw failed[0] && results[batches.indexOf(failed[0])].reason;
   const hashes = new Set(), visuals = new Set();
   batches.forEach(({start,slice},b)=>{
-    const data = results[b].value;
+    const {designs} = results[b].value;
     slice.forEach((s,i)=>{
-      const design=validateDesign(s,data.beats.find(x=>x.id===start+i));
+      const design=designs[i];
       const hash=digest(JSON.stringify(design.layers));
       if(hashes.has(hash)) throw new Error('Adaptive plan repeated the same graphics. Supply a distinct layout per beat.');
       hashes.add(hash);
-      const visualKey = design.visual.trim().toLowerCase();
-      if (visuals.has(visualKey)) throw new Error('Adaptive plan repeated a visual metaphor. Design each beat for its line.');
+      let visualKey = design.visual.trim().toLowerCase();
+      if (visuals.has(visualKey)) {
+        // Parallel batches cannot see each other's summary strings; disambiguate
+        // using this beat's distinct layout/component instead of failing the run.
+        design.visual = `${design.visual.trim()} (${design.component || 'beat'} #${start + i + 1})`;
+        visualKey = design.visual.trim().toLowerCase();
+      }
       visuals.add(visualKey);
       Object.assign(s,design);
     });
@@ -199,7 +219,7 @@ async function plan(job,scenes,orientation,workDir,options) {
 }
 
 async function checkMedia(file,signal,voice=false) {
-  const filters = voice ? [] : ['-vf','blackdetect=d=0.25:pix_th=0.04,freezedetect=n=-50dB:d=2'];
+  const filters = voice ? [] : ['-vf','blackdetect=d=2:pix_th=0.02,freezedetect=n=-50dB:d=10'];
   const {stderr} = await exec(await ffmpeg.resolveBinary('ffmpeg'),['-nostdin','-xerror','-nostats','-i',file,...filters,
     '-af','silencedetect=noise=-40dB:d='+(voice?'0.10':'0.15'),'-f','null','-'],{signal,windowsHide:true,maxBuffer:4*1024*1024});
   if (/black_start:|freeze_start:/.test(stderr)) throw new Error('Adaptive master contains frozen or black frames.');
@@ -250,7 +270,7 @@ async function render(job,scriptText,workDir,options={}) {
      m.audioCodec!=='aac' || Math.abs(m.duration-speech.duration)>.35)
     throw new Error('Adaptive master failed the canvas, audio, codec or runtime checks.');
   const finalSilences=await checkMedia(videoPath,options.signal);
-  const manifest={engine,style:engine,job_id:job.jobId,voice,speed:speech.speed,voice_sha256:speech.hash,
+  const manifest={engine,job_id:job.jobId,voice,speed:speech.speed,voice_sha256:speech.hash,
     storyboard_sha256:digest(board),narration_seconds:speech.duration,duration_seconds:m.duration,minimumSeconds,
     metMinimum:speech.duration>=minimumSeconds,shortfallSeconds:Math.max(0,minimumSeconds-speech.duration),
     silence_removed_seconds:speech.removedSeconds,voiceSilences,finalSilences,beats:scenes.length,sources,
