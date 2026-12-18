@@ -740,12 +740,9 @@ async function startCommand(args) {
   process.env.SCRIPTIT_AGENT_BRIDGE_DIR = inboxRoot;
   const transport = museInference.inferenceTransport();
   const releaseLock = acquireLock();
-  // Startup self-update (lib/selfUpdate.js): pull the latest branch onto
-  // disk with a cherry-pick when the tree is clean. This process keeps
-  // running the code it loaded at start — the update lands on disk and
-  // takes effect on the next daemon restart. Never throws, never delays
-  // startup more than ~90s, never restarts or re-execs the daemon.
-  const { selfUpdateRepo, createRepoUpdateCoordinator } = require('./lib/selfUpdate');
+  // Use one idle update path on startup and during normal polling. The first
+  // heartbeat reports the commit loaded by this process, even during checkout.
+  const { createRepoUpdateCoordinator } = require('./lib/selfUpdate');
   let repoUpdater = null;
   // CMS queue snapshot (lib/queueSnapshot.js): built once at startup,
   // refreshed when the active job changes or every 15th heartbeat, and
@@ -1428,22 +1425,7 @@ async function startCommand(args) {
     throw fatal;
   }
 
-  try {
-    const update = await selfUpdateRepo({
-      repoRoot: __dirname,
-      branch: repoUpdater.getMeta().branch || 'main',
-      logger: log
-    });
-    log.info(`[self-update] ${update.updated ? `updated (${(update.commits || []).join(', ')})` : `skipped: ${update.skipped}`}`);
-    if (update.updated && !once && process.env.MUSE_SELF_UPDATED_BOOT !== '1') {
-      process.env.MUSE_SELF_UPDATED_BOOT = '1';
-      log.info('[self-update] Restarting worker onto freshly pulled commits...');
-      shutdown();
-      return true;
-    }
-  } catch (error) {
-    log.warn('[self-update] skipped: ' + String((error && error.message) || error));
-  }
+
 
   // A saved job no longer waits on the CMS: resumeActiveJob probes twice
   // and then runs locally from the saved checkpoint if the CMS is

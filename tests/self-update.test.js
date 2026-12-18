@@ -303,3 +303,24 @@ test('continuous idle auto-update skips when busy and applies once idle when ori
   assert.equal(applied.commit, sha);
   assert.equal(fs.readFileSync(path.join(work, 'auto.txt'), 'utf8'), 'auto-content\n');
 });
+
+
+test('fleet main converges to exact upstream history after local divergence, retaining a backup and worker data',async t=>{
+  const {root,origin}=makeOrigin(t);
+  git(origin,'checkout','-b','main');
+  const work=cloneWork(origin,root);
+  const mine=commitIn(work,'a.txt','worker patch','local change');
+  const upstream=commitIn(origin,'a.txt','remote change','upstream change');
+  writeFile(work,'worker-state','keep me');
+  const command={repoRoot:work,branch:'main',exactMain:true,logger:()=>{}};
+  const result=await applyRemoteRepoUpdate(command);
+  assert.equal(result.status,'updated',result.message);
+  assert.equal(result.commit,upstream);
+  assert.equal(git(work,'rev-parse','muse-backup/'+mine).trim(),mine);
+  assert.equal(fs.readFileSync(path.join(work,'worker-state'),'utf8'),'keep me');
+  assert.equal((await applyRemoteRepoUpdate(command)).status,'up_to_date');
+  writeFile(work,'a.txt','unsaved');
+  commitIn(origin,'a.txt','newer','push');
+  assert.equal((await applyRemoteRepoUpdate(command)).skipped,'dirty');
+  assert.equal(fs.readFileSync(path.join(work,'a.txt'),'utf8'),'unsaved');
+});
