@@ -138,3 +138,23 @@ masters, receipts and dedupe — new saves never go there and nothing
 is moved or deleted. Sheet names are unchanged. Progress/CMS logs
 name the destination (`<channel>/Longs` or `<channel>/Shorts`).
 All engines share `resolveChannelTarget` in `lib/driveClient.js`.
+
+## Sheets transport + duplication guards (Dec 19, 2026)
+
+Sheet cell operations prefer the Muse Google Sheets connector
+(`lib/sheetsConnector.js`, cell-level values + conditional
+findReplace reservation), then CMS-credential Sheets API, then CSV
+whole-sheet only as a loud last resort (`VIDZEO_SHEETS_TRANSPORT`
+forces one). Every worker VM needs the Sheets connector connected
+with Always-allow sheet-write permission. Fast pick: one range read
+(A1:S) per sheet, in-memory classify, worker-hash rotation, claim
+only the chosen row. Clean data: status enum only, taskId unique +
+required (duplicate/blank/bad-status/bad-lease rows quarantined and
+logged, never title-only identity), ISO UTC timestamps, integer
+attempts, progress ≤140 chars with nonce suffix preserved,
+videoLink only on verified receipt, cell writes preserve the
+workbook. Lease watchdog stops a job at expiry-minus-margin if
+renewal never lands; renewal is required immediately before upload
+and COMPLETED. CMS Drive jobs fail closed when a sheet row exists
+but its lease cannot be established/verified. Long-term: atomic
+claim in CMS/DB with fencing token, sheet as projection.

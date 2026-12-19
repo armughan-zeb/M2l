@@ -104,3 +104,8 @@ masters, receipts and dedupe — new saves never go there and nothing
 is moved or deleted. Sheet names are unchanged. Progress/CMS logs
 name the destination (`<channel>/Longs` or `<channel>/Shorts`).
 All engines share `resolveChannelTarget` in `lib/driveClient.js`.
+
+Sheet transport/logging note (Dec 19, 2026): queue sheet writes use
+the Google Sheets connector cell transport when connected (see
+drive-delivery skill); CSV whole-sheet writes are a loud last resort
+and CMS progress must name the transport/destination plainly.
