@@ -201,7 +201,9 @@ test('offline discovery uses saved sheet IDs despite a broken root scan, preserv
   assert.equal(result.ownLease, true);
   assert.equal(result.videoMode, 'shorts');
   assert.equal(result.pickedEntry.row.taskId, 'TCS001');
-  assert.deepEqual(seen.sort(), ['broken','long','short']);
+  // 'broken' is read twice: one scan retry after the transient
+  // 'terminated' failure (Dec 19, 2026 scan discipline), then reported.
+  assert.deepEqual(seen.sort(), ['broken','broken','long','short']);
   assert.equal(await queue.selectNextRootChannelCandidate(drive, 'root', {...opts,workerName:'two'}), null);
   assert.equal(await queue.selectNextRootChannelCandidate(drive, 'root', {...opts,onlyPreferred:true,preferTaskIds:['TC016']}), null);
 });
