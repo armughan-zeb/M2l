@@ -859,6 +859,12 @@ async function startCommand(args) {
       const localExisting = driveClient.loadSavedDriveConfig();
       const res = await client.driveCredentials();
       const d = res?.drive || res;
+      // Last-known-good guard (Dec 19, 2026): saveDriveConfig merges
+      // this raw CMS patch over the saved config — empty catalog /
+      // shared sheet / live ids / root from a partial refresh never
+      // wipe the saved discovery metadata, and freshness stamps only
+      // advance on a genuinely non-empty catalog/root. Pass the raw
+      // fields only; never re-save the existing catalog as if fresh.
       if (localExisting.clientId && localExisting.source && localExisting.source !== 'cms') {
         if (Array.isArray(d?.channelDefaults)) {
           driveClient.saveDriveConfig({ sharedQueueSheetId: d.sharedQueueSheetId || '', channelDefaults: d.channelDefaults, liveDriveFolderIds: d.liveDriveFolderIds });
@@ -877,7 +883,7 @@ async function startCommand(args) {
           connectedEmail: d.connectedEmail || '',
           sharedQueueSheetId: d.sharedQueueSheetId || '',
           liveDriveFolderIds: d.liveDriveFolderIds,
-          channelDefaults: Array.isArray(d.channelDefaults) ? d.channelDefaults : (localExisting.channelDefaults || [])
+          ...(Array.isArray(d.channelDefaults) ? { channelDefaults: d.channelDefaults } : {})
         });
         lastDriveCredentialSync = Date.now();
       }
@@ -887,7 +893,6 @@ async function startCommand(args) {
   let driveScan = null;
   let driveCandidate = null;
   let scanOffset = 0;
-  let catalogPass = 0;
   let nextIdleScanAt = 0;
   // Loud Drive fallback (Dec 7, 2026): the last completed scan's
   // one-line summary, so every pass can say WHY there was no
@@ -905,14 +910,24 @@ async function startCommand(args) {
       ? savedDrive
       : await driveClient.resolveDriveCredentials({ cmsClient: client }).catch(() => null);
     const rootId = driveClient.extractDriveId(args['root-folder'] || creds?.rootFolderId || '');
-    if (!creds?.clientId || !creds?.refreshToken || !rootId) {
+    const hasCatalog = Array.isArray(creds?.channelDefaults) && creds.channelDefaults.length > 0;
+    // CMS-offline ladder (Dec 19, 2026): a missing root folder no
+    // longer blocks discovery when a saved catalog or shared queue
+    // sheet can still name the channels; the root rung is simply
+    // skipped inside selectNextRootChannelCandidate.
+    if (!creds?.clientId || !creds?.refreshToken || (!rootId && !hasCatalog && !creds?.sharedQueueSheetId)) {
       lastDriveScanSummary = 'no Drive credentials or root folder configured — fallback cannot run (pair Drive via CMS credentials or drive-connect)';
       log.warn(`[DriveFallback] ${lastDriveScanSummary}`);
       return false;
     }
     const scanDeadline = AbortSignal.timeout(Math.max(5000, Number(process.env.MUSE_DRIVE_SCAN_MS) || 180000));
     const signal = AbortSignal.any([abort.signal, scanDeadline]);
-    const useCatalog = Array.isArray(creds.channelDefaults) && creds.channelDefaults.length && ++catalogPass % 12 !== 0;
+    // The catalog is passed on EVERY scan. The old every-12th-pass
+    // catalog bypass zeroed it to force a root listing, and with an
+    // empty liveDriveFolderIds that listing filtered to zero
+    // channels — "no channels found" with QUEUED work waiting. The
+    // ladder in driveQueue now falls back rung by rung in the same
+    // scan, so no periodic bypass is needed.
     const drive = driveClient.createDriveClient({ ...creds, signal, discovery: true, fetchTimeoutMs: Math.max(45000, Number(process.env.MUSE_DRIVE_FETCH_TIMEOUT_MS) || 0) });
     const channelReports = [];
     // Quota parks (Dec 8, 2026 — autocontinue): titles whose delivery
@@ -924,9 +939,10 @@ async function startCommand(args) {
     const nextCand = await driveQueue.selectNextRootChannelCandidate(drive, rootId, {
       retryUncompleted: true, queuedOnly: true, workerName: saved.agentName || 'Muse Worker',
       preferTaskIds, preferTitles, excludeTaskIds, onlyPreferred, signal,
-      sharedQueueSheetId: useCatalog && !onlyPreferred && !preferTaskIds.length && !preferTitles.length
-        ? creds.sharedQueueSheetId : '',
-      channelDefaults: useCatalog ? creds.channelDefaults : [], channelFolderIds: creds.liveDriveFolderIds, scanOffset, repairSheet: 'receipts',
+      sharedQueueSheetId: !onlyPreferred && !preferTaskIds.length && !preferTitles.length
+        ? (creds.sharedQueueSheetId || '') : '',
+      channelDefaults: hasCatalog ? creds.channelDefaults : [], channelFolderIds: creds.liveDriveFolderIds, scanOffset, repairSheet: 'receipts',
+      catalogUpdatedAt: creds.catalogUpdatedAt || '', lastKnownGoodAt: creds.lastKnownGoodAt || '',
       onChannelScanned: (report) => { channelReports.push(report); }
     });
     scanOffset = scanDeadline.aborted || channelReports.some(r => r.error) ? scanOffset + 3 : 0;
