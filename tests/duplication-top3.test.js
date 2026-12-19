@@ -89,6 +89,35 @@ test('F1 connector: not_connected degrades gracefully, error kinds mapped', asyn
   assert.equal(sheetsConnector.transportMode({}), 'auto');
 });
 
+test('F1 connector: approval stall opens write circuit breaker, no repeat cards', async () => {
+  let writeCalls = 0;
+  const execImpl = async (file, args) => {
+    const joined = args.join(' ');
+    if (joined === 'sheets status') return { stdout: JSON.stringify({ status: 'connected' }), stderr: '' };
+    if (joined.startsWith('sheets spreadsheets values get')) {
+      return { stdout: JSON.stringify({ values: [['TaskID']] }), stderr: '' };
+    }
+    if (joined.startsWith('sheets spreadsheets values update') || joined.startsWith('sheets spreadsheets batchUpdate')) {
+      writeCalls += 1;
+      const err = new Error('approval denied by user');
+      err.stderr = 'approval denied by user';
+      throw err;
+    }
+    throw new Error('unexpected CLI call: ' + joined);
+  };
+  const conn = sheetsConnector.createSheetsConnector({ execImpl });
+  await assert.rejects(() => conn.valuesUpdate('s', 'A2:P2', [['x']]), /approval_denied/);
+  assert.equal(writeCalls, 1);
+  // Breaker open: further writes fail fast, CLI never re-invoked (no new card).
+  await assert.rejects(() => conn.valuesUpdate('s', 'A2:P2', [['x']]), /APPROVAL_BLOCKED|approval-blocked/);
+  await assert.rejects(
+    () => conn.reserveStatus({ spreadsheetId: 's', rowNumber: 2, expected: 'QUEUED', token: 'T' }),
+    /APPROVAL_BLOCKED|approval-blocked/);
+  assert.equal(writeCalls, 1, 'no repeat connector write while breaker open');
+  // Reads unaffected.
+  assert.deepEqual(await conn.valuesGet('s', 'A1:Z'), [['TaskID']]);
+});
+
 test('F1 driveClient prefers connector for read/row-update/reserve; CSV only when forced', async () => {
   const fake = fakeConnectorExec({ reserveChanges: 1 });
   const conn = sheetsConnector.createSheetsConnector({ execImpl: fake.execImpl });
