@@ -143,6 +143,9 @@ async function render(job, scriptText, workDir, options = {}) {
   if (style.engine === ENGINES.SAAS_PRESENTER) {
     return saasPresenter.render(job, scriptText, workDir, options);
   }
+  if (style.engine === ENGINES.EXPLAINER) {
+    return require('./explainerVideo').render(job, scriptText, workDir, options);
+  }
 
   if (style.engine !== ENGINES.DOCUMENTARY) {
     throw new Error(`Unsupported video engine "${style.engine}" for Muse worker; refusing fallback render.`);

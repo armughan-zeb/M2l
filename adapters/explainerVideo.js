@@ -1,0 +1,111 @@
+'use strict';
+
+/**
+ * Explainer Video engine adapter (132 catalog styles, explainer-video/).
+ *
+ * Scene authoring is the agent step (skills/explainer-video/SKILL.md +
+ * Armughan's rules: 8-frame reference, 5-8 acts, match materials, contact
+ * sheet). This adapter renders the authored scene HTML — or a catalog style
+ * demo when no scene was authored — through core/build-film.mjs, which runs
+ * readcheck QA, mixes audio to -14 LUFS, and renders deterministic frames.
+ *
+ * Job fields: videoStyle 'explainer-video' (or 'explainer:<style-id>'),
+ * explainerOptions: { styleId, sceneHtml, durationSeconds (default 30,
+ * long/short both supported), fps }. Mode/aspect come from resolveVideoMode
+ * (long 1920x1080 / shorts 1080x1920), same as every other engine.
+ */
+
+const fs = require('fs');
+const path = require('path');
+const { spawn } = require('child_process');
+const log = require('../lib/log');
+const { resolveVideoStyle, resolveVideoMode } = require('../lib/videoStyle');
+
+const ENGINE_ROOT = path.join(__dirname, '..', 'explainer-video');
+
+function resolveExplainerDuration(job = {}) {
+  const raw = job.explainerOptions?.durationSeconds ?? job.durationSeconds
+    ?? (Number(job.targetDurationMinutes) > 0 ? Number(job.targetDurationMinutes) * 60 : null);
+  const duration = raw === null || raw === undefined ? 30 : Number(raw);
+  if (!Number.isFinite(duration) || duration < 5 || duration > 3600) {
+    throw new Error(`Explainer duration must be 5..3600 seconds (got ${raw}); default is 30.`);
+  }
+  return duration;
+}
+
+function resolveSceneTarget(job = {}, workDir, styleId) {
+  const candidates = [
+    job.explainerOptions?.sceneHtml,
+    workDir && path.join(workDir, 'explainer-scene', 'index.html'),
+    workDir && path.join(workDir, 'explainer', 'index.html'),
+  ].filter(Boolean);
+  for (const candidate of candidates) {
+    const resolved = path.resolve(String(candidate));
+    if (fs.existsSync(resolved) && fs.statSync(resolved).isFile()) return resolved;
+  }
+  if (styleId) return styleId; // catalog demo
+  throw new Error(
+    'Explainer job needs an authored scene (explainerOptions.sceneHtml or <workDir>/explainer-scene/index.html) '
+    + 'or a catalog styleId (explainerOptions.styleId / videoStyle explainer:<style-id>). '
+    + 'Scene authoring follows skills/explainer-video/SKILL.md.'
+  );
+}
+
+function runNode(script, args, { cwd, onProgress } = {}) {
+  return new Promise((resolve, reject) => {
+    const child = spawn(process.execPath, [script, ...args], { cwd, env: process.env });
+    let stdout = '';
+    let stderr = '';
+    child.stdout.on('data', (d) => { stdout += d; });
+    child.stderr.on('data', (d) => { stderr += d; log.info('[explainer] ' + String(d).trim().slice(0, 500)); });
+    child.on('error', reject);
+    child.on('close', (code) => {
+      if (code === 0) resolve(stdout);
+      else reject(new Error(`explainer ${path.basename(script)} exited ${code}: ${(stderr || stdout).trim().slice(-800)}`));
+    });
+    onProgress?.(10, 'Explainer render running');
+  });
+}
+
+async function render(job, scriptText, workDir, options = {}) {
+  const style = resolveVideoStyle(job);
+  const mode = resolveVideoMode(job, style);
+  const styleId = style.explainerStyleId || null;
+  const duration = resolveExplainerDuration(job);
+  const fps = Number(job.explainerOptions?.fps) || 30;
+  if (!fs.existsSync(path.join(ENGINE_ROOT, 'node_modules', 'playwright-core'))) {
+    throw new Error('Explainer engine deps missing: run `npm --prefix explainer-video install` on this worker first.');
+  }
+  fs.mkdirSync(workDir, { recursive: true });
+  const target = resolveSceneTarget(job, workDir, styleId);
+  // Quality gate: 8 reference frames for the chosen style (cached after first run).
+  let referenceFrames = null;
+  if (styleId) {
+    const out = await runNode(path.join(ENGINE_ROOT, 'scripts', 'extract-reference-frames.mjs'),
+      [styleId, '--aspect', mode.aspect], { cwd: ENGINE_ROOT, onProgress: options.onProgress });
+    referenceFrames = JSON.parse(out.trim().split('\n').pop());
+    log.info(`Explainer reference frames: ${referenceFrames.contact} (cached=${referenceFrames.cached})`);
+  }
+  const videoPath = path.join(workDir, 'video.mp4');
+  const posterPath = path.join(workDir, 'thumbnail.webp');
+  const out = await runNode(path.join(ENGINE_ROOT, 'core', 'build-film.mjs'), [
+    target, '--aspect', mode.aspect, '--fps', String(fps),
+    '--duration', String(duration), '--out', videoPath, '--poster', posterPath,
+  ], { cwd: ENGINE_ROOT, onProgress: options.onProgress });
+  const result = JSON.parse(out.trim().split('\n').pop());
+  if (!fs.existsSync(videoPath) || fs.statSync(videoPath).size === 0) {
+    throw new Error('Explainer render reported success but video.mp4 is missing/empty.');
+  }
+  options.onProgress?.(100, 'Explainer render finished');
+  return {
+    videoPath,
+    thumbnailPath: fs.existsSync(posterPath) ? posterPath : '',
+    meta: {
+      engine: 'explainer-video', styleId, duration: result.duration, aspect: mode.aspect,
+      mode: mode.mode, width: mode.width, height: mode.height,
+      referenceContactSheet: referenceFrames?.contact || null,
+    },
+  };
+}
+
+module.exports = { render, resolveExplainerDuration, resolveSceneTarget, ENGINE_ROOT };

@@ -1,6 +1,6 @@
 # Video production skills
 
-One hierarchy for the four isolated M2l production engines. The skill
+One hierarchy for the isolated M2l production engines. The skill
 documents describe the production rules; the adapters are the executable
 implementation. A job selects exactly one engine through
 `productionEngine` / `videoStyle` (see `lib/videoStyle.js`); conflicting or
@@ -12,6 +12,7 @@ unknown styles fail closed instead of rendering under the wrong engine.
 | [2D Stickman](stickman/SKILL.md) | `2d_stickman` (`stickman`) | `adapters/stickman.js`, assets in `2d-stickman/` | Wide 1920x1080 or vertical 1080x1920 |
 | [Vidnets SaaS](vidnets-saas/SKILL.md) | `saas-presenter` (`saas`, `vidnets-saas`, `presenter`) | `adapters/saasPresenter.js`, `lib/presenter.js`, projects in `skills/vidnets-saas/` | Long 1920x1080 or Shorts 1080x1920 |
 | [Adaptive Explainer](adaptive-explainer/SKILL.md) | `adaptive-explainer` | `adapters/adaptiveExplainer.js`, Muse speech and original graphics | Long 1920x1080 or Shorts 1080x1920 |
+| [Explainer Video](explainer-video/SKILL.md) | `explainer-video` or `explainer:<style-id>` (132 catalog styles) | `adapters/explainerVideo.js`, engine + styles + previews in `explainer-video/` | Long 1920x1080 or Shorts 1080x1920, duration parameterised (30s default) |
 
 Delivery for every engine: [Drive Delivery](drive-delivery/SKILL.md)
 — sheet/pool auto-pick (CMS up or down), lease renewal through

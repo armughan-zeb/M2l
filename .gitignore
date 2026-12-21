@@ -59,3 +59,8 @@ youtube-session-meta.json
 Thumbs.db
 .vscode/
 .idea/
+
+# Explainer-video slim vendor (setup installs deps; reference frames are cache)
+explainer-video/node_modules/
+explainer-video/.reference-cache/
+explainer-video/out/
