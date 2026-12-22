@@ -19,9 +19,64 @@ const fs = require('fs');
 const path = require('path');
 const { spawn } = require('child_process');
 const log = require('../lib/log');
+const { writeJsonAtomic } = require('../lib/config');
 const { resolveVideoStyle, resolveVideoMode } = require('../lib/videoStyle');
 
 const ENGINE_ROOT = path.join(__dirname, '..', 'explainer-video');
+let ensureDepsPromise = null;
+
+function hasRuntimeFiles() {
+  try {
+    return fs.existsSync(path.join(ENGINE_ROOT, 'core', 'build-film.mjs'))
+      && fs.existsSync(path.join(ENGINE_ROOT, 'scripts', 'extract-reference-frames.mjs'))
+      && fs.existsSync(path.join(ENGINE_ROOT, 'styles'))
+      && fs.existsSync(path.join(ENGINE_ROOT, 'package.json'));
+  } catch {
+    return false;
+  }
+}
+
+function hasDependencies() {
+  return fs.existsSync(path.join(ENGINE_ROOT, 'node_modules', 'playwright-core'))
+    && fs.existsSync(path.join(ENGINE_ROOT, 'node_modules', 'three'));
+}
+
+function available() {
+  return hasRuntimeFiles() && hasDependencies();
+}
+
+function ensureDependencies({ signal } = {}) {
+  if (hasDependencies()) return Promise.resolve('present');
+  if (ensureDepsPromise) return ensureDepsPromise;
+  const npmBin = process.platform === 'win32' ? 'npm.cmd' : 'npm';
+  ensureDepsPromise = new Promise((resolve, reject) => {
+    log.info('[explainer] Installing explainer-video dependencies (playwright-core, three)...');
+    const child = spawn(npmBin, ['install', '--omit=dev', '--no-audit', '--no-fund'], {
+      cwd: ENGINE_ROOT,
+      env: process.env,
+      shell: process.platform === 'win32',
+      windowsHide: true,
+    });
+    let output = '';
+    const onAbort = () => { try { child.kill('SIGTERM'); } catch {} };
+    if (signal) {
+      if (signal.aborted) { onAbort(); return reject(signal.reason || new Error('Cancelled')); }
+      signal.addEventListener('abort', onAbort, { once: true });
+    }
+    child.stdout.on('data', (d) => { output += d; });
+    child.stderr.on('data', (d) => { output += d; });
+    child.on('error', (err) => {
+      if (signal) signal.removeEventListener('abort', onAbort);
+      reject(err);
+    });
+    child.on('close', (code) => {
+      if (signal) signal.removeEventListener('abort', onAbort);
+      if (code === 0 && hasDependencies()) resolve('installed');
+      else reject(new Error(`explainer-video npm install exited ${code}: ${output.trim().slice(-600)}`));
+    });
+  }).finally(() => { ensureDepsPromise = null; });
+  return ensureDepsPromise;
+}
 
 function resolveExplainerDuration(job = {}) {
   const raw = job.explainerOptions?.durationSeconds ?? job.durationSeconds
@@ -51,15 +106,24 @@ function resolveSceneTarget(job = {}, workDir, styleId) {
   );
 }
 
-function runNode(script, args, { cwd, onProgress } = {}) {
+function runNode(script, args, { cwd, onProgress, signal } = {}) {
   return new Promise((resolve, reject) => {
-    const child = spawn(process.execPath, [script, ...args], { cwd, env: process.env });
+    const child = spawn(process.execPath, [script, ...args], { cwd, env: process.env, windowsHide: true });
     let stdout = '';
     let stderr = '';
+    const onAbort = () => { try { child.kill('SIGTERM'); } catch {} };
+    if (signal) {
+      if (signal.aborted) { onAbort(); return reject(signal.reason || new Error('Cancelled')); }
+      signal.addEventListener('abort', onAbort, { once: true });
+    }
     child.stdout.on('data', (d) => { stdout += d; });
     child.stderr.on('data', (d) => { stderr += d; log.info('[explainer] ' + String(d).trim().slice(0, 500)); });
-    child.on('error', reject);
+    child.on('error', (err) => {
+      if (signal) signal.removeEventListener('abort', onAbort);
+      reject(err);
+    });
     child.on('close', (code) => {
+      if (signal) signal.removeEventListener('abort', onAbort);
       if (code === 0) resolve(stdout);
       else reject(new Error(`explainer ${path.basename(script)} exited ${code}: ${(stderr || stdout).trim().slice(-800)}`));
     });
@@ -73,30 +137,48 @@ async function render(job, scriptText, workDir, options = {}) {
   const styleId = style.explainerStyleId || null;
   const duration = resolveExplainerDuration(job);
   const fps = Number(job.explainerOptions?.fps) || 30;
-  if (!fs.existsSync(path.join(ENGINE_ROOT, 'node_modules', 'playwright-core'))) {
-    throw new Error('Explainer engine deps missing: run `npm --prefix explainer-video install` on this worker first.');
+  if (!hasRuntimeFiles()) {
+    throw new Error('Explainer runtime files are missing under explainer-video/.');
   }
+  await ensureDependencies({ signal: options.signal });
   fs.mkdirSync(workDir, { recursive: true });
   const target = resolveSceneTarget(job, workDir, styleId);
   // Quality gate: 8 reference frames for the chosen style (cached after first run).
   let referenceFrames = null;
   if (styleId) {
+    options.onProgress?.(25, `Extracting ${styleId} reference frames`);
     const out = await runNode(path.join(ENGINE_ROOT, 'scripts', 'extract-reference-frames.mjs'),
-      [styleId, '--aspect', mode.aspect], { cwd: ENGINE_ROOT, onProgress: options.onProgress });
+      [styleId, '--aspect', mode.aspect], { cwd: ENGINE_ROOT, onProgress: options.onProgress, signal: options.signal });
     referenceFrames = JSON.parse(out.trim().split('\n').pop());
     log.info(`Explainer reference frames: ${referenceFrames.contact} (cached=${referenceFrames.cached})`);
   }
   const videoPath = path.join(workDir, 'video.mp4');
   const posterPath = path.join(workDir, 'thumbnail.webp');
+  options.onProgress?.(45, `Rendering explainer style ${styleId || 'custom'} (${mode.aspect})`);
   const out = await runNode(path.join(ENGINE_ROOT, 'core', 'build-film.mjs'), [
     target, '--aspect', mode.aspect, '--fps', String(fps),
     '--duration', String(duration), '--out', videoPath, '--poster', posterPath,
-  ], { cwd: ENGINE_ROOT, onProgress: options.onProgress });
+  ], { cwd: ENGINE_ROOT, onProgress: options.onProgress, signal: options.signal });
   const result = JSON.parse(out.trim().split('\n').pop());
   if (!fs.existsSync(videoPath) || fs.statSync(videoPath).size === 0) {
     throw new Error('Explainer render reported success but video.mp4 is missing/empty.');
   }
-  options.onProgress?.(100, 'Explainer render finished');
+  const manifestPath = path.join(workDir, 'video.explainer-video-manifest.json');
+  writeJsonAtomic(manifestPath, {
+    engine: 'explainer-video',
+    style: 'explainer-video',
+    style_id: styleId,
+    job_id: job.jobId || '',
+    mode: mode.mode,
+    aspect: mode.aspect,
+    width: mode.width,
+    height: mode.height,
+    fps,
+    duration_seconds: Number(result.duration) || duration,
+    reference_contact_sheet: referenceFrames?.contact || null,
+    created_at: new Date().toISOString(),
+  });
+  options.onProgress?.(100, `Explainer render finished (${styleId || 'custom'})`);
   return {
     videoPath,
     thumbnailPath: fs.existsSync(posterPath) ? posterPath : '',
@@ -104,8 +186,9 @@ async function render(job, scriptText, workDir, options = {}) {
       engine: 'explainer-video', styleId, duration: result.duration, aspect: mode.aspect,
       mode: mode.mode, width: mode.width, height: mode.height,
       referenceContactSheet: referenceFrames?.contact || null,
+      manifestPath,
     },
   };
 }
 
-module.exports = { render, resolveExplainerDuration, resolveSceneTarget, ENGINE_ROOT };
+module.exports = { render, available, hasRuntimeFiles, hasDependencies, ensureDependencies, resolveExplainerDuration, resolveSceneTarget, ENGINE_ROOT };

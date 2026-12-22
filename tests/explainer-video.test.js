@@ -75,3 +75,68 @@ test('quality rules encoded in skill; no affiliate upsells vendored', () => {
   assert.ok(fs.existsSync(path.join(ROOT, 'scripts', 'extract-reference-frames.mjs')));
   assert.ok(fs.existsSync(path.join(ROOT, 'LICENSE')));
 });
+
+test('driveQueue.buildOfflineDriveJob preserves explainer-video engine and styleId (never falls back to documentary)', () => {
+  const { buildOfflineDriveJob } = require('../lib/driveQueue');
+  const { validateMasterManifest } = require('../lib/masterManifestGuard');
+  const os = require('os');
+  const baseTarget = {
+    channelFolder: { id: 'fld_vs_0001', name: 'Vidnets Studios' },
+    videosFolder: { id: 'fld_vs_shorts_01', name: 'Shorts' },
+    sheetFile: { id: 'sht_vs_shorts_01', name: 'Shorts Titles & Production Queue' },
+    videoMode: 'shorts',
+  };
+
+  for (const rawEngine of ['explainer-video', 'explainer_studio', 'explainer:macbook-3d-showcase']) {
+    const job = buildOfflineDriveJob({
+      target: baseTarget,
+      channelName: 'Vidnets Studios',
+      rootFolderId: 'root_0001',
+      videoMode: 'shorts',
+      channelDefaults: rawEngine === 'explainer-video'
+        ? [{ channelName: 'Vidnets Studios', driveFolderId: 'fld_vs_0001', productionEngine: 'explainer-video', explainerStyleId: 'macbook-3d-showcase' }]
+        : [],
+      row: { rowNumber: 2, taskId: 'VSS901', title: 'Explainer Test', productionEngine: rawEngine, status: 'QUEUED' },
+    });
+    assert.equal(job.productionEngine, 'explainer-video', rawEngine);
+    assert.notEqual(job.videoStyle, 'documentary', rawEngine);
+    const resolved = resolveVideoStyle(job);
+    assert.equal(resolved.engine, 'explainer-video', rawEngine);
+    if (rawEngine !== 'explainer_studio') {
+      assert.equal(resolved.explainerStyleId, 'macbook-3d-showcase', rawEngine);
+      assert.equal(job.explainerOptions.styleId, 'macbook-3d-showcase', rawEngine);
+    }
+    const mode = resolveVideoMode(job, resolved);
+    assert.equal(mode.mode, 'shorts');
+    assert.equal(mode.width, 1080);
+    assert.equal(mode.height, 1920);
+  }
+
+  assert.throws(() => buildOfflineDriveJob({
+    target: baseTarget,
+    channelName: 'Vidnets Studios',
+    row: { rowNumber: 2, taskId: 'VSS902', title: 'Bad Engine', productionEngine: 'definitely-unknown-engine', status: 'QUEUED' },
+  }), /Unsupported production engine/);
+
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'exp-manifest-'));
+  try {
+    const video = path.join(tmp, 'video.mp4');
+    fs.writeFileSync(video, 'fake');
+    fs.writeFileSync(path.join(tmp, 'video.explainer-video-manifest.json'), JSON.stringify({
+      engine: 'explainer-video',
+      style: 'explainer-video',
+      style_id: 'macbook-3d-showcase',
+      job_id: 'drv_vss901_2',
+      mode: 'shorts',
+      width: 1080,
+      height: 1920,
+      duration_seconds: 60,
+    }));
+    const ok = validateMasterManifest(video, { jobId: 'drv_vss901_2', engine: 'explainer-video' });
+    assert.equal(ok.ok, true, ok.reason);
+    const conflict = validateMasterManifest(video, { jobId: 'drv_vss901_2', engine: 'documentary' });
+    assert.equal(conflict.ok, false);
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});

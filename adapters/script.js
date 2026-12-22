@@ -456,7 +456,15 @@ async function generateScript(job, workDir, { signal, onDetail, onProgress, infe
   }
 
   const style = resolveVideoStyle(job);
-  const operation = style.engine === ENGINES.ADAPTIVE ? 'adaptive_explainer_script' : style.engine === ENGINES.STICKMAN ? 'stickman_script' : style.engine === ENGINES.SAAS_PRESENTER ? 'saas_presenter_script' : 'documentary_script';
+  const operation = style.engine === ENGINES.ADAPTIVE
+    ? 'adaptive_explainer_script'
+    : style.engine === ENGINES.EXPLAINER
+      ? 'explainer_video_script'
+      : style.engine === ENGINES.STICKMAN
+        ? 'stickman_script'
+        : style.engine === ENGINES.SAAS_PRESENTER
+          ? 'saas_presenter_script'
+          : 'documentary_script';
   const targetMinutes = Math.max(1, Number(job.targetDurationMinutes) || 1);
   if (style.engine === ENGINES.ADAPTIVE && targetMinutes >= ADAPTIVE_PARALLEL_MIN_MINUTES) {
     onProgress?.(12, `Generating ${style.label} narration via Muse inference (sections in parallel)`);

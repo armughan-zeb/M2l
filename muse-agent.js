@@ -119,6 +119,12 @@ function capabilities() {
   if (require('./adapters/adaptiveExplainer').available()) {
     list.push('adaptive-explainer','style:adaptive-explainer','style:adaptive-explainer:mode:long','style:adaptive-explainer:mode:shorts');
   }
+  try {
+    const explainer = require('./adapters/explainerVideo');
+    if (explainer.available() || explainer.hasRuntimeFiles()) {
+      list.push('explainer-video', 'style:explainer-video', 'style:explainer-video:mode:long', 'style:explainer-video:mode:shorts');
+    }
+  } catch { /* ignore if runtime incomplete */ }
   return list;
 }
 
