@@ -154,12 +154,18 @@ export async function renderExplainer({
 
         (async () => {
           try {
+            process.stderr.write(`EXPL_PROGRESS ${JSON.stringify({ frame: 0, total: totalFrames, pct: 0 })}\n`);
+            const step = Math.max(1, Math.min(15, Math.floor(totalFrames / 20) || 1));
             for (let f = 0; f < totalFrames; f++) {
               const t = startTime + f / fps;
               await page.evaluate((sec) => window.seekTo(sec), t);
               const buf = await page.screenshot({ type: "jpeg", quality: 92 });
               if (!ff.stdin.write(buf)) {
                 await new Promise((r) => ff.stdin.once("drain", r));
+              }
+              if ((f + 1) % step === 0 || f === totalFrames - 1) {
+                const pct = Math.round(((f + 1) / totalFrames) * 100);
+                process.stderr.write(`EXPL_PROGRESS ${JSON.stringify({ frame: f + 1, total: totalFrames, pct })}\n`);
               }
             }
             ff.stdin.end();

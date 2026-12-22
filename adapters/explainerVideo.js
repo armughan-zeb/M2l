@@ -111,23 +111,52 @@ function runNode(script, args, { cwd, onProgress, signal } = {}) {
     const child = spawn(process.execPath, [script, ...args], { cwd, env: process.env, windowsHide: true });
     let stdout = '';
     let stderr = '';
+    let stderrBuf = '';
     const onAbort = () => { try { child.kill('SIGTERM'); } catch {} };
     if (signal) {
       if (signal.aborted) { onAbort(); return reject(signal.reason || new Error('Cancelled')); }
       signal.addEventListener('abort', onAbort, { once: true });
     }
     child.stdout.on('data', (d) => { stdout += d; });
-    child.stderr.on('data', (d) => { stderr += d; log.info('[explainer] ' + String(d).trim().slice(0, 500)); });
+    child.stderr.on('data', (d) => {
+      const chunk = String(d);
+      stderr += chunk;
+      stderrBuf += chunk;
+      const lines = stderrBuf.split(/\r?\n/);
+      stderrBuf = lines.pop() || '';
+      for (const line of lines) {
+        const trimmed = line.trim();
+        if (!trimmed) continue;
+        if (trimmed.startsWith('EXPL_PROGRESS ')) {
+          try {
+            const p = JSON.parse(trimmed.slice('EXPL_PROGRESS '.length));
+            const pct = Math.max(0, Math.min(100, Number(p.pct) || 0));
+            const overall = Math.round(45 + pct * 0.43);
+            onProgress?.(overall, `Explainer frame ${p.frame}/${p.total} (${pct}%)`);
+            continue;
+          } catch { /* fall through to log */ }
+        }
+        if (trimmed.startsWith('EXPL_STAGE ')) {
+          try {
+            const s = JSON.parse(trimmed.slice('EXPL_STAGE '.length));
+            onProgress?.(45, s.detail || `Explainer ${s.stage}`);
+            log.info('[explainer] ' + (s.detail || s.stage));
+            continue;
+          } catch { /* fall through to log */ }
+        }
+        log.info('[explainer] ' + trimmed.slice(0, 500));
+      }
+    });
     child.on('error', (err) => {
       if (signal) signal.removeEventListener('abort', onAbort);
       reject(err);
     });
     child.on('close', (code) => {
       if (signal) signal.removeEventListener('abort', onAbort);
+      if (stderrBuf.trim()) log.info('[explainer] ' + stderrBuf.trim().slice(0, 500));
       if (code === 0) resolve(stdout);
       else reject(new Error(`explainer ${path.basename(script)} exited ${code}: ${(stderr || stdout).trim().slice(-800)}`));
     });
-    onProgress?.(10, 'Explainer render running');
   });
 }
 

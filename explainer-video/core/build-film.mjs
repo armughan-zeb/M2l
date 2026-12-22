@@ -33,6 +33,7 @@ export async function buildCompleteFilm({
   const browser = await launchHeadlessBrowser();
   try {
     if (!skipQa) {
+      process.stderr.write(`EXPL_STAGE {"stage":"readcheck","detail":"Running Readcheck QA"}\n`);
       const qa = await runReadcheck({ target, aspects: [aspect], samples: 6, browserInstance: browser });
       if (!qa.passed) {
         throw new Error(`Readcheck QA failed for ${target} (${aspect}):\n` + JSON.stringify(qa.aspects[aspect].issues, null, 2));
@@ -40,6 +41,7 @@ export async function buildCompleteFilm({
     }
 
     // Inspect scene metadata
+    process.stderr.write(`EXPL_STAGE {"stage":"metadata","detail":"Inspecting scene metadata"}\n`);
     const resolved = resolveTargetUrl(target, "", REPO_ROOT);
     const srv = await startStaticServer({ rootDir: REPO_ROOT, extraMount: resolved.extraMount });
     let meta;
@@ -92,6 +94,7 @@ export async function buildCompleteFilm({
       }
 
       if (outMp4) {
+        process.stderr.write(`EXPL_STAGE {"stage":"audio_mix","detail":"Mixing procedural audio (-14 LUFS)"}\n`);
         mixWav = path.join(tmpWork, "mix.wav");
         const eventsPath = path.join(tmpWork, "events.json");
         fs.writeFileSync(eventsPath, JSON.stringify(meta.events || []));
