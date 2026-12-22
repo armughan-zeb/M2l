@@ -208,7 +208,7 @@ async function render(job, scriptText, workDir, options = {}) {
   const mode = resolveVideoMode(job, style);
   const styleId = style.explainerStyleId || null;
   const duration = resolveExplainerDuration(job);
-  const fps = Number(job.explainerOptions?.fps) || 30;
+  const fps = 24; // Standard M2L frame rate across all engines/videos
   if (!hasRuntimeFiles()) {
     throw new Error('Explainer runtime files are missing under explainer-video/.');
   }

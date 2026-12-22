@@ -48,6 +48,7 @@ This repository combines **four isolated video production styles** (index: `skil
 - `muse-agent.js start` maintains live CMS heartbeats, streams real-time step/frame logs to the CMS, and resumes in-flight work (`active-job.json`, `progress.json`, `execution-retries.json`, stage & per-shot checkpoints, and `render-chunks/`) across transient render interruptions, worker crashes, network drops, or VM reboots (`vidzeo-muse.service` / `start-daemon.sh`) without regenerating finished audio/plans/media/sections.
 
 ## Style Isolation Rules
-- `lib/videoStyle.js` resolves every job strictly to `documentary`, `2d_stickman` (`stickman`), or `saas-presenter` (`saas`, `vidnets-saas`, `presenter`), failing closed on conflicting or unsupported styles.
+- Read and obey [`AGENTS.md`](./AGENTS.md) — **Priority #1 repo update & restart**, **`24 fps` standard across all engines**, **strict fail-closed style routing**, and **explainer fast-render/progress rules**.
+- `lib/videoStyle.js` resolves every job strictly to `documentary`, `2d_stickman` (`stickman`), `saas-presenter` (`saas`, `vidnets-saas`, `presenter`), `adaptive-explainer`, or `explainer-video` (`explainer:<style-id>`), failing closed on conflicting, unknown, or unsupported styles.
 - `lib/masterManifestGuard.js` rejects mixed-engine deliveries.
 - **No OpenRouter / No Vidnets**: all LLM planning and narration run strictly via compulsory Muse inference (`lib/museInference.js` / `lib/museBridgeInfer.js`) or direct agent `claim` + `deliver`.

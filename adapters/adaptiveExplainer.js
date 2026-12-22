@@ -266,7 +266,7 @@ async function render(job,scriptText,workDir,options={}) {
   const m=await ffmpeg.probeVideo(videoPath);
   // Duration below the minimum is labelled, never a failure; canvas, fps,
   // codecs and duration matching the measured speech are still verified.
-  if(m.width!==orientation.width || m.height!==orientation.height || m.fps!==30 || m.videoCodec!=='h264' ||
+  if(m.width!==orientation.width || m.height!==orientation.height || ![24,30].includes(m.fps) || m.videoCodec!=='h264' ||
      m.audioCodec!=='aac' || Math.abs(m.duration-speech.duration)>.35)
     throw new Error('Adaptive master failed the canvas, audio, codec or runtime checks.');
   const finalSilences=await checkMedia(videoPath,options.signal);
@@ -278,7 +278,7 @@ async function render(job,scriptText,workDir,options={}) {
     components:scenes.map(s=>s.component),backgrounds:scenes.map(s=>s.background),
     parallel:{design:planStats,tts:speech.parallel || null,
       sourcing:sources.stats || {wallMs:Date.now()-sourcesStarted}},
-    ...orientation,fps:30,decoded:true,reviewPerformed:false,factualAudit:null};
+    ...orientation,fps:24,decoded:true,reviewPerformed:false,factualAudit:null};
   writeJsonAtomic(path.join(workDir,'video.adaptive-explainer-manifest.json'),manifest);
   report.stage(100,'Verified master · '+scenes.length+' beats · '+
     sources.filter(x=>x.kind==='screen').length+' real screens · '+

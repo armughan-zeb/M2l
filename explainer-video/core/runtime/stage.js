@@ -31,7 +31,7 @@ export class ExplainerStage {
       id: options.id || "explainer-demo",
       title: options.title || "Explainer Video",
       duration: options.duration || 15,
-      fps: options.fps || 30,
+      fps: options.fps || 24,
       chapters: options.chapters || [],
       captions: options.captions || [],
       events: options.events || [],

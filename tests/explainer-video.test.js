@@ -99,6 +99,7 @@ test('driveQueue.buildOfflineDriveJob preserves explainer-video engine and style
       row: { rowNumber: 2, taskId: 'VSS901', title: 'Explainer Test', productionEngine: rawEngine, status: 'QUEUED' },
     });
     assert.equal(job.productionEngine, 'explainer-video', rawEngine);
+    assert.equal(job.explainerOptions.fps, 24, rawEngine);
     assert.notEqual(job.videoStyle, 'documentary', rawEngine);
     const resolved = resolveVideoStyle(job);
     assert.equal(resolved.engine, 'explainer-video', rawEngine);

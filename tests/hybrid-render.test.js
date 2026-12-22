@@ -257,9 +257,8 @@ test('ASS: caption timing honours entryDelay and the 12-frame exit fade', async 
   );
   const line = ass.split('\n').find((l) => l.startsWith('Dialogue:') && l.includes('VAULT'));
   assert.ok(line, 'chapter slate dialogue present');
-  // Starts at frame 15 (0.50s); ends at the shot end (7.00s) so the
-  // \fad(500,400) covers the Composition's exit window [dur-12, dur].
-  assert.match(line, /0:00:00\.50,0:00:07\.00/);
+  // Starts at frame 15 (0.63s @ 24fps); ends at frame 210 (8.75s @ 24fps).
+  assert.match(line, /0:00:00\.63,0:00:08\.75/);
 });
 
 test('section command: idle shots skip slow zoompan; animated fallback retains zoompan + fades + concat', () => {
@@ -282,7 +281,7 @@ test('section command: idle shots skip slow zoompan; animated fallback retains z
   assert.equal(idleCmd.prescaleJobs[0].src.replace(/\\/g, '/'), '/tmp/proj/public/images/shot-2.webp');
   const idleFilter = idleCmd.args[idleCmd.args.indexOf('-filter_complex') + 1];
   assert.doesNotMatch(idleFilter, /zoompan=/, 'idle shots skip slow zoompan filter');
-  assert.match(idleFilter, /setsar=1,fps=30/);
+  assert.match(idleFilter, /setsar=1,fps=24/);
   assert.match(idleFilter, /concat=n=2:v=1:a=0/);
 
   const section = {
@@ -305,8 +304,8 @@ test('section command: idle shots skip slow zoompan; animated fallback retains z
   const filter = args[args.indexOf('-filter_complex') + 1];
   assert.match(filter, /zoompan=z='1\.0\+0\.11/);
   assert.match(filter, /eq=contrast=1\.11:saturation=1\.06:brightness=0\.02/);
-  assert.match(filter, /fade=t=in:st=0:d=0\.400/);
-  assert.match(filter, /fade=t=out:st=6\.600:d=0\.400/);
+  assert.match(filter, /fade=t=in:st=0:d=0\.500/);
+  assert.match(filter, /fade=t=out:st=8\.250:d=0\.500/);
   assert.match(filter, /concat=n=2:v=1:a=0/);
   assert.match(filter, /subtitles=filename='\/tmp\/chunks\/section_0000\.ass'/);
   // No vignette: the Composition has none, so the section ends at the
@@ -315,7 +314,7 @@ test('section command: idle shots skip slow zoompan; animated fallback retains z
   assert.match(filter, /\[vsub\]format=yuv420p\[vout\]$/);
   assert.ok(args.includes('-map') && args.includes('[vout]'));
   assert.ok(args.includes('-crf') && args.includes('18'));
-  assert.ok(args.includes('-r') && args.includes('30'));
+  assert.ok(args.includes('-r') && args.includes('24'));
 });
 
 test('section command: framed_archival composites the frame onto the radial background and draws the border; light_leak adds the flare', () => {
@@ -440,9 +439,9 @@ test('section command: a still image planned as video takes the looped-still pat
   assert.notEqual(loopIdx, -1, 'still input must use -loop 1');
   assert.equal(args[loopIdx + 1], '1');
   assert.equal(args[loopIdx + 2], '-framerate');
-  assert.equal(args[loopIdx + 3], '30');
+  assert.equal(args[loopIdx + 3], '24');
   assert.equal(args[loopIdx + 4], '-t');
-  assert.equal(args[loopIdx + 5], '7.000');
+  assert.equal(args[loopIdx + 5], '8.750');
   // No bare clip input for the graphic: the only '-ss 0 -i' would be a clip.
   assert.equal(args.filter((a) => a === '-ss').length, 0, 'a still must not be fed as a clip input');
   // The prescaled still is already cover-cropped, so no video scale filter.
@@ -493,7 +492,7 @@ test('renderFfmpegSection renders a still planned as video at full duration (drv
   assert.equal(res.mode, 'ffmpeg');
   assert.equal(res.frames, 210);
   const info = await ffmpegLib.probeVideo(partPath);
-  assert.ok(info.duration >= 6.9 && info.duration <= 7.1, `expected ~7.00s, got ${info.duration}s (was 0.03s before the fix)`);
+  assert.ok(info.duration >= 8.65 && info.duration <= 8.85, `expected ~8.75s @ 24fps, got ${info.duration}s (was 0.03s before the fix)`);
 });
 
 test('renderFfmpegSection verification failure includes the ffmpeg stderr tail', async () => {
@@ -551,7 +550,7 @@ test('section command: a slow-zoom still mixed with static shots normalises SAR 
     assPath: null,
   });
   const filter = args[args.indexOf('-filter_complex') + 1];
-  assert.match(filter, /zoompan=z='[^']*'[^;]*:fps=30,setsar=1/, 'zoompan branch must normalise SAR');
+  assert.match(filter, /zoompan=z='[^']*'[^;]*:fps=24,setsar=1/, 'zoompan branch must normalise SAR');
   const sarCount = (filter.match(/setsar=1/g) || []).length;
   assert.equal(sarCount, 3, `every concat input needs setsar=1, got ${sarCount} for 3 shots: ${filter}`);
   assert.match(filter, /concat=n=3:v=1:a=0/);
@@ -571,7 +570,7 @@ test('renderFfmpegSection renders a mixed slow-zoom still + idle clip section (a
     path.join(projectDir, 'public', 'images', 'shot-4.png')]);
   execFileSync('ffmpeg', ['-v', 'error', '-y', '-f', 'lavfi', '-i', 'color=c=0x882244:s=1920x1080', '-frames:v', '1',
     path.join(projectDir, 'public', 'images', 'shot-6.jpg')]);
-  execFileSync('ffmpeg', ['-v', 'error', '-y', '-f', 'lavfi', '-i', 'testsrc=duration=7:size=1920x1080:rate=30',
+  execFileSync('ffmpeg', ['-v', 'error', '-y', '-f', 'lavfi', '-i', 'testsrc=duration=9:size=1920x1080:rate=24',
     '-c:v', 'libx264', '-preset', 'veryfast', '-pix_fmt', 'yuv420p',
     path.join(projectDir, 'public', 'footage', 'shot-5.mp4')]);
   const partPath = path.join(chunksDir, 'section_0003.mp4');
@@ -592,7 +591,7 @@ test('renderFfmpegSection renders a mixed slow-zoom still + idle clip section (a
   assert.equal(res.mode, 'ffmpeg');
   assert.equal(res.frames, 630, 'pre-fix this section failed concat with EINVAL (exit 234) and fell back to Remotion');
   const info = await ffmpegLib.probeVideo(partPath);
-  assert.ok(info.duration >= 20.9 && info.duration <= 21.1, `expected ~21.00s, got ${info.duration}s`);
+  assert.ok(info.duration >= 26.1 && info.duration <= 26.4, `expected ~26.25s @ 24fps, got ${info.duration}s`);
 });
 
 test('cssGradeToFfmpeg translates every GRADE_PROFILE to an exact RGB filter chain', () => {

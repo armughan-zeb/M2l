@@ -16,7 +16,7 @@ test('one_minute_documentary skill assets and Remotion template are bundled', ()
   const status = documentary.documentaryRuntimeStatus();
   assert.equal(status.available, true, `missing files: ${status.missing.join(', ')}`);
   assert.match(status.root, /one_minute_documentary$/);
-  assert.equal(documentary.FPS, 30);
+  assert.equal(documentary.FPS, 24);
   assert.equal(documentary.WIDTH, 1920);
   assert.equal(documentary.HEIGHT, 1080);
 });
@@ -42,7 +42,7 @@ test('normalizeShots packs 5 documentary beats into exact totalFrames without ga
   assert.equal(shots[4].center, true);
 });
 
-test('generateCompositionTsx and generateRemotionRootTsx emit 1080p@30fps Documentary TSX', () => {
+test('generateCompositionTsx and generateRemotionRootTsx emit 1080p@24fps Documentary TSX', () => {
   const tsx = documentary.generateCompositionTsx({
     topicTag: 'BASKETBALL',
     headerText: 'THE MICHAEL JORDAN STORY',
@@ -59,7 +59,7 @@ test('generateCompositionTsx and generateRemotionRootTsx emit 1080p@30fps Docume
   const root = documentary.generateRemotionRootTsx(1800);
   assert.match(root, /id="Documentary"/);
   assert.match(root, /durationInFrames=\{1800\}/);
-  assert.match(root, /fps=\{30\}/);
+  assert.match(root, /fps=\{24\}/);
   assert.match(root, /width=\{1920\}/);
   assert.match(root, /height=\{1080\}/);
 });

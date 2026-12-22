@@ -40,7 +40,7 @@ const {
   generateEditorialCompositionTsx,
 } = require('../lib/documentaryEditor');
 
-const FPS = 30;
+const FPS = 24;
 const WIDTH = 1920;
 const HEIGHT = 1080;
 
@@ -1402,7 +1402,7 @@ async function trimDownloadedClip(rawPath, destPath, clipDur, outW, outH, { sign
   }
 }
 function trimPlan(probe, outW, outH) {
-  const fpsOk = probe && Number.isFinite(probe.fps) && Math.abs(probe.fps - 30) < 0.5;
+  const fpsOk = probe && Number.isFinite(probe.fps) && Math.abs(probe.fps - FPS) < 0.5;
   if (probe && probe.hasVideo && probe.videoCodec === 'h264'
     && probe.width === outW && probe.height === outH && fpsOk) {
     return 'copy';
@@ -1847,7 +1847,7 @@ async function verifyClipFile(filePath, minDur) {
 // empty (a corrupt clip).
 async function probeClipFramesGate(filePath, duration, probe) {
   if (Number(duration) > 120) {
-    return Math.round(Number(duration) * (Number(probe?.fps) || 30));
+    return Math.round(Number(duration) * (Number(probe?.fps) || FPS));
   }
   return probeClipFrames(filePath);
 }

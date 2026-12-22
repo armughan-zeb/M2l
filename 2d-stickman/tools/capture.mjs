@@ -15,7 +15,7 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
-const FPS = +(process.env.FPS || 30);
+const FPS = +(process.env.FPS || 24);
 let CHROME = [
   process.env.CHROME,
   process.env.MUSE_CHROME_PATH,

@@ -1,6 +1,6 @@
 // Stickman Cartoon Studio — Canvas primitives, palette, math, and vector drawing utilities.
 export let W = 1920, H = 1080;
-export const FPS = 30;
+export const FPS = 24;
 export let ctx = null;
 export function setCtx(c) { ctx = c; }
 export function setSize(w, h) { W = w; H = h; }

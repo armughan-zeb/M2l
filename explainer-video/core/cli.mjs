@@ -64,7 +64,7 @@ function printHelp() {
     --aspect <ratio>   16:9 (default) | 9:16 | both
     --out <file.mp4>   Output MP4 file path (default: ./out/<name>-launch.mp4)
     --webp <file.webp> Optional looping animated WebP preview
-    --fps <number>     Frame rate (default: 30)
+    --fps <number>     Frame rate (default: 24)
     --duration <sec>   Override clip duration in seconds
     --voice            Synthesize neural TTS narration + .srt captions
     --silent           Skip -14 LUFS BGM & Foley audio mastering
@@ -159,7 +159,7 @@ async function main() {
     process.exit(res.status ?? 0);
   }
 
-  const fps = Number(getOpt(args, "--fps", "30"));
+  const fps = Number(getOpt(args, "--fps", "24"));
   const durationOpt = getOpt(args, "--duration");
   const duration = durationOpt ? Number(durationOpt) : null;
   const aspectArg = getOpt(args, "--aspect", "16:9");

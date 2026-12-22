@@ -21,7 +21,7 @@ import { renderExplainer } from "./render/render-video.mjs";
 export async function buildCompleteFilm({
   target,
   aspect = "16:9",
-  fps = 30,
+  fps = 24,
   outMp4,
   outWebp = null,
   outPoster = null,
@@ -149,7 +149,7 @@ if (isDirectCliRun(import.meta.url)) {
   buildCompleteFilm({
     target: args[0],
     aspect: getOpt("--aspect", "16:9"),
-    fps: Number(getOpt("--fps", "30")),
+    fps: Number(getOpt("--fps", "24")),
     outMp4: getOpt("--out"),
     outWebp: getOpt("--webp"),
     outPoster: getOpt("--poster"),
