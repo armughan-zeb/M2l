@@ -1350,14 +1350,29 @@ async function startCommand(args) {
     repoRoot: __dirname,
     client,
     isBusy: () => Boolean(current || config.readActiveJob()),
+    priorityWhileBusy: () => process.env.MUSE_UPDATE_PRIORITY !== 'wait_idle',
     logger: log,
     onRestart: () => {
-      log.info('Restarting Muse daemon onto pulled commits...');
+      log.info('Restarting Muse daemon onto pulled commits (in-flight job checkpoints retained for resume)...');
       shutdown();
       restartRequested = !once;
     }
   });
   await repoUpdater.refreshMeta();
+  // Priority #1: always check for and pull the latest repo BEFORE resuming
+  // pending jobs or claiming new work.
+  if (!once && process.env.MUSE_AUTO_UPDATE !== '0') {
+    await repoUpdater.checkAndApplyAutoUpdate({
+      branch: repoUpdater.getMeta().branch || 'main',
+      force: true
+    }).catch(() => {});
+    if (stopping || restartRequested) {
+      shutdown();
+      process.removeListener('SIGINT', interrupt);
+      process.removeListener('SIGTERM', interrupt);
+      return restartRequested;
+    }
+  }
 
   log.info(`Muse worker ${VERSION} starting for "${saved.agentName || 'Muse agent'}" at ${config.cmsUrl(saved)}`);
   timer = setInterval(() => { heartbeat(); }, heartbeatMs);

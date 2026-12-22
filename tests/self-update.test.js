@@ -304,6 +304,30 @@ test('continuous idle auto-update skips when busy and applies once idle when ori
   assert.equal(fs.readFileSync(path.join(work, 'auto.txt'), 'utf8'), 'auto-content\n');
 });
 
+test('priority repo update pulls and restarts immediately even while a job is busy', async (t) => {
+  delete process.env.MUSE_AUTO_UPDATE;
+  const { root, origin } = makeOrigin(t);
+  const work = cloneWork(origin, root);
+  const sha = commitIn(origin, 'priority.txt', 'priority-1\n', 'priority push');
+  const statuses = [];
+  let restarted = 0;
+
+  const coordinator = createRepoUpdateCoordinator({
+    repoRoot: work,
+    client: { async updateStatus(p) { statuses.push(p.status); return { ok: true }; } },
+    isBusy: () => true,
+    priorityWhileBusy: true,
+    onRestart: () => { restarted += 1; }
+  });
+  await coordinator.refreshMeta();
+
+  await coordinator.queue({ id: 'upd_prio_1', branch: BRANCH, immediate: true });
+  assert.equal(restarted, 1);
+  assert.deepEqual(statuses, ['updating', 'restarting']);
+  assert.equal(fs.readFileSync(path.join(work, 'priority.txt'), 'utf8'), 'priority-1\n');
+  assert.equal((await readGitMeta({ repoRoot: work })).commit, sha);
+});
+
 
 test('fleet main converges to exact upstream history after local divergence, retaining a backup and worker data',async t=>{
   const {root,origin}=makeOrigin(t);
