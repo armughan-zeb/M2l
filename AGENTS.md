@@ -36,7 +36,10 @@ Every Muse worker (`muse-agent.js`) and operator working in this repository MUST
 - Always stream live stage & frame progress (`EXPL_STAGE`, `EXPL_PROGRESS`) so inactivity watchdogs never false-kill active renders.
 - Use `60s` `goto` / `window.READY` timeouts for CPU WebGL scenes.
 
-## 5. Shared Pool & Drive Delivery Discipline
+## 5. Shared Pool, Terminal States & Zero Duplicate Re-Processing
+- **Terminal means terminal**: `COMPLETED`, `READY_TO_UPLOAD`, `COMPLETE`, `PUBLISHED`, `DONE`, `ARCHIVED`, or ANY row carrying `videoLink`, `completedAt`, or `youtubeUrl` MUST NEVER be auto-demoted to `UNCOMPLETED` or re-claimed by an idle worker — even if the MP4 is missing from a Drive listing.
+- **Fail closed on incomplete Drive listings**: a failed `Videos/`/`Longs/`/`Shorts/` listing MUST NEVER mark rows missing or clear `videoLink`.
+- **Duplicate-title & taskId fence**: `orderedSheetCandidates()` and `claimNextSheetRow()` block any candidate whose `taskId` or normalized title already appears on a `PUBLISHED`, `COMPLETED`, `ARCHIVED`, or `IN_PROGRESS` row.
 - Never pre-divide queues across workers. Claim strictly one eligible job at a time with atomic lease + post-write handshake verification.
 - Upload completed masters directly to the channel's Google Drive folder (`Longs/` or `Shorts/`), never to CMS.
 - Never invent assets, copy competitor wording, expose credentials, or use OpenRouter / Vidnets bridges inside Muse workers.

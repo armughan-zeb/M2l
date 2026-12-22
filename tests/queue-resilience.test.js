@@ -469,7 +469,8 @@ test('(e) Drive filenames carry the sanitized title + TaskID and verification ma
     { taskId: 'AD105', title: 'Gone', status: 'COMPLETED', category: 'COMPLETED' },
     mp4s
   );
-  assert.equal(missing.category, 'UNCOMPLETED', 'COMPLETED without its file demotes to UNCOMPLETED');
+  assert.equal(missing.category, 'COMPLETED', 'COMPLETED without its file stays COMPLETED (never auto-demoted for re-render)');
+  assert.equal(missing.pickable, false);
 });
 
 // ---------------------------------------------------------------------------

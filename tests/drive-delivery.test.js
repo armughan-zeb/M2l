@@ -263,7 +263,7 @@ test('offline driveQueue deduplicates existing Videos, demotes missing MP4 to UN
   const finalSheet = driveClient.parseSheetRows(sheetValues.get(sheetId));
   const rowMap = new Map(finalSheet.rows.map(r => [r.taskId, r]));
   assert.equal(rowMap.get('AD002').category, 'COMPLETED', 'Unmarked existing MP4 must be repaired to COMPLETED instead of re-rendered');
-  assert.equal(rowMap.get('AD003').category, 'UNCOMPLETED', 'Missing MP4 row must be demoted to UNCOMPLETED');
+  assert.equal(rowMap.get('AD003').category, 'COMPLETED', 'COMPLETED row without MP4 must NEVER auto-demote to UNCOMPLETED/pickable');
   assert.equal(rowMap.get('AD004').category, 'COMPLETED', 'Produced row must move to COMPLETED with Drive link');
   assert.equal(rowMap.get('AD005').category, 'PENDING', 'Untouched row stays PENDING');
 });
