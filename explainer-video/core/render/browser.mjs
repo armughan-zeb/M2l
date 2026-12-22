@@ -6,15 +6,19 @@
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import { fileURLToPath } from "node:url";
 import { chromium } from "playwright-core";
 
 export function findChromeExecutable() {
-  if (process.env.CHROME_PATH && fs.existsSync(process.env.CHROME_PATH)) {
-    return process.env.CHROME_PATH;
+  for (const envKey of ["CHROME_PATH", "REMOTION_BROWSER_EXECUTABLE", "MUSE_REMOTION_CHROME", "PUPPETEER_EXECUTABLE_PATH"]) {
+    const val = process.env[envKey];
+    if (val && fs.existsSync(val) && fs.statSync(val).isFile()) return val;
   }
 
   const candidates = [];
   const platform = os.platform();
+  const thisDir = path.dirname(fileURLToPath(import.meta.url));
+  const m2lRoot = path.resolve(thisDir, "../../..");
 
   if (platform === "darwin") {
     candidates.push(
@@ -26,16 +30,33 @@ export function findChromeExecutable() {
     );
   } else if (platform === "linux") {
     candidates.push(
-      "/usr/bin/google-chrome",
+      "/opt/chrome-headless-shell-linux64/chrome-headless-shell",
+      "/home/hatch/chrome-headless-shell-linux64/chrome-headless-shell",
+      path.join(os.homedir(), "chrome-headless-shell-linux64/chrome-headless-shell"),
+      path.join(os.homedir(), ".remotion/chrome-headless-shell/linux64/chrome-headless-shell-linux64/chrome-headless-shell"),
+      path.join(m2lRoot, "node_modules/.remotion/chrome-headless-shell/linux64/chrome-headless-shell-linux64/chrome-headless-shell"),
+      path.join(m2lRoot, "vidnets/node_modules/.remotion/chrome-headless-shell/linux64/chrome-headless-shell-linux64/chrome-headless-shell"),
       "/usr/bin/google-chrome-stable",
+      "/usr/bin/google-chrome",
       "/usr/bin/chromium",
       "/usr/bin/chromium-browser",
-      "/snap/bin/chromium",
-      // M2l worker VMs: Remotion chrome-headless-shell (no system Chrome)
-      path.join(os.homedir(), ".remotion/chrome-headless-shell/linux64/chrome-headless-shell-linux64/chrome-headless-shell"),
-      path.join(os.homedir(), "chrome-headless-shell-linux64/chrome-headless-shell"),
-      path.resolve(path.dirname(new URL(import.meta.url).pathname), "../../../vidnets/node_modules/.remotion/chrome-headless-shell/linux64/chrome-headless-shell-linux64/chrome-headless-shell")
+      "/snap/bin/chromium"
     );
+    // Scan Playwright cache as a fallback if present.
+    const pwCache = path.join(os.homedir(), ".cache/ms-playwright");
+    if (fs.existsSync(pwCache)) {
+      try {
+        for (const dir of fs.readdirSync(pwCache).sort().reverse()) {
+          if (/^chromium/.test(dir)) {
+            candidates.push(
+              path.join(pwCache, dir, "chrome-linux", "chrome"),
+              path.join(pwCache, dir, "chrome-headless-shell-linux64", "chrome-headless-shell"),
+              path.join(pwCache, dir, "chrome-linux64", "chrome")
+            );
+          }
+        }
+      } catch { /* ignore unreadable cache */ }
+    }
   } else if (platform === "win32") {
     const pf = process.env["PROGRAMFILES"] || "C:\\Program Files";
     const pf86 = process.env["PROGRAMFILES(X86)"] || "C:\\Program Files (x86)";
@@ -49,30 +70,41 @@ export function findChromeExecutable() {
   }
 
   for (const c of candidates) {
-    if (c && fs.existsSync(c)) return c;
+    if (!c) continue;
+    try {
+      const resolved = fs.realpathSync(c);
+      if (fs.statSync(resolved).isFile()) return resolved;
+    } catch { /* missing or unreadable */ }
   }
   return null;
 }
 
 export async function launchHeadlessBrowser() {
   const executablePath = findChromeExecutable();
-  const launchOpts = {
-    headless: true,
-    args: [
-      "--no-sandbox",
-      "--disable-dev-shm-usage",
-      "--enable-webgl",
-      "--ignore-gpu-blocklist",
-      "--use-gl=angle",
-      "--font-render-hinting=none",
-      "--hide-scrollbars",
-      "--mute-audio",
-    ],
-  };
+  const baseArgs = [
+    "--no-sandbox",
+    "--disable-dev-shm-usage",
+    "--enable-webgl",
+    "--ignore-gpu-blocklist",
+    "--use-gl=angle",
+    "--font-render-hinting=none",
+    "--hide-scrollbars",
+    "--mute-audio",
+  ];
+  const launchOpts = { headless: true, args: baseArgs };
   if (executablePath) {
     launchOpts.executablePath = executablePath;
   }
-  return chromium.launch(launchOpts);
+  try {
+    return await chromium.launch(launchOpts);
+  } catch (err) {
+    if (!executablePath) throw err;
+    return chromium.launch({
+      headless: true,
+      executablePath,
+      args: [...baseArgs, "--use-angle=swiftshader", "--enable-unsafe-swiftshader"],
+    });
+  }
 }
 
 export function resolveTargetUrl(input, baseUrl, repoRoot) {
