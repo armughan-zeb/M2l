@@ -57,9 +57,9 @@ export async function runReadcheck({
 
       const extraQ = resolved.extraQuery ? `&${resolved.extraQuery}` : "";
       const url = `${srv.baseUrl}${resolved.urlPath}?aspect=${encodeURIComponent(aspect)}&capture=1${extraQ}`;
-      await page.goto(url, { waitUntil: "networkidle", timeout: 25000 });
+      await page.goto(url, { waitUntil: "networkidle", timeout: 60000 });
       await page.waitForFunction(() => window.READY === true && typeof window.__EXPLAINER_READCHECK__ === "function", null, {
-        timeout: 12000,
+        timeout: 60000,
       });
 
       const dur = await page.evaluate(() => window.DUR || 12);

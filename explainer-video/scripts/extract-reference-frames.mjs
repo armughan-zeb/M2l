@@ -44,8 +44,8 @@ try {
     const page = await ctx.newPage();
     const extraQ = resolved.extraQuery ? `&${resolved.extraQuery}` : "";
     await page.goto(`${srv.baseUrl}${resolved.urlPath}?aspect=${encodeURIComponent(aspect)}&capture=1${extraQ}`,
-      { waitUntil: "networkidle", timeout: 30000 });
-    await page.waitForFunction(() => window.READY === true && typeof window.seekTo === "function", null, { timeout: 15000 });
+      { waitUntil: "networkidle", timeout: 60000 });
+    await page.waitForFunction(() => window.READY === true && typeof window.seekTo === "function", null, { timeout: 60000 });
     const dur = await page.evaluate(() => window.DUR || (window.EXPLAINER_META && window.EXPLAINER_META.duration) || 12);
     for (let i = 0; i < 8; i++) {
       const t = (dur * (i + 0.5)) / 8;

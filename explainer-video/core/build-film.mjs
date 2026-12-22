@@ -50,7 +50,7 @@ export async function buildCompleteFilm({
       await page.goto(`${srv.baseUrl}${resolved.urlPath}?aspect=${encodeURIComponent(aspect)}&capture=1${extraQ}`, {
         waitUntil: "networkidle",
       });
-      await page.waitForFunction(() => window.READY === true, null, { timeout: 12000 });
+      await page.waitForFunction(() => window.READY === true, null, { timeout: 60000 });
       meta = await page.evaluate(() => ({
         ...(window.EXPLAINER_META || {}),
         duration: window.DUR || (window.EXPLAINER_META && window.EXPLAINER_META.duration) || 12,

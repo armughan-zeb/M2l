@@ -131,6 +131,49 @@ function runNode(script, args, { cwd, onProgress, signal } = {}) {
   });
 }
 
+function installPlaywrightChromium({ signal } = {}) {
+  const cli = path.join(ENGINE_ROOT, 'node_modules', 'playwright-core', 'cli.js');
+  if (!fs.existsSync(cli)) return Promise.reject(new Error('playwright-core CLI missing'));
+  return new Promise((resolve, reject) => {
+    log.info('[explainer] No local Chromium found; installing playwright-core Chromium...');
+    const child = spawn(process.execPath, [cli, 'install', 'chromium'], {
+      cwd: ENGINE_ROOT,
+      env: process.env,
+      windowsHide: true,
+    });
+    let output = '';
+    const onAbort = () => { try { child.kill('SIGTERM'); } catch {} };
+    if (signal) {
+      if (signal.aborted) { onAbort(); return reject(signal.reason || new Error('Cancelled')); }
+      signal.addEventListener('abort', onAbort, { once: true });
+    }
+    child.stdout.on('data', (d) => { output += d; });
+    child.stderr.on('data', (d) => { output += d; });
+    child.on('error', (err) => {
+      if (signal) signal.removeEventListener('abort', onAbort);
+      reject(err);
+    });
+    child.on('close', (code) => {
+      if (signal) signal.removeEventListener('abort', onAbort);
+      if (code === 0) resolve('installed');
+      else reject(new Error(`playwright-core install chromium exited ${code}: ${output.trim().slice(-600)}`));
+    });
+  });
+}
+
+async function runNodeWithBrowserRetry(script, args, opts = {}) {
+  try {
+    return await runNode(script, args, opts);
+  } catch (err) {
+    const msg = String(err?.message || '');
+    if (/Looks like Playwright was just installed|download new browsers|Executable doesn't exist/i.test(msg)) {
+      await installPlaywrightChromium({ signal: opts.signal });
+      return runNode(script, args, opts);
+    }
+    throw err;
+  }
+}
+
 async function render(job, scriptText, workDir, options = {}) {
   const style = resolveVideoStyle(job);
   const mode = resolveVideoMode(job, style);
@@ -147,7 +190,7 @@ async function render(job, scriptText, workDir, options = {}) {
   let referenceFrames = null;
   if (styleId) {
     options.onProgress?.(25, `Extracting ${styleId} reference frames`);
-    const out = await runNode(path.join(ENGINE_ROOT, 'scripts', 'extract-reference-frames.mjs'),
+    const out = await runNodeWithBrowserRetry(path.join(ENGINE_ROOT, 'scripts', 'extract-reference-frames.mjs'),
       [styleId, '--aspect', mode.aspect], { cwd: ENGINE_ROOT, onProgress: options.onProgress, signal: options.signal });
     referenceFrames = JSON.parse(out.trim().split('\n').pop());
     log.info(`Explainer reference frames: ${referenceFrames.contact} (cached=${referenceFrames.cached})`);
@@ -155,7 +198,7 @@ async function render(job, scriptText, workDir, options = {}) {
   const videoPath = path.join(workDir, 'video.mp4');
   const posterPath = path.join(workDir, 'thumbnail.webp');
   options.onProgress?.(45, `Rendering explainer style ${styleId || 'custom'} (${mode.aspect})`);
-  const out = await runNode(path.join(ENGINE_ROOT, 'core', 'build-film.mjs'), [
+  const out = await runNodeWithBrowserRetry(path.join(ENGINE_ROOT, 'core', 'build-film.mjs'), [
     target, '--aspect', mode.aspect, '--fps', String(fps),
     '--duration', String(duration), '--out', videoPath, '--poster', posterPath,
   ], { cwd: ENGINE_ROOT, onProgress: options.onProgress, signal: options.signal });

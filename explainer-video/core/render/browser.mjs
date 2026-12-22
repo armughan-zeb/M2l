@@ -6,13 +6,52 @@
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import { execFileSync } from "node:child_process";
 import { fileURLToPath } from "node:url";
 import { chromium } from "playwright-core";
 
+function isUsableBinary(filePath) {
+  if (!filePath) return "";
+  try {
+    const resolved = fs.realpathSync(filePath);
+    if (!fs.statSync(resolved).isFile()) return "";
+    if (os.platform() !== "win32") fs.accessSync(resolved, fs.constants.X_OK);
+    return resolved;
+  } catch {
+    return "";
+  }
+}
+
+function searchForChrome(roots, maxDepth = 5) {
+  const names = os.platform() === "win32"
+    ? new Set(["chrome.exe", "chrome-headless-shell.exe", "msedge.exe"])
+    : new Set(["chrome-headless-shell", "chrome", "chromium", "chromium-browser", "google-chrome"]);
+  const skipDirs = new Set([".git", "styles", "previews", "assets", "public", "out", "dist", "build", "src"]);
+  const stack = roots.filter(Boolean).map((dir) => ({ dir, depth: 0 }));
+  const seen = new Set();
+  while (stack.length) {
+    const { dir, depth } = stack.pop();
+    if (depth > maxDepth || seen.has(dir)) continue;
+    seen.add(dir);
+    let entries;
+    try { entries = fs.readdirSync(dir, { withFileTypes: true }); } catch { continue; }
+    for (const entry of entries) {
+      const full = path.join(dir, entry.name);
+      if (entry.isFile() && names.has(entry.name)) {
+        const hit = isUsableBinary(full);
+        if (hit && /chrome|chromium|headless-shell|msedge/i.test(path.basename(hit))) return hit;
+      } else if (entry.isDirectory() && depth < maxDepth && !skipDirs.has(entry.name)) {
+        stack.push({ dir: full, depth: depth + 1 });
+      }
+    }
+  }
+  return "";
+}
+
 export function findChromeExecutable() {
   for (const envKey of ["CHROME_PATH", "REMOTION_BROWSER_EXECUTABLE", "MUSE_REMOTION_CHROME", "PUPPETEER_EXECUTABLE_PATH"]) {
-    const val = process.env[envKey];
-    if (val && fs.existsSync(val) && fs.statSync(val).isFile()) return val;
+    const hit = isUsableBinary(process.env[envKey]);
+    if (hit) return hit;
   }
 
   const candidates = [];
@@ -42,20 +81,11 @@ export function findChromeExecutable() {
       "/usr/bin/chromium-browser",
       "/snap/bin/chromium"
     );
-    // Scan Playwright cache as a fallback if present.
-    const pwCache = path.join(os.homedir(), ".cache/ms-playwright");
-    if (fs.existsSync(pwCache)) {
+    for (const cmd of ["google-chrome-stable", "google-chrome", "chromium", "chromium-browser", "chrome-headless-shell"]) {
       try {
-        for (const dir of fs.readdirSync(pwCache).sort().reverse()) {
-          if (/^chromium/.test(dir)) {
-            candidates.push(
-              path.join(pwCache, dir, "chrome-linux", "chrome"),
-              path.join(pwCache, dir, "chrome-headless-shell-linux64", "chrome-headless-shell"),
-              path.join(pwCache, dir, "chrome-linux64", "chrome")
-            );
-          }
-        }
-      } catch { /* ignore unreadable cache */ }
+        const out = execFileSync("which", [cmd], { encoding: "utf8", stdio: ["ignore", "pipe", "ignore"] }).trim();
+        if (out) candidates.push(out.split("\n")[0].trim());
+      } catch { /* not on PATH */ }
     }
   } else if (platform === "win32") {
     const pf = process.env["PROGRAMFILES"] || "C:\\Program Files";
@@ -70,11 +100,22 @@ export function findChromeExecutable() {
   }
 
   for (const c of candidates) {
-    if (!c) continue;
-    try {
-      const resolved = fs.realpathSync(c);
-      if (fs.statSync(resolved).isFile()) return resolved;
-    } catch { /* missing or unreadable */ }
+    const hit = isUsableBinary(c);
+    if (hit) return hit;
+  }
+
+  if (platform === "linux") {
+    const scanRoots = [
+      path.join(os.homedir(), ".cache/ms-playwright"),
+      path.join(os.homedir(), ".remotion"),
+      "/root/.cache/ms-playwright",
+      "/opt",
+      path.join(m2lRoot, "node_modules/.remotion"),
+      process.env.MUSE_WORK_DIR || "",
+      process.env.MUSE_HOME || "",
+    ].filter(Boolean);
+    const scanned = searchForChrome(scanRoots, 5);
+    if (scanned) return scanned;
   }
   return null;
 }
@@ -94,6 +135,9 @@ export async function launchHeadlessBrowser() {
   const launchOpts = { headless: true, args: baseArgs };
   if (executablePath) {
     launchOpts.executablePath = executablePath;
+    console.error(`[explainer-browser] Using Chromium: ${executablePath}`);
+  } else {
+    console.error(`[explainer-browser] No system/Remotion Chromium found (HOME=${os.homedir()}, PATH=${process.env.PATH || ""}); falling back to Playwright Chromium`);
   }
   try {
     return await chromium.launch(launchOpts);
