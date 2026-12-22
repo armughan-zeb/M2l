@@ -85,6 +85,10 @@ export function normalizeRepoPayload(raw, defaults = {}) {
     cloneCmd,
     pills,
     captions,
+    headline: trimClean(raw.headline || "", 42),
+    statLabel: trimClean(raw.statLabel || "", 42),
+    ctaText: trimClean(raw.ctaText || "", 48),
+    ctaSub: trimClean(raw.ctaSub || "", 48),
   };
 }
 

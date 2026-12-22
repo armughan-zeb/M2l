@@ -69,15 +69,17 @@ async def synthesize_edge_tts(text: str, voice: str, rate: str, out_mp3: str):
     return words, sentences
 
 
-def group_words_to_cues(words: list, max_words: int = 7) -> list:
+def group_words_to_cues(words: list, max_words: int = 5) -> list:
     if not words:
         return []
     cues = []
     buf = []
-    for w in words:
+    for idx, w in enumerate(words):
         buf.append(w)
         punct = w["text"].endswith((".", "!", "?", ",", ";", ":", "。", "！", "？"))
-        if len(buf) >= max_words or (punct and len(buf) >= 3):
+        next_w = words[idx + 1] if idx + 1 < len(words) else None
+        pause_after = (next_w["start"] - w["end"]) if next_w else 999.0
+        if len(buf) >= max_words or pause_after >= 0.22 or (punct and len(buf) >= 2):
             cues.append({
                 "start": buf[0]["start"],
                 "end": max(buf[-1]["end"], round(buf[0]["start"] + 0.45, 3)),
@@ -152,7 +154,7 @@ def fallback_offline_tts(text: str, out_wav: str, lang: str) -> tuple:
     return dur, cues
 
 
-def generate_voiceover(text: str, out_wav: str, out_json: str = None, out_srt: str = None, lang: str = "en", voice: str = None, rate: str = "+0%", force_offline: bool = False) -> dict:
+def generate_voiceover(text: str, out_wav: str, out_json: str = None, out_srt: str = None, lang: str = "en", voice: str = None, rate: str = "+0%", force_offline: bool = False, require_voice: bool = False) -> dict:
     chosen_voice = voice or DEFAULT_VOICES.get(lang, DEFAULT_VOICES["en"])
     os.makedirs(os.path.dirname(os.path.abspath(out_wav)), exist_ok=True)
 
@@ -173,13 +175,17 @@ def generate_voiceover(text: str, out_wav: str, out_json: str = None, out_srt: s
                 cues = group_words_to_cues(words) if words else sentences
             else:
                 raise RuntimeError("Empty edge-tts stream")
-        except Exception:
+        except Exception as exc:
+            if require_voice:
+                raise RuntimeError(f"Real TTS voiceover required but edge-tts failed for voice={chosen_voice}: {exc}") from exc
             engine_used = "offline-fallback"
             dur, cues = fallback_offline_tts(text, out_wav, lang)
         finally:
             if os.path.exists(tmp_mp3):
                 os.unlink(tmp_mp3)
     else:
+        if require_voice:
+            raise RuntimeError("Cannot use --offline when --require-voice is set.")
         engine_used = "offline-fallback"
         dur, cues = fallback_offline_tts(text, out_wav, lang)
 
@@ -206,6 +212,7 @@ def main():
     p.add_argument("--voice", default=None, help="Explicit edge-tts voice name")
     p.add_argument("--rate", default="+0%", help="Speech rate adjustment, e.g. +5%%")
     p.add_argument("--offline", action="store_true", help="Force local offline TTS fallback")
+    p.add_argument("--require-voice", action="store_true", help="Fail loudly instead of generating silent fallback audio")
     p.add_argument("--out-wav", required=True, help="Output 48kHz stereo WAV path")
     p.add_argument("--out-json", default=None, help="Output aligned captions JSON path")
     p.add_argument("--out-srt", default=None, help="Output SRT subtitle path")
@@ -227,8 +234,9 @@ def main():
         voice=args.voice,
         rate=args.rate,
         force_offline=args.offline,
+        require_voice=args.require_voice,
     )
-    print(json.dumps({"ok": True, "engine": res["engine"], "duration": res["duration"], "cues": len(res["cues"])}))
+    print(json.dumps({"ok": True, "engine": res["engine"], "voice": res["voice"], "duration": res["duration"], "cues": len(res["cues"]), "words": len(res["words"])}))
 
 
 if __name__ == "__main__":

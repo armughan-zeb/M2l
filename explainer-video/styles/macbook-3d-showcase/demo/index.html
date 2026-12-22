@@ -244,8 +244,8 @@
     const act=Math.min(3,Math.floor(t/5)), u=(t-5*act)/5;
     if (act===1) return;
     const final=act===3;
-    const text=act===0 ? REPO.name : final ? REPO.installCmd : REPO.stars.toLocaleString('en-US')+' stars';
-    const subtext=act===0 ? REPO.tagline : final ? '' : REPO.fullName;
+    const text=act===0 ? (REPO.headline || REPO.name) : final ? (REPO.ctaText || REPO.installCmd) : (REPO.statLabel || (REPO.stars.toLocaleString('en-US')+' stars'));
+    const subtext=act===0 ? REPO.tagline : final ? (REPO.ctaSub || '') : REPO.fullName;
     const wideTitle = final ? 0.90 : 0.40;
     const maxWidth = p ? st.safe.w-24 : st.safe.w*wideTitle;
     // Fit before drawing so the subline follows the actual cap height of a long repo name.

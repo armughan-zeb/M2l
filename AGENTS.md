@@ -25,8 +25,13 @@ Every Muse worker (`muse-agent.js`) and operator working in this repository MUST
 - Never claim an `explainer-video` or `adaptive-explainer` row if the local worker lacks the required runtime files/dependencies — leave it in the pool for a capable, updated worker.
 - Every finished master MUST carry its matching provenance sidecar (`video.<engine>-manifest.json`), checked by `lib/masterManifestGuard.js` before upload. Reject mismatched/mixed-engine deliveries.
 
-## 4. Explainer Video Speed & Reliability Rules
-- Render native demo duration once at **`24 fps`** (e.g., `20s × 24fps = 480 frames` for `macbook-3d-showcase`), then smoothly time-stretch to the target Short/Long duration via FFmpeg `setpts` + `fps=24` so CPU WebGL workers stay fast with **zero frozen frames**.
+## 4. Explainer Video: Mandatory Real Voiceover, Script, Captions & Speed Rules
+- **ZERO SILENT DEMO SLOP**: Never render a bare catalog demo (`doorlessai/explainer-video`, `npx explainer-video`, `30,000 stars`) without real narration and voiceover.
+- Every `explainer-video` job MUST pass the generated `script.txt` (`>= 15` words), channel neural voice (`--voice`), `--require-voice`, personalized `--payload-file`, and `--burn-captions` to `build-film.mjs`.
+- `tts_align.py --require-voice` MUST fail loudly if `edge-tts` fails (never silently emit `anullsrc` blank audio).
+- Match output duration directly to real measured voiceover duration (`voiceDuration + 0.6s`).
+- `lib/masterManifestGuard.js` rejects any `explainer-video` delivery missing `has_voice: true`, 64-hex `voice_sha256`, `narration_seconds > 0`, `narration_words >= 15`, or marked `demo_slop: true`.
+- Render native demo duration once at **`24 fps`** (e.g., `20s × 24fps = 480 frames` for `macbook-3d-showcase`), then smoothly time-stretch to the target narration duration via FFmpeg `setpts` + `fps=24` so CPU WebGL workers stay fast with **zero frozen frames**.
 - Always discover Chromium across `CHROME_PATH`, `REMOTION_BROWSER_EXECUTABLE`, `MUSE_REMOTION_CHROME`, `/opt/chrome-headless-shell-linux64/chrome-headless-shell`, `/home/hatch/chrome-headless-shell-linux64/chrome-headless-shell`, `<m2lRoot>/node_modules/.remotion/...`, `PATH`, and Playwright cache; auto-install `playwright-core` Chromium once if none exists.
 - Always stream live stage & frame progress (`EXPL_STAGE`, `EXPL_PROGRESS`) so inactivity watchdogs never false-kill active renders.
 - Use `60s` `goto` / `window.READY` timeouts for CPU WebGL scenes.

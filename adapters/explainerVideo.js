@@ -203,18 +203,76 @@ async function runNodeWithBrowserRetry(script, args, opts = {}) {
   }
 }
 
+function buildStoryPayload(job = {}, scriptText = '') {
+  const title = String(job.title || '').trim();
+  const channelName = String(job.channel?.name || job.drive?.channelName || 'Vidnets Studio').trim();
+  const sentences = String(scriptText || '')
+    .split(/(?<=[.!?])\s+/)
+    .map(s => s.trim())
+    .filter(s => s.length > 8);
+  const words = title.split(/\s+/).filter(Boolean);
+  const mid = Math.max(1, Math.min(3, Math.ceil(words.length / 2)));
+  const headline = words.slice(0, mid).join(' ') || channelName;
+  const tagline = words.slice(mid).join(' ') || sentences[0] || title;
+  const statLabel = (sentences[1] || sentences[0] || title).slice(0, 38).replace(/[.!?,;:\s]+$/, '');
+  const ctaText = (sentences[sentences.length - 1] || channelName).slice(0, 42).replace(/[.!?,;:\s]+$/, '');
+  const four = [
+    sentences[0] || title,
+    sentences[1] || sentences[0] || title,
+    sentences[2] || sentences[1] || sentences[0] || title,
+    sentences[3] || sentences[sentences.length - 1] || channelName,
+  ];
+  return {
+    owner: channelName,
+    name: headline,
+    fullName: channelName,
+    headline,
+    tagline,
+    statLabel,
+    ctaText,
+    ctaSub: channelName,
+    installCmd: ctaText,
+    language: 'Explainer',
+    license: 'Original',
+    stars: 0,
+    pills: [channelName, '24fps Studio', job.videoMode === 'shorts' ? '9:16 Short' : '16:9 Long'],
+    captions: four,
+  };
+}
+
 async function render(job, scriptText, workDir, options = {}) {
   const style = resolveVideoStyle(job);
   const mode = resolveVideoMode(job, style);
   const styleId = style.explainerStyleId || null;
   const duration = resolveExplainerDuration(job);
   const fps = 24; // Standard M2L frame rate across all engines/videos
+  const cleanScript = String(scriptText || '').trim();
+  const scriptWords = cleanScript ? cleanScript.split(/\s+/).filter(Boolean).length : 0;
+  const hasAuthoredScene = Boolean(
+    (job.explainerOptions?.sceneHtml && fs.existsSync(path.resolve(String(job.explainerOptions.sceneHtml))))
+    || (workDir && fs.existsSync(path.join(workDir, 'explainer-scene', 'index.html')))
+    || (workDir && fs.existsSync(path.join(workDir, 'explainer', 'index.html')))
+  );
+  if (!hasAuthoredScene && scriptWords < 15) {
+    throw new Error(`Explainer job refused: narration script is empty/too short (${scriptWords} words). Refusing to render silent demo slop.`);
+  }
   if (!hasRuntimeFiles()) {
     throw new Error('Explainer runtime files are missing under explainer-video/.');
   }
   await ensureDependencies({ signal: options.signal });
   fs.mkdirSync(workDir, { recursive: true });
   const target = resolveSceneTarget(job, workDir, styleId);
+  const scriptFile = path.join(workDir, 'script.txt');
+  if (cleanScript) fs.writeFileSync(scriptFile, cleanScript + '\n', 'utf8');
+  const payloadFile = path.join(workDir, 'explainer-payload.json');
+  const storyPayload = buildStoryPayload(job, cleanScript);
+  writeJsonAtomic(payloadFile, storyPayload);
+  const voice = String(
+    job.voice
+    || job.explainerOptions?.voice
+    || job.channel?.videoOptions?.voice
+    || 'en-US-ChristopherNeural'
+  ).trim();
   // Quality gate: 8 reference frames for the chosen style (cached after first run).
   let referenceFrames = null;
   if (styleId) {
@@ -226,14 +284,25 @@ async function render(job, scriptText, workDir, options = {}) {
   }
   const videoPath = path.join(workDir, 'video.mp4');
   const posterPath = path.join(workDir, 'thumbnail.webp');
-  options.onProgress?.(45, `Rendering explainer style ${styleId || 'custom'} (${mode.aspect})`);
-  const out = await runNodeWithBrowserRetry(path.join(ENGINE_ROOT, 'core', 'build-film.mjs'), [
+  options.onProgress?.(40, `Rendering narrated explainer ${styleId || 'custom'} (${mode.aspect}, 24fps, ${voice})`);
+  const buildArgs = [
     target, '--aspect', mode.aspect, '--fps', String(fps),
     '--duration', String(duration), '--out', videoPath, '--poster', posterPath,
-  ], { cwd: ENGINE_ROOT, onProgress: options.onProgress, signal: options.signal });
+    '--payload-file', payloadFile,
+    '--voice', voice,
+    '--burn-captions',
+  ];
+  if (cleanScript) {
+    buildArgs.push('--narration-file', scriptFile, '--require-voice');
+  }
+  const out = await runNodeWithBrowserRetry(path.join(ENGINE_ROOT, 'core', 'build-film.mjs'), buildArgs,
+    { cwd: ENGINE_ROOT, onProgress: options.onProgress, signal: options.signal });
   const result = JSON.parse(out.trim().split('\n').pop());
   if (!fs.existsSync(videoPath) || fs.statSync(videoPath).size === 0) {
     throw new Error('Explainer render reported success but video.mp4 is missing/empty.');
+  }
+  if (!hasAuthoredScene && (!result.hasVoice || result.demoSlop || !result.voiceSha256)) {
+    throw new Error('Explainer render failed anti-slop guard: missing real voiceover or fell back to un-personalized demo.');
   }
   const manifestPath = path.join(workDir, 'video.explainer-video-manifest.json');
   writeJsonAtomic(manifestPath, {
@@ -241,26 +310,38 @@ async function render(job, scriptText, workDir, options = {}) {
     style: 'explainer-video',
     style_id: styleId,
     job_id: job.jobId || '',
+    title: job.title || '',
     mode: mode.mode,
     aspect: mode.aspect,
     width: mode.width,
     height: mode.height,
     fps,
     duration_seconds: Number(result.duration) || duration,
+    has_voice: Boolean(result.hasVoice),
+    tts_engine: result.ttsEngine || null,
+    voice: result.voice || voice,
+    voice_sha256: result.voiceSha256 || null,
+    narration_seconds: Number(result.narrationSeconds) || 0,
+    narration_words: Number(result.narrationWords) || scriptWords,
+    captions_burned: Boolean(result.captionsBurned),
+    captions_srt: result.captionsSrt || null,
+    demo_slop: Boolean(result.demoSlop),
     reference_contact_sheet: referenceFrames?.contact || null,
     created_at: new Date().toISOString(),
   });
-  options.onProgress?.(100, `Explainer render finished (${styleId || 'custom'})`);
+  options.onProgress?.(100, `Explainer render finished (${styleId || 'custom'}, VO=${result.narrationSeconds}s)`);
   return {
     videoPath,
     thumbnailPath: fs.existsSync(posterPath) ? posterPath : '',
     meta: {
-      engine: 'explainer-video', styleId, duration: result.duration, aspect: mode.aspect,
+      engine: 'explainer-video', styleId, duration: result.duration, fps, aspect: mode.aspect,
       mode: mode.mode, width: mode.width, height: mode.height,
+      hasVoice: Boolean(result.hasVoice), voice: result.voice || voice,
+      narrationSeconds: Number(result.narrationSeconds) || 0,
       referenceContactSheet: referenceFrames?.contact || null,
       manifestPath,
     },
   };
 }
 
-module.exports = { render, available, hasRuntimeFiles, hasDependencies, ensureDependencies, resolveExplainerDuration, resolveSceneTarget, ENGINE_ROOT };
+module.exports = { render, buildStoryPayload, available, hasRuntimeFiles, hasDependencies, ensureDependencies, resolveExplainerDuration, resolveSceneTarget, ENGINE_ROOT };

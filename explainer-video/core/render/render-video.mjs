@@ -28,6 +28,7 @@ export async function renderExplainer({
   posterTime = null,
   posterWidth = 960,
   audioPath = null,
+  captionsSrt = null,
   browserInstance = null,
 } = {}) {
   const resolved = resolveTargetUrl(target, "", REPO_ROOT);
@@ -189,24 +190,28 @@ export async function renderExplainer({
         })();
       });
 
-      if (audioPath && fs.existsSync(audioPath)) {
-        execFileSync("ffmpeg", [
-          "-y",
-          "-i",
-          tmpSilent,
-          "-i",
-          path.resolve(audioPath),
-          "-c:v",
-          "copy",
-          "-c:a",
-          "aac",
-          "-b:a",
-          "192k",
-          "-shortest",
-          "-movflags",
-          "+faststart",
-          absOut,
-        ], { stdio: "ignore" });
+      if ((audioPath && fs.existsSync(audioPath)) || (captionsSrt && fs.existsSync(captionsSrt))) {
+        const muxArgs = ["-y", "-i", tmpSilent];
+        const hasAudio = audioPath && fs.existsSync(audioPath);
+        const hasSubs = captionsSrt && fs.existsSync(captionsSrt);
+        if (hasAudio) muxArgs.push("-i", path.resolve(audioPath));
+        let tempAssPath = null;
+        if (hasSubs) {
+          tempAssPath = path.join(os.tmpdir(), `explainer-cap-${Date.now()}-${Math.random().toString(36).slice(2)}.ass`);
+          srtToStyledAss(captionsSrt, tempAssPath, normAspect);
+          muxArgs.push("-vf", `ass='${escapeFfmpegPath(tempAssPath)}'`, "-c:v", "libx264", "-preset", "fast", "-crf", "20", "-pix_fmt", "yuv420p", "-r", String(fps));
+        } else {
+          muxArgs.push("-c:v", "copy");
+        }
+        if (hasAudio) {
+          muxArgs.push("-c:a", "aac", "-b:a", "192k", "-shortest");
+        }
+        muxArgs.push("-movflags", "+faststart", absOut);
+        try {
+          execFileSync("ffmpeg", muxArgs, { stdio: "pipe" });
+        } finally {
+          if (tempAssPath && fs.existsSync(tempAssPath)) fs.unlinkSync(tempAssPath);
+        }
         fs.unlinkSync(tmpSilent);
       }
     }
@@ -217,6 +222,55 @@ export async function renderExplainer({
     if (ownBrowser) await browser.close();
     await srv.close();
   }
+}
+
+function srtToStyledAss(srtPath, assPath, normAspect) {
+  const isPortrait = normAspect === "9:16";
+  const playW = isPortrait ? 1080 : 1920;
+  const playH = isPortrait ? 1920 : 1080;
+  const fontSize = isPortrait ? 46 : 42;
+  const marginV = isPortrait ? 175 : 70;
+  const marginLR = isPortrait ? 72 : 120;
+  const toAssTime = (t) => {
+    const m = String(t || "").trim().match(/^(\d+):(\d+):(\d+)[,.](\d+)$/);
+    if (!m) return "0:00:00.00";
+    const h = Number(m[1]);
+    const cs = Math.round(Number(m[4].padEnd(3, "0").slice(0, 3)) / 10);
+    return `${h}:${m[2]}:${m[3]}.${String(Math.min(99, cs)).padStart(2, "0")}`;
+  };
+  const blocks = fs.readFileSync(srtPath, "utf8").split(/\r?\n\r?\n+/);
+  const events = [];
+  for (const block of blocks) {
+    const lines = block.trim().split(/\r?\n/).filter(Boolean);
+    if (lines.length < 2) continue;
+    const timingLine = lines.find((l) => l.includes("-->"));
+    if (!timingLine) continue;
+    const [startRaw, endRaw] = timingLine.split("-->").map((s) => s.trim());
+    const textIdx = lines.indexOf(timingLine) + 1;
+    const txt = lines.slice(textIdx).join("\\N").replace(/[{}]/g, "");
+    if (!txt) continue;
+    events.push(`Dialogue: 0,${toAssTime(startRaw)},${toAssTime(endRaw)},Default,,0,0,0,,${txt}`);
+  }
+  const ass = `[Script Info]
+ScriptType: v4.00+
+PlayResX: ${playW}
+PlayResY: ${playH}
+WrapStyle: 0
+ScaledBorderAndShadow: yes
+
+[V4+ Styles]
+Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding
+Style: Default,Arial,${fontSize},&H00FFFFFF,&H00FFFFFF,&H0018181B,&H80000000,1,0,0,0,100,100,0,0,1,3,0,2,${marginLR},${marginLR},${marginV},1
+
+[Events]
+Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
+${events.join("\n")}
+`;
+  fs.writeFileSync(assPath, ass, "utf8");
+}
+
+function escapeFfmpegPath(filePath) {
+  return path.resolve(filePath).replace(/\\/g, "/").replace(/:/g, "\\:").replace(/'/g, "\\'");
 }
 
 function clampTime(v, lo, hi) {
