@@ -942,11 +942,17 @@ async function startCommand(args) {
     // would only have to skip.
     const quotaParkMs = Math.max(1000, Number(process.env.MUSE_DRIVE_QUOTA_PARK_MS) || autocontinue.QUOTA_PARK_MS_DEFAULT);
     const excludeTaskIds = [...autocontinue.readQuotaParks(config.WORK_ROOT, { parkMs: quotaParkMs }).keys()].filter(Boolean);
+    const useSharedQueue = !onlyPreferred && !preferTaskIds.length && !preferTitles.length && Boolean(creds.sharedQueueSheetId);
     const nextCand = await driveQueue.selectNextRootChannelCandidate(drive, rootId, {
-      retryUncompleted: true, queuedOnly: true, workerName: saved.agentName || 'Muse Worker',
+      // Strict Queue-Sheet-Only policy: workers ONLY process explicitly QUEUED
+      // rows from the Shared Queue Sheet — never PLANNED, never UNCOMPLETED
+      // retries on their own, and never full-catalog/root scanning when a
+      // Shared Queue Sheet is configured.
+      retryUncompleted: false, queuedOnly: true,
+      strictSharedQueue: useSharedQueue,
+      workerName: saved.agentName || 'Muse Worker',
       preferTaskIds, preferTitles, excludeTaskIds, onlyPreferred, signal,
-      sharedQueueSheetId: !onlyPreferred && !preferTaskIds.length && !preferTitles.length
-        ? (creds.sharedQueueSheetId || '') : '',
+      sharedQueueSheetId: useSharedQueue ? (creds.sharedQueueSheetId || '') : '',
       channelDefaults: hasCatalog ? creds.channelDefaults : [], channelFolderIds: creds.liveDriveFolderIds, scanOffset, repairSheet: 'receipts',
       catalogUpdatedAt: creds.catalogUpdatedAt || '', lastKnownGoodAt: creds.lastKnownGoodAt || '',
       onChannelScanned: (report) => { channelReports.push(report); }
@@ -1065,10 +1071,10 @@ async function startCommand(args) {
         durationMinutes: Number(args.duration) || 0,
         voice: String(args.voice || '').trim(),
         channelDefaults: Array.isArray(creds?.channelDefaults) ? creds.channelDefaults : [],
-        retryUncompleted: true,
+        retryUncompleted: false,
         preferTaskIds: candidateTaskIds,
         preferTitles,
-        onlyPreferred,
+        onlyPreferred: onlyPreferred || candidateTaskIds.length > 0,
         onlyExistingMaster,
         workerName: saved.agentName || 'Muse Worker',
         onProgress: (job, detail) => {

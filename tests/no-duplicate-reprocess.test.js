@@ -65,3 +65,35 @@ test('claimNextSheetRow never re-claims a row with videoLink or duplicate title 
   assert.equal(res.claimed, false);
   assert.equal(res.row, null);
 });
+
+test('strict Queue-Sheet-Only mode ignores PLANNED, SCHEDULED, and UNCOMPLETED rows and never falls back to catalog scan', async () => {
+  const driveQueue = require('../lib/driveQueue');
+  const rows = [
+    { rowNumber: 2, taskId: 'P001', title: 'Planned Only Topic', status: 'PLANNED', category: 'PENDING', attempts: '0' },
+    { rowNumber: 3, taskId: 'P002', title: 'Scheduled Only Topic', status: 'SCHEDULED', category: 'PENDING', attempts: '0' },
+    { rowNumber: 4, taskId: 'U001', title: 'Failed Earlier Topic', status: 'UNCOMPLETED', category: 'UNCOMPLETED', attempts: '1' },
+    { rowNumber: 5, taskId: 'Q001', title: 'Explicitly Queued Topic', status: 'QUEUED', category: 'PENDING', attempts: '0' },
+  ];
+  const classified = rows.map(row => ({ row, classification: driveClient.classifySheetRow(row, new Map()) }));
+  const picks = driveClient.orderedSheetCandidates(classified, { queuedOnly: true, retryUncompleted: false });
+  assert.deepEqual(picks.map(p => p.row.taskId), ['Q001']);
+
+  let catalogReadCalled = false;
+  const mockDrive = {
+    async readSpreadsheetValues({ spreadsheetId }) {
+      if (spreadsheetId === 'shared_q') throw new Error('Shared queue temporarily unreachable');
+      catalogReadCalled = true;
+      return { values: [driveClient.TITLE_SHEET_HEADERS] };
+    },
+    async listFiles() { catalogReadCalled = true; return []; },
+  };
+  const cand = await driveQueue.selectNextRootChannelCandidate(mockDrive, 'root_1', {
+    sharedQueueSheetId: 'shared_q',
+    strictSharedQueue: true,
+    queuedOnly: true,
+    retryUncompleted: false,
+    channelDefaults: [{ channelName: 'Test Ch', driveFolderId: 'fld_1', titlesSheetId: 'sheet_ch_1' }],
+  });
+  assert.equal(cand, null);
+  assert.equal(catalogReadCalled, false, 'strictSharedQueue must never scan channel sheets or Drive folders');
+});

@@ -36,7 +36,10 @@ Every Muse worker (`muse-agent.js`) and operator working in this repository MUST
 - Always stream live stage & frame progress (`EXPL_STAGE`, `EXPL_PROGRESS`) so inactivity watchdogs never false-kill active renders.
 - Use `60s` `goto` / `window.READY` timeouts for CPU WebGL scenes.
 
-## 5. Shared Pool, Terminal States & Zero Duplicate Re-Processing
+## 5. Strict Queue-Sheet-Only Execution & Zero Duplicate Re-Processing
+- **Only process explicitly `QUEUED` jobs from the Shared Queue Sheet**: workers default to `queuedOnly = true`, `retryUncompleted = false`, and `strictSharedQueue = true` when a Shared Queue Sheet is configured.
+- **NEVER** pick `PLANNED`, `SCHEDULED`, blank-status, or `UNCOMPLETED` rows on your own, and **NEVER** fall back to scanning channel Sheets/root Drive when the Shared Queue Sheet is empty or temporarily unreadable.
+- Lock `runOfflineDriveQueue()` to `onlyPreferred: true` with the exact `Task ID` selected from the Shared Queue Sheet so a worker can never drift onto a neighbor row.
 - **Terminal means terminal**: `COMPLETED`, `READY_TO_UPLOAD`, `COMPLETE`, `PUBLISHED`, `DONE`, `ARCHIVED`, or ANY row carrying `videoLink`, `completedAt`, or `youtubeUrl` MUST NEVER be auto-demoted to `UNCOMPLETED` or re-claimed by an idle worker — even if the MP4 is missing from a Drive listing.
 - **Fail closed on incomplete Drive listings**: a failed `Videos/`/`Longs/`/`Shorts/` listing MUST NEVER mark rows missing or clear `videoLink`.
 - **Duplicate-title & taskId fence**: `orderedSheetCandidates()` and `claimNextSheetRow()` block any candidate whose `taskId` or normalized title already appears on a `PUBLISHED`, `COMPLETED`, `ARCHIVED`, or `IN_PROGRESS` row.
