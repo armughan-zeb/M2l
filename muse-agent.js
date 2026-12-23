@@ -1018,7 +1018,7 @@ async function startCommand(args) {
     }
     if (!driveCandidate && !driveScan) {
       if (!once && Date.now() < nextIdleScanAt) return false;
-      startDriveScan({ onlyPreferred });
+      startDriveScan({ preferTaskIds, preferTitles, onlyPreferred });
     }
     if ((awaitScan || once) && driveScan) await driveScan;
     else if (driveScan) {
@@ -1054,9 +1054,9 @@ async function startCommand(args) {
     }
     try {
       log.info(`${reasonLabel}: picking next Drive Cloud Queue job from "${nextCand.channelName}"${nextCand.videoMode === 'shorts' ? ' [Shorts]' : ''}`);
-      const candidateTaskIds = preferTaskIds.length
-        ? preferTaskIds
-        : (nextCand.pickedEntry?.row?.taskId ? [nextCand.pickedEntry.row.taskId] : []);
+      const candidateTaskIds = nextCand.pickedEntry?.row?.taskId
+        ? [nextCand.pickedEntry.row.taskId]
+        : preferTaskIds;
       const res = await driveQueue.runOfflineDriveQueue({
         drive,
         rootFolderId: rootId,
@@ -1708,7 +1708,7 @@ async function startCommand(args) {
       if (stuckWork.total > 0) {
         lastStuckDivertAt = Date.now();
         log.info(`[Autocontinue] ${stuckWork.total} stuck job(s) before any new claim: ${stuckWork.items.map(i => `${i.kind} ${i.taskId || i.jobId} "${i.title || ''}"`).join('; ')}`);
-        const ranDrive = await tryDriveCloudQueuePass('Autocontinue stuck work', { preferTaskIds: stuckWork.taskIds, preferTitles: stuckWork.titles });
+        const ranDrive = await tryDriveCloudQueuePass('Autocontinue stuck work', { preferTaskIds: stuckWork.taskIds, preferTitles: stuckWork.titles, onlyPreferred: true });
         if (ranDrive) {
           if (once) break;
           continue;

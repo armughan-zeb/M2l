@@ -295,8 +295,8 @@ test('catalog-absent shared queue: validated pointers build scans, bogus pointer
   const drive = createFakeDrive();
   drive.sheets.set(SHARED, [
     ['Task ID', 'Channel ID', 'Channel', 'Mode', 'Channel Sheet ID', 'Title', 'Production Engine', 'Queue Item', 'Folder ID'],
-    // Points at the real channel (for a different task — whole sheet is scanned).
-    ['VE999', 'chan-1', 'Chan One', 'long', SHEET, 'Other', 'vidzeo', '', FOLDER],
+    // Points at the real channel and task — unlisted tasks on the sheet are NOT picked.
+    ['VE100', 'chan-1', 'Chan One', 'long', SHEET, 'Real Queued', 'vidzeo', '', FOLDER],
     // Bogus: sheet parent is not the claimed folder.
     ['VE998', 'chan-x', 'Bogus', 'long', SHEET, 'Bogus', 'vidzeo', '', 'channel_folder_9'],
     // Bogus: malformed pointers.
