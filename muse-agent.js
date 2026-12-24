@@ -163,7 +163,30 @@ function buildHeartbeatLogs({ ringLines = [], outboxEvents = [], limit = 50 } = 
   return { lines, deliveredEventIds };
 }
 
-function heartbeatInfo(currentJobId = '', current = null, queueSnapshot = null, { logs = null, activePayload = null, gitBranch = '', gitCommit = '' } = {}) {
+// Poll-state snapshot for the heartbeat (Dec 24, 2026 — heartbeat
+// without poll): the heartbeat runs on its own 20s timer while job
+// polling is single-threaded behind Drive scans, inbox-probe pauses
+// and CMS-failure backoff, so a worker can heartbeat through brief
+// CMS up-windows for minutes without one /jobs/next attempt landing.
+// Without poll state the CMS cannot tell paused/blocked/CMS-down from
+// a dead poller and flags every worker. Pure: unit-tested. Timestamps
+// accept epoch ms (daemon closure vars) or ISO strings; 0/invalid
+// means "never" and reports null, never a fabricated startup time.
+function buildPollState({ claimsPaused = false, lastPollAttemptAt = 0, lastPollSuccessAt = 0, pollFailures = 0, active = null } = {}) {
+  const iso = (value) => {
+    const ms = typeof value === 'number' ? value : Date.parse(String(value || ''));
+    return Number.isFinite(ms) && ms > 0 ? new Date(ms).toISOString() : null;
+  };
+  return {
+    claimsPaused: claimsPaused === true,
+    lastPollAttemptAt: iso(lastPollAttemptAt),
+    lastPollSuccessAt: iso(lastPollSuccessAt),
+    pollFailures: Math.max(0, Math.floor(Number(pollFailures) || 0)),
+    active: active === true ? true : active === false ? false : null
+  };
+}
+
+function heartbeatInfo(currentJobId = '', current = null, queueSnapshot = null, { logs = null, activePayload = null, gitBranch = '', gitCommit = '', pollState = null } = {}) {
   // The heartbeat is the second live channel to the CMS (every 20s):
   // besides status/currentJobId it now carries the job's current stage,
   // percent and detail, so the CMS can show live progress even if a
@@ -179,6 +202,11 @@ function heartbeatInfo(currentJobId = '', current = null, queueSnapshot = null, 
   };
   if (gitBranch) info.gitBranch = String(gitBranch);
   if (gitCommit) info.gitCommit = String(gitCommit);
+  if (pollState && typeof pollState === 'object') {
+    // Lets the CMS distinguish claims-paused / poll-blocked / CMS-down
+    // from a dead poller before flagging heartbeat-without-poll.
+    info.pollState = buildPollState(pollState);
+  }
   if (currentJobId && current && typeof current.stage === 'string') {
     info.currentStage = current.stage;
     info.currentProgress = current.progress;
@@ -833,8 +861,12 @@ async function startCommand(args) {
   let drivePassTimer = null;
   let cmsWasOffline = false;
   let pollRetryWake = null;
-  let lastPollAttemptAt = Date.now();
-  let lastPollSuccessAt = Date.now();
+  // 0 = never attempted/succeeded yet. The heartbeat reports these
+  // verbatim (null in pollState); daemonStartedAt carries the watchdog
+  // startup grace the old Date.now() initialisation faked.
+  let lastPollAttemptAt = 0;
+  let lastPollSuccessAt = 0;
+  const daemonStartedAt = Date.now();
   let watchdogWakeAt = 0;
   let watchdogWakePollAt = 0;
   let pendingResumeClaimsReqId = '';
@@ -1102,7 +1134,12 @@ async function startCommand(args) {
     } finally {
       current = null;
       drivePassRunning = false;
-      lastPollAttemptAt = Date.now();
+      // Deliberately NOT stamping lastPollAttemptAt here (Dec 24, 2026):
+      // a Drive pass is not a CMS poll, and faking the timestamp hid
+      // exactly the poll starvation the CMS flagged and would make
+      // heartbeat pollState lie. The watchdog's idle signals (current /
+      // drivePassRunning / claimsPaused / recent progress) already
+      // protect a long pass from a stall restart.
     }
   };
 
@@ -1232,7 +1269,14 @@ async function startCommand(args) {
           logs: includeHbLogs ? hbLogs.lines : null,
           activePayload: driveJob || (active?.jobId === jobId ? active.payload : null),
           gitBranch: gitMeta.branch,
-          gitCommit: gitMeta.commit
+          gitCommit: gitMeta.commit,
+          pollState: {
+            claimsPaused,
+            lastPollAttemptAt,
+            lastPollSuccessAt,
+            pollFailures,
+            active: lastActiveState
+          }
         }),
         { isStopping: () => stopping, signal: abort.signal }
       );
@@ -1424,7 +1468,7 @@ async function startCommand(args) {
       claimsPaused,
       workRoot: config.WORK_ROOT,
     });
-    const pollAgeMs = Date.now() - Math.max(lastPollAttemptAt, lastPollSuccessAt);
+    const pollAgeMs = Date.now() - Math.max(lastPollAttemptAt, lastPollSuccessAt, daemonStartedAt);
     if (cmsWasOffline || (isIdle && pollAgeMs > 30_000)) {
       const probe = typeof client.probeHealth === 'function'
         ? await client.probeHealth().catch(() => ({ ok: false }))
@@ -1733,14 +1777,32 @@ async function startCommand(args) {
       cmsWasOffline = true;
       // First failed poll already means CMS unreachable (cmsWasOffline
       // just set): claim from the sheet now, not after a second failure.
+      // Never awaitScan here (Dec 24, 2026 — heartbeat without poll):
+      // awaiting a full Drive scan (up to ~180s on a flapping network)
+      // inside the single-threaded poll loop starved /jobs/next while
+      // the independent heartbeat timer landed in brief CMS up-windows,
+      // so every worker looked alive-but-not-polling. Use the cached
+      // candidate if one is ready; otherwise the background scan keeps
+      // running and the next poll cycle (woken by the Drive-pass timer
+      // or a heartbeat reconnect) claims from it. Offline claiming is
+      // preserved, just never at the cost of the poll loop.
       if (pollFailures >= 1 && cmsWasOffline && args['no-drive-fallback'] !== true && process.env.MUSE_AUTO_DRIVE_QUEUE !== '0') {
-        const ranDrive = await tryDriveCloudQueuePass('CMS offline (Cloud Drive continuation)', { awaitScan: true });
+        const ranDrive = await tryDriveCloudQueuePass('CMS offline (Cloud Drive continuation)');
         if (ranDrive) {
           if (once) break;
           continue;
         }
       }
-      const delay = retryDelayMs(pollFailures - 1, { baseMs: pollMs, maxMs: retryOptions.maxMs });
+      // One-after-another claiming (Dec 24, 2026): while a Drive scan
+      // is still running or a candidate is cached, cap the CMS-retry
+      // sleep at 5s — the scan may land a QUEUED candidate seconds
+      // into a 60s backoff, and the worker must claim it on the next
+      // cycle, not sit idle until the backoff or the 60s Drive timer.
+      const driveClaimPending = Boolean(driveScan || driveCandidate);
+      const delay = Math.min(
+        retryDelayMs(pollFailures - 1, { baseMs: pollMs, maxMs: retryOptions.maxMs }),
+        driveClaimPending ? 5000 : Number.POSITIVE_INFINITY
+      );
       log.warn(`Muse job poll failed (attempt ${pollFailures}, ${error.message}); retrying in ${Math.round(delay / 1000)}s`);
       if (cmsWasOffline) {
         pollRetryWake = new AbortController();
@@ -2073,4 +2135,4 @@ if (require.main === module) {
   });
 }
 
-module.exports = { startCommand, restartUpdatedDaemon, capabilities, applyEarlyWorkerDir, performHeartbeat, buildHeartbeatLogs };
+module.exports = { startCommand, restartUpdatedDaemon, capabilities, applyEarlyWorkerDir, performHeartbeat, buildHeartbeatLogs, heartbeatInfo, buildPollState };
