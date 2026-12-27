@@ -67,7 +67,7 @@ if ! command -v python3 >/dev/null 2>&1 && command -v apt-get >/dev/null 2>&1; t
 fi
 
 if command -v python3 >/dev/null 2>&1; then
-    python3 -m pip install --no-cache-dir --break-system-packages yt-dlp edge-tts curl_cffi 2>/dev/null || true
+    python3 -m pip install --no-cache-dir --break-system-packages -U "yt-dlp[default]" edge-tts curl_cffi 2>/dev/null || true
 fi
 
 DIR="$( cd "$( dirname "${BASH_SOURCE[0]}" )" >/dev/null 2>&1 && pwd )"

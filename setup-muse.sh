@@ -254,7 +254,7 @@ step_venv() {
   fi
 
   log "Installing yt-dlp into the repo venv..."
-  if ! "$VENV_PY" -m pip install --quiet yt-dlp; then
+  if ! "$VENV_PY" -m pip install --quiet -U "yt-dlp[default]"; then
     log "ERROR: pip failed to install yt-dlp into $VENV_DIR."
     log "  Check network/proxy access, then re-run. System python3 has no yt-dlp and cannot substitute."
     exit 1
