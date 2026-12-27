@@ -25,6 +25,7 @@ const hybridRender = require('../lib/hybridRender');
 const remotionStream = require('../lib/remotionStream');
 const { cleanGeneratedCode, runProcess, adaptiveRemotionConcurrency, inferWithMuse, createFrameProgressReporter, readStageCheckpoint, writeStageCheckpoint } = require('../lib/museBridgeInfer');
 const memoryJanitor = require('../lib/memoryJanitor');
+const directorEdit = require('../lib/directorEdit');
 const {
   SCENE_LAYOUTS,
   SAFE_ZONES,
@@ -4470,6 +4471,96 @@ async function render(job, scriptText, workDir, options = {}) {
   writeStageCheckpoint(checkpointPath, inputDigest, { shotsPlan: { count: plan.shots.length, topicTag: plan.topicTag || '' } });
 
   const normalizedShots = normalizeShots(plan.shots, totalFrames, { title: job.title || 'Documentary', topicTag: plan.topicTag || '', channel: job.channel || {} });
+
+  // Director edit (Dec 27, balanced): ONE blueprint call after shots
+  // planning, before media, so hero scenes drive their media query.
+  // Checkpointed by input digest; any failure = no heroes, disclosed,
+  // production continues on the fixed-layout engine. Kill-switch
+  // MUSE_DOCUMENTARY_DIRECTOR=0.
+  const directorState = {
+    enabled: directorEdit.directorEnabled(),
+    budget: 0,
+    heroes: [],
+    dropped: [],
+    blueprintMs: 0,
+    codegenMs: 0,
+    validationMs: 0,
+    error: '',
+  };
+  if (directorState.enabled) {
+    const blueprintPath = path.join(projectDir, 'director-blueprint.json');
+    directorState.budget = directorEdit.heroBudget(voiceDurationSec, normalizedShots.length);
+    let savedBlueprint = null;
+    try {
+      const parsed = JSON.parse(fs.readFileSync(blueprintPath, 'utf8'));
+      if (parsed?.digest === inputDigest && Array.isArray(parsed.heroes)) savedBlueprint = parsed;
+    } catch { /* ignore */ }
+    if (savedBlueprint) {
+      directorState.heroes = savedBlueprint.heroes;
+      directorState.dropped = savedBlueprint.dropped || [];
+      log.info(`[documentary] Job ${job.jobId}: reusing director blueprint checkpoint (${directorState.heroes.length} hero scene(s))`);
+    } else {
+      const blueprintStart = Date.now();
+      try {
+        onProgress(22, '[documentary] Director blueprint: planning bespoke hero scenes via Muse', true);
+        const channelName = job.channel?.name || plan.topicTag || '';
+        const historyDir = process.env.MUSE_DIRECTOR_HISTORY_DIR
+          || path.join(os.homedir(), 'workspace', 'vidnets-runtime', 'director-history');
+        const historyPath = directorEdit.directorHistoryPath(channelName, historyDir);
+        const recentIdeas = directorEdit.readDirectorHistory(historyPath);
+        const candidateIndices = directorEdit.selectHeroCandidates(normalizedShots, directorState.budget);
+        const reply = await inferWithMuse({
+          operation: 'documentary_director_blueprint',
+          kind: 'text',
+          messages: directorEdit.buildBlueprintMessages({
+            title: job.title || 'Documentary',
+            scriptText: narration,
+            shots: normalizedShots,
+            candidateIndices,
+            budget: directorState.budget,
+            recentIdeas,
+            channelName,
+          }),
+          responseFormat: directorEdit.BLUEPRINT_SCHEMA,
+          jobId: job.jobId,
+          timeoutMs: Number(process.env.MUSE_DOCUMENTARY_DIRECTOR_TIMEOUT_MS) || 4 * 60 * 1000,
+          signal,
+          workDir,
+          inferFn: options.inferFn,
+        });
+        inferRequests.push({ id: reply.id, operation: 'documentary_director_blueprint' });
+        const normalized = directorEdit.normalizeBlueprint(reply.data, {
+          candidateIndices,
+          budget: directorState.budget,
+          recentIdeas,
+        });
+        directorState.heroes = normalized.heroes;
+        directorState.dropped = normalized.dropped;
+        writeJsonAtomic(blueprintPath, {
+          digest: inputDigest,
+          budget: directorState.budget,
+          heroes: directorState.heroes,
+          dropped: directorState.dropped,
+          historyPath,
+          createdAt: new Date().toISOString(),
+        });
+        log.info(`[documentary] Job ${job.jobId}: director blueprint — ${directorState.heroes.length} hero scene(s) planned (budget ${directorState.budget}, dropped ${directorState.dropped.length})`);
+      } catch (error) {
+        directorState.error = String(error?.message || error).slice(0, 300);
+        directorState.heroes = [];
+        log.warn(`[documentary] Job ${job.jobId}: director blueprint failed (${directorState.error}); continuing with fixed-layout edit`);
+      }
+      directorState.blueprintMs = Date.now() - blueprintStart;
+    }
+    // Hero media need drives the shot query (edit intent first).
+    for (const hero of directorState.heroes) {
+      const shot = normalizedShots[hero.shotIndex];
+      if (shot && hero.mediaNeed) {
+        shot.directorOriginalQuery = shot.query;
+        shot.query = hero.mediaNeed;
+      }
+    }
+  }
   let savedMediaCheckpoint = null;
   try {
     const parsedMedia = JSON.parse(fs.readFileSync(mediaCheckpointPath, 'utf8'));
@@ -4536,6 +4627,14 @@ async function render(job, scriptText, workDir, options = {}) {
     creativeDirection: plan.creativeDirection || null,
   });
   const editorialShots = planEditorialShots(resolvedShots, visualDNA);
+  // Director heroes were planned against normalizedShots indices;
+  // collapsed soundbites can shift the timeline, so remap by the
+  // shot's original index before codegen.
+  if (directorState.heroes.length) {
+    directorState.heroes = directorState.heroes
+      .map((hero) => ({ ...hero, shotIndex: editorialShots.findIndex((s) => s.index === hero.shotIndex) }))
+      .filter((hero) => hero.shotIndex >= 0);
+  }
   const finalAudioPath = soundbites.length
     ? await buildSoundbiteAudioTrack({ voicePath, voiceDurationSec, soundbites, projectDir, signal })
     : null;
@@ -4565,6 +4664,115 @@ async function render(job, scriptText, workDir, options = {}) {
       }
     } catch (error) {
       log.warn(`[documentary] Job ${job.jobId}: pre-grade failed (${error.message}); Remotion keeps the per-frame CSS filter`);
+    }
+  }
+
+  // Director hero components: parallel codegen + cheap-first
+  // validation. Validated heroes replace their shot's fixed layout;
+  // failures fall back per-shot, disclosed. Never throws.
+  let directorScenes = null;
+  if (directorState.enabled && directorState.heroes.length) {
+    try {
+      onProgress(62, `[documentary] Director edit: generating ${directorState.heroes.length} bespoke hero scene(s)`, true);
+      await ensureNodeModules(template.dir, projectDir, signal);
+      const componentsPath = path.join(projectDir, 'director-components.json');
+      let cached = null;
+      try {
+        const parsed = JSON.parse(fs.readFileSync(componentsPath, 'utf8'));
+        if (parsed?.digest === inputDigest && Array.isArray(parsed.heroes)) cached = parsed;
+      } catch { /* ignore */ }
+      const cachedByIndex = new Map((cached?.heroes || []).map((h) => [h.shotIndex, h]));
+      const toGenerate = [];
+      const heroResults = [];
+      for (const hero of directorState.heroes) {
+        const hit = cachedByIndex.get(hero.shotIndex);
+        const componentFile = path.join(projectDir, 'src', 'director', directorEdit.heroComponentFileName(hero));
+        if (hit?.status === 'validated' && hit.code && fs.existsSync(componentFile)) {
+          heroResults.push({ ...hero, status: 'validated', code: hit.code, hash: hit.hash, attempts: hit.attempts || 1, ms: 0, cached: true });
+        } else {
+          toGenerate.push(hero);
+        }
+      }
+      if (toGenerate.length) {
+        const generated = await directorEdit.generateHeroComponents({
+          heroes: toGenerate,
+          shots: editorialShots,
+          visualDNA,
+          width: renderWidth,
+          height: renderHeight,
+          fps: FPS,
+          projectDir,
+          concurrency: Math.max(1, Math.min(6, Number(process.env.MUSE_DOCUMENTARY_DIRECTOR_CONCURRENCY) || 3)),
+          timeoutMs: Number(process.env.MUSE_DOCUMENTARY_DIRECTOR_COMPONENT_TIMEOUT_MS) || 3 * 60 * 1000,
+          infer: ({ operation, messages, json, timeoutMs }) => inferWithMuse({
+            operation,
+            kind: 'text',
+            messages,
+            jobId: job.jobId,
+            timeoutMs,
+            signal,
+            workDir,
+            inferFn: options.inferFn,
+            json,
+          }),
+        });
+        directorState.codegenMs = generated.ms;
+        const validated = await directorEdit.validateHeroComponents({
+          heroes: generated.heroes,
+          shots: editorialShots,
+          visualDNA,
+          width: renderWidth,
+          height: renderHeight,
+          fps: FPS,
+          projectDir,
+          browserExec: browserExecutablePath(),
+          stillDir: path.join(projectDir, 'director-stills'),
+        });
+        directorState.validationMs = validated.ms;
+        heroResults.push(...validated.heroes);
+      }
+      heroResults.sort((a, b) => a.shotIndex - b.shotIndex);
+      directorState.heroes = heroResults;
+      writeJsonAtomic(componentsPath, {
+        digest: inputDigest,
+        heroes: heroResults.map((h) => ({
+          shotIndex: h.shotIndex,
+          intent: h.intent,
+          visualIdea: h.visualIdea,
+          status: h.status,
+          reason: h.reason || '',
+          attempts: h.attempts || 0,
+          hash: h.hash || '',
+          code: h.status === 'validated' ? h.code : '',
+        })),
+        updatedAt: new Date().toISOString(),
+      });
+      const validatedHeroes = heroResults.filter((h) => h.status === 'validated');
+      if (validatedHeroes.length) {
+        directorScenes = {};
+        for (const hero of validatedHeroes) {
+          const shot = editorialShots[hero.shotIndex];
+          if (!shot) continue;
+          shot.layout = 'director_hero';
+          shot.animated = true;
+          directorScenes[hero.shotIndex] = directorEdit.directorPropsFor(hero, shot, visualDNA, renderWidth, renderHeight);
+        }
+        // Anti-repeat: record used ideas only after validation success.
+        try {
+          const blueprint = JSON.parse(fs.readFileSync(path.join(projectDir, 'director-blueprint.json'), 'utf8'));
+          if (blueprint?.historyPath) {
+            directorEdit.appendDirectorHistory(blueprint.historyPath, validatedHeroes.map((h) => h.visualIdea));
+          }
+        } catch { /* history is best-effort */ }
+      }
+      log.info(`[documentary] Job ${job.jobId}: director edit — ${validatedHeroes.length}/${heroResults.length} hero scene(s) validated, ${heroResults.length - validatedHeroes.length} fallback (codegen ${Math.round(directorState.codegenMs / 1000)}s, validation ${Math.round(directorState.validationMs / 1000)}s)`);
+      for (const hero of heroResults.filter((h) => h.status !== 'validated')) {
+        log.warn(`[documentary] Job ${job.jobId}: director hero shot ${hero.shotIndex} fell back to fixed layout (${hero.reason || 'unknown'})`);
+      }
+    } catch (error) {
+      directorState.error = String(error?.message || error).slice(0, 300);
+      directorScenes = null;
+      log.warn(`[documentary] Job ${job.jobId}: director stage failed (${directorState.error}); continuing with fixed-layout edit`);
     }
   }
 
@@ -4613,6 +4821,7 @@ async function render(job, scriptText, workDir, options = {}) {
       templateConfig,
       job,
       preserveExplicitLayouts: true,
+      directorScenes,
     });
     fs.writeFileSync(compositionPath, compositionTsx, 'utf8');
     fs.writeFileSync(rootPath, rootTsx, 'utf8');
@@ -4718,6 +4927,23 @@ async function render(job, scriptText, workDir, options = {}) {
     aspect,
     width: renderWidth,
     height: renderHeight,
+    director: directorState.enabled ? {
+      budget: directorState.budget,
+      blueprint_ms: directorState.blueprintMs,
+      codegen_ms: directorState.codegenMs,
+      validation_ms: directorState.validationMs,
+      error: directorState.error || '',
+      dropped: directorState.dropped,
+      heroes: directorState.heroes.map((h) => ({
+        shot_index: h.shotIndex,
+        intent: h.intent,
+        visual_idea: h.visualIdea,
+        status: h.status || 'planned',
+        reason: h.reason || '',
+        attempts: h.attempts || 0,
+        hash: h.hash || '',
+      })),
+    } : null,
   });
   recordDesignSignature(visualDNA);
 
