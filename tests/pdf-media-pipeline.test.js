@@ -99,11 +99,12 @@ test('PDF pipeline: deleted media-lane exports are gone, new PDF exports exist',
     'trimDownloadedClip', 'probeClipFrames', 'isRelatedClipCandidate',
     'isRelatedImageCandidate', 'createImageRegistry', 'registerImageAsset',
     'detectFranchise', 'franchiseInSignal', 'isPdfSourcePaused',
-    'pdfIsHardBlockText',
+    'pdfIsRateLimitText', 'pdfIsCandidate403Text', 'notePdfCandidate403',
     'deriveNicheAnchors', 'hasNicheSignal', 'anchorQuery',
     'ensureVideoPlannedStillsMove',
   ];
   for (const name of present) assert.equal(typeof documentary[name], 'function', `${name} must exist`);
+  assert.equal(documentary.PDF_CANDIDATE_403_LIMIT, 3, 'source stops after 403s on 3 distinct candidates');
 });
 
 test('PDF pipeline: source forbids impersonation, ytsearch, engine walks, egress pool', () => {
@@ -122,7 +123,7 @@ test('mediaBudgets: PDF timeouts only — no egress slots, no clip share', () =>
   assert.equal(b.ytSocketTimeoutSec, 15);
   assert.ok(b.stillSearchTimeoutMs > 0);
   assert.ok(b.commonsSearchTimeoutMs > 0);
-  assert.equal(b.sourceCooldownMs, undefined, 'no cool-down: a 429/403 stops the source for the build (PDF §6), it does not pause-and-retry');
+  assert.equal(b.sourceCooldownMs, undefined, 'no cool-down: a 429 stops the source for the build (PDF §6), it does not pause-and-retry');
   assert.equal(b.egressSearchSlots, undefined);
   assert.equal(b.clipAttemptShare, undefined);
   assert.equal(b.clipShare, undefined);
@@ -165,8 +166,9 @@ test('searchCommonsVideos: 429 stops the source, 500 is a miss, success picks vi
   const fetch500 = async () => ({ ok: false, status: 500 });
   assert.deepEqual(await documentary.searchCommonsVideos('gta vi map', { fetchFn: fetch500 }), []);
 
-  // A hard 403 stops the source too (PDF §6/§10) — TC039's Commons
-  // 403s were the slow case, and the old code only stopped on 429.
+  // An API-level 403 stops the source too (PDF §6/§10) — this is
+  // the Commons API itself, not one candidate file, so the
+  // candidate-403 ladder does not apply here.
   const fetch403 = async () => ({ ok: false, status: 403 });
   await assert.rejects(
     () => documentary.searchCommonsVideos('gta vi map', { fetchFn: fetch403 }),
@@ -330,8 +332,10 @@ test('downloadClipDirect: Commons uses best<=720p full download; a 429 stops the
       fs.rmSync(dir2, { recursive: true, force: true });
     }
 
-    // 403 path (TC039): a Commons transcode 403 stops Wikimedia for
-    // the build, exactly like a 429 (PDF §6/§10).
+    // 403 path: a Commons candidate download 403 is candidate-
+    // specific, NOT a source stop (Dec 27 clip-yield fix) — the
+    // ladder marks this candidate dead and tries the next one,
+    // stopping Wikimedia only after 3 distinct candidate 403s.
     const dir3 = tmp();
     const log3 = path.join(dir3, 'argv.log');
     fs.writeFileSync(log3, '');
@@ -344,7 +348,7 @@ test('downloadClipDirect: Commons uses best<=720p full download; a 429 stops the
           'https://upload.wikimedia.org/test.webm', path.join(dir3, 's'),
           { ...fake403, timeoutMs: 30000 },
         ),
-        (err) => err.pdfSourceStopped === 'wikimedia',
+        (err) => err.pdfCandidate403 === 'wikimedia' && err.pdfSourceStopped === undefined,
       );
     } finally {
       fs.rmSync(dir3, { recursive: true, force: true });
@@ -653,16 +657,100 @@ test('resolveDocumentaryMedia: one 429 stops Commons for the build (PDF §6), Yo
   }
 });
 
-test('pdfIsHardBlockText: 429 and 403 stop a source, other errors do not', () => {
-  const stop = documentary.pdfIsHardBlockText;
-  assert.equal(stop('ERROR: HTTP Error 429: Too Many Requests'), true);
-  assert.equal(stop('ERROR: [generic] x.webm.480p.vp9: Unable to download webpage: HTTP Error 403: Forbidden'), true);
-  assert.equal(stop('HTTP 403'), true);
-  assert.equal(stop('429 Too Many Requests'), true);
-  assert.equal(stop('ERROR: Video unavailable'), false);
-  assert.equal(stop('ERROR: HTTP Error 404: Not Found'), false);
-  assert.equal(stop(''), false);
-  assert.equal(stop(null), false);
+test('block classification: 429 is a source stop, one 403 is candidate-specific', () => {
+  const rate = documentary.pdfIsRateLimitText;
+  const candidate = documentary.pdfIsCandidate403Text;
+  assert.equal(rate('ERROR: HTTP Error 429: Too Many Requests'), true);
+  assert.equal(rate('429 Too Many Requests'), true);
+  assert.equal(rate('ERROR: [generic] x.webm: Unable to download webpage: HTTP Error 403: Forbidden'), false);
+  assert.equal(candidate('ERROR: [generic] x.webm: Unable to download webpage: HTTP Error 403: Forbidden'), true);
+  assert.equal(candidate('HTTP 403'), true);
+  assert.equal(candidate('ERROR: HTTP Error 429: Too Many Requests'), false);
+  // Both codes in one output: throttling wins, never candidate.
+  assert.equal(candidate('HTTP Error 403 after HTTP Error 429'), false);
+  assert.equal(rate('ERROR: Video unavailable'), false);
+  assert.equal(candidate('ERROR: HTTP Error 404: Not Found'), false);
+  assert.equal(candidate(''), false);
+  assert.equal(candidate(null), false);
+  // Distinct counting: same candidate twice is still one; lazy ctx.
+  const ctx = {};
+  assert.equal(documentary.notePdfCandidate403(ctx, 'youtube', 'AAAAAAAAAAA'), 1);
+  assert.equal(documentary.notePdfCandidate403(ctx, 'youtube', 'AAAAAAAAAAA'), 1);
+  assert.equal(documentary.notePdfCandidate403(ctx, 'youtube', 'BBBBBBBBBBB'), 2);
+  assert.equal(documentary.notePdfCandidate403(ctx, 'wikimedia', 'https://upload.wikimedia.org/a.webm'), 1);
+});
+
+function candidate403Ctx(dir, raw, downloads, failIds) {
+  return {
+    job: { title: 'GTA VI: Inside Leonida', topicTag: 'gta-vi' },
+    topicTag: 'gta-vi',
+    usedVideoIds: new Set(), usedMediaUrls: new Set(),
+    deadMediaUrls: new Set(), deadVideoIds: new Set(),
+    pythonBin: 'python3', renderWidth: 1920, renderHeight: 1080,
+    budgets: documentary.mediaBudgets(),
+    // No pdfCandidate403s on purpose: the ladder must lazy-init it.
+    overrides: {
+      downloadClipFn: async (url) => {
+        downloads.push(url);
+        const id = documentary.normalizeYoutubeVideoId(url);
+        if (failIds.has(id)) {
+          const err = new Error('ERROR: HTTP Error 403: Forbidden');
+          err.pdfCandidate403 = 'youtube';
+          throw err;
+        }
+        return raw;
+      },
+    },
+  };
+}
+
+test('fetchYoutubeDirectClipPdf: two candidate 403s do not stop YouTube — the third candidate lands', async () => {
+  const dir = tmp();
+  try {
+    const projectDir = makeWork(dir);
+    const raw = path.join(dir, 'real-12s.mp4');
+    await makeTestVideo(raw, { duration: 12, width: 1280, height: 720 });
+    const urls = ['AAAAAAAAAAA', 'BBBBBBBBBBB', 'dQw4w9WgXcQ'].map((id) => ({
+      url: `https://www.youtube.com/watch?v=${id}`, title: 'GTA VI official trailer',
+    }));
+    const downloads = [];
+    const ctx = candidate403Ctx(dir, raw, downloads, new Set(['AAAAAAAAAAA', 'BBBBBBBBBBB']));
+    const dest = path.join(projectDir, 'public', 'footage', 'shot-1.mp4');
+    const rawStem = path.join(projectDir, 'footage-raw', 'shot-1');
+    const got = await documentary.fetchYoutubeDirectClipPdf(urls, dest, rawStem, 8, ctx);
+    assert.ok(got, 'the third candidate lands after two candidate 403s');
+    assert.equal(got.videoId, 'dQw4w9WgXcQ');
+    assert.deepEqual(downloads, urls.map((u) => u.url), 'each candidate tried once, in order, no same-URL retry');
+    assert.ok(ctx.deadVideoIds.has('AAAAAAAAAAA') && ctx.deadVideoIds.has('BBBBBBBBBBB'), '403 candidates are dead for the build');
+    assert.equal(ctx.pdfCandidate403s.get('youtube').size, 2);
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('fetchYoutubeDirectClipPdf: 403s on 3 distinct candidates stop YouTube for the build', async () => {
+  const dir = tmp();
+  try {
+    const projectDir = makeWork(dir);
+    const raw = path.join(dir, 'real-12s.mp4');
+    await makeTestVideo(raw, { duration: 12, width: 1280, height: 720 });
+    const ids = ['AAAAAAAAAAA', 'BBBBBBBBBBB', 'CCCCCCCCCCC', 'dQw4w9WgXcQ'];
+    const urls = ids.map((id) => ({
+      url: `https://www.youtube.com/watch?v=${id}`, title: 'GTA VI official trailer',
+    }));
+    const downloads = [];
+    const ctx = candidate403Ctx(dir, raw, downloads, new Set(ids.slice(0, 3)));
+    const dest = path.join(projectDir, 'public', 'footage', 'shot-1.mp4');
+    const rawStem = path.join(projectDir, 'footage-raw', 'shot-1');
+    await assert.rejects(
+      () => documentary.fetchYoutubeDirectClipPdf(urls, dest, rawStem, 8, ctx),
+      (err) => err.pdfSourceStopped === 'youtube',
+    );
+    assert.equal(downloads.length, 3, 'the fourth candidate is never attempted once the source stops');
+    assert.equal(ctx.pdfCandidate403s.get('youtube').size, 3);
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
 });
 
 test('fetchYoutubeDirectClipPdf: a failed URL is dead for the build — the re-source round never re-downloads it', async () => {

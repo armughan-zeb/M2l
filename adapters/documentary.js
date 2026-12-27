@@ -65,14 +65,19 @@ function mediaBudgets(env = process.env) {
     // PDF media pipeline (Dec 1 replacement — see the PDF pipeline
     // comment above resolveDocumentaryMedia): one attempt per
     // download, no retries, no egress pool, no agent lane, no
-    // ledger. A 429 or a hard 403 STOPS that source for the build
-    // (PDF §6/§10 — "One 429 means stop", "Stop at a 429 or a hard
-    // 403"), it does not pause-and-retry: the 10-minute cool-down
-    // that used to re-open a blocked source in pass 2 just re-burned
-    // the same doomed attempts (TC039: 415 Commons 403s in 88 min —
-    // the block lasted the whole build, the pauses only spaced the
-    // failures out). The verdict is per-day, not permanent: a
-    // stopped source is tested once on the next build day.
+    // ledger. A 429 / bot-check STOPS that source for the build
+    // (PDF §6/§10 — "One 429 means stop"), it does not
+    // pause-and-retry: the 10-minute cool-down that used to re-open
+    // a blocked source in pass 2 just re-burned the same doomed
+    // attempts. A 403 on ONE candidate download is candidate-
+    // specific (age/region/format/file — Dec 27 clip-yield fix:
+    // CZ067 lost YouTube for ~30 video-planned shots to one
+    // video's 403): that candidate is marked dead and the next
+    // distinct candidate is tried; the source stops only after
+    // 403s on 3 DISTINCT candidates (PDF_CANDIDATE_403_LIMIT), or
+    // on a Commons API-level 403. The verdict is per-day, not
+    // permanent: a stopped source is tested once on the next
+    // build day.
     // Dec 11 deep fix: 12s, not 30s. A healthy Commons search
     // answers in ~2-6s through the egress proxy; 30s only bought
     // longer stalls, stacked per query variant per shot (field
@@ -1556,20 +1561,57 @@ function pdfSourceStoppedError(source, detail) {
   error.pdfSourceStopped = source;
   return error;
 }
-// A 429 / bot-check / hard 403 stops a source for the build
-// (PDF §6/§10); pass 2 does NOT re-open it. Pure:
-// (Map, source, nowMs) -> boolean. Exported for tests.
+// A stopped source stays stopped for the build (PDF §6/§10);
+// pass 2 does NOT re-open it. Pure: (Map, source, nowMs) ->
+// boolean. Exported for tests.
 function isPdfSourcePaused(stoppedUntil, source, nowMs = Date.now()) {
   const until = stoppedUntil?.get?.(source);
   return typeof until === 'number' && nowMs < until;
 }
-// A hard block in yt-dlp / fetch output: HTTP 429 (throttling) or
-// HTTP 403 (hard block — TC039: upload.wikimedia.org transcodes
-// 403ed 415 times in one build, and the old code only stopped on
-// 429, so every shot re-tried the same doomed downloads). Either
-// one stops that source for the build (PDF §6/§10).
-function pdfIsHardBlockText(text) {
-  return /(^|\D)(429|403)(\D|$)|too many requests/i.test(String(text || ''));
+// Block kinds in yt-dlp output (Dec 27 clip-yield fix — the old
+// code treated ANY 403 like a 429, so one candidate's 403 killed
+// the source for the whole build: CZ067 landed a YouTube clip,
+// the next video 403ed at shot 9/82, and the remaining ~30
+// video-planned shots fell back to stills; the Dec 22-23 batch
+// landed 11 of 294 video-planned shots). Now:
+// - HTTP 429 / too-many-requests / bot sign-in check = throttling
+//   or bot wall: stop the source immediately, never hammer it.
+// - HTTP 403 on ONE candidate download = candidate-specific
+//   (age/region/format/file): mark that candidate dead, try the
+//   next distinct candidate. The source stops only after 403s on
+//   PDF_CANDIDATE_403_LIMIT distinct candidates in the build —
+//   that pattern is a host-level block (TC039's Commons 403s),
+//   not one bad file. A Commons API search 403 stays an immediate
+//   source stop in searchCommonsVideos (API-level block).
+const PDF_CANDIDATE_403_LIMIT = 3;
+function pdfIsRateLimitText(text) {
+  return /(^|\D)429(\D|$)|too many requests/i.test(String(text || ''));
+}
+function pdfIsCandidate403Text(text) {
+  const value = String(text || '');
+  return /(^|\D)403(\D|$)/.test(value) && !pdfIsRateLimitText(value);
+}
+// A candidate-specific 403: carries the source so the ladder can
+// count distinct candidates per source before stopping it.
+function pdfCandidate403Error(source, detail) {
+  const error = new Error(`PDF media: candidate 403 from ${source} (${detail || 'HTTP 403'})`);
+  error.pdfCandidate403 = source;
+  return error;
+}
+// Record a candidate 403 in ctx (lazy-init so test ctxs without
+// the map work) and return how many DISTINCT candidates from this
+// source have 403ed in the build. The same candidate counted
+// twice is still one — dead-URL memory should prevent the retry,
+// and this keeps the count honest if it ever happens.
+function notePdfCandidate403(ctx, source, candidateKey) {
+  if (!ctx.pdfCandidate403s) ctx.pdfCandidate403s = new Map();
+  let seen = ctx.pdfCandidate403s.get(source);
+  if (!seen) {
+    seen = new Set();
+    ctx.pdfCandidate403s.set(source, seen);
+  }
+  seen.add(String(candidateKey || `candidate-${seen.size + 1}`));
+  return seen.size;
 }
 
 // Commons API, direct browsing of Commons (not a search engine):
@@ -1611,10 +1653,12 @@ async function searchCommonsVideos(query, { signal, timeoutMs, fetchFn } = {}) {
   if (!res.ok) {
     // Release the socket: an unconsumed body pins the connection.
     try { await res.body?.cancel(); } catch { /* ignore */ }
-    // PDF §6/§10: one 429 OR a hard 403 stops the source for the
-    // build. A 403 here is a block on the Commons API itself; the
-    // old code logged it and moved on, so every shot re-ran the
-    // same doomed search (TC039: hundreds of them).
+    // PDF §6/§10: one 429 stops the source for the build, and a
+    // 403 HERE also stops it — this is the Commons API itself, so
+    // the block is host/API-level, not one candidate file (the
+    // candidate-403 ladder in downloadClipDirect does not apply).
+    // The old code logged it and moved on, so every shot re-ran
+    // the same doomed search (TC039: hundreds of them).
     if (res.status === 429 || res.status === 403) throw pdfSourceStoppedError('wikimedia', `HTTP ${res.status}`);
     log.info(`[documentary] Commons video search for "${query}" returned HTTP ${res.status} after ${Date.now() - startedAt}ms — moving on`);
     return [];
@@ -1692,8 +1736,10 @@ function pickCommonsVideo(page) {
 // impersonation, no extractor-args, no ytsearch. Returns the actual
 // raw file path, or null when nothing usable landed. A 429 /
 // bot-check throws a pdfSourceStopped error so the caller stops
-// that source for the build. rawStem has NO extension: yt-dlp
-// writes <stem>.<ext>.
+// that source for the build; a candidate 403 throws a
+// pdfCandidate403 error so the caller marks this candidate dead,
+// counts distinct 403s, and tries the next candidate. rawStem has
+// NO extension: yt-dlp writes <stem>.<ext>.
 async function downloadClipDirect(url, rawStem, { signal, timeoutMs, pythonBin, label = '', runProcessFn = runProcess } = {}) {
   const py = pythonBin || await resolvePython();
   const budgets = mediaBudgets();
@@ -1742,14 +1788,25 @@ async function downloadClipDirect(url, rawStem, { signal, timeoutMs, pythonBin, 
     });
   } catch (error) {
     const text = `${error?.message || ''}\n${stderrText}`;
-    // PDF §6/§10: one 429 OR a hard 403 stops that source for the
-    // build. The old check only saw 429/bot text, so a Commons 403
-    // ("HTTP Error 403: Forbidden") fell through as a plain
-    // per-candidate miss and the next shot tried the same host
-    // again — 415 times in TC039.
-    if (pdfIsHardBlockText(text) || /sign in to confirm you.?re not a bot/i.test(text)) {
-      const source = /youtu\.?be/i.test(String(url || '')) ? 'youtube' : 'wikimedia';
-      throw pdfSourceStoppedError(source, (text.split('\n').find((l) => /429|403|bot/i.test(l)) || 'blocked').trim());
+    const source = /youtu\.?be/i.test(String(url || '')) ? 'youtube' : 'wikimedia';
+    const detail = (text.split('\n').find((l) => /429|403|bot/i.test(l)) || 'blocked').trim();
+    // PDF §6/§10: a 429 / bot-check stops that source for the
+    // build immediately — never hammer a throttling or bot wall.
+    if (pdfIsRateLimitText(text) || /sign in to confirm you.?re not a bot/i.test(text)) {
+      throw pdfSourceStoppedError(source, detail);
+    }
+    // A 403 on this one candidate download is candidate-specific
+    // (age/region/format/file), not proof the source is blocked:
+    // the caller marks this candidate dead, counts distinct 403s,
+    // tries the next candidate, and stops the source only at
+    // PDF_CANDIDATE_403_LIMIT distinct candidates. (The pre-Dec-9
+    // code let Commons 403s fall through uncounted — 415 doomed
+    // attempts in TC039; the Dec 9-27 code stopped the source on
+    // the first 403 — CZ067 lost ~30 video-planned shots to one
+    // video's 403. Counting distinct candidates is the middle
+    // discipline both failures point to.)
+    if (pdfIsCandidate403Text(text)) {
+      throw pdfCandidate403Error(source, detail);
     }
     throw error;
   }
@@ -2159,6 +2216,14 @@ async function fetchCommonsClipPdf(query, destPath, rawStem, clipDur, ctx, opts 
     } catch (error) {
       if (error?.pdfSourceStopped) throw error;
       ctx.deadMediaUrls?.add(video.url);
+      if (error?.pdfCandidate403) {
+        const count = notePdfCandidate403(ctx, 'wikimedia', video.url);
+        log.info(`[documentary] Commons candidate 403 for "${query}" (${video.title}) — candidate dead, ${count}/${PDF_CANDIDATE_403_LIMIT} distinct Commons 403(s) this build${count >= PDF_CANDIDATE_403_LIMIT ? '' : ', trying the next candidate'}`);
+        if (count >= PDF_CANDIDATE_403_LIMIT) {
+          throw pdfSourceStoppedError('wikimedia', `HTTP 403 on ${count} distinct Commons candidates`);
+        }
+        continue;
+      }
       log.info(`[documentary] Commons clip download failed for "${query}" (${video.title}): ${error.message}`);
       continue;
     }
@@ -2211,8 +2276,11 @@ async function fetchCommonsClipPdf(query, destPath, rawStem, clipDur, ctx, opts 
 // combined formats any more; see downloadClipDirect), ffprobe
 // after, first verified trim wins. The trim starts 10s in
 // to skip the intro when the raw file is long enough (the cut the
-// old --download-sections used to take). A 429 / hard 403 stops
-// YouTube for the build (PDF §6 — the resolver never re-opens it).
+// old --download-sections used to take). A 429 / bot-check stops
+// YouTube for the build (PDF §6 — the resolver never re-opens
+// it); a candidate 403 kills that URL and the next distinct
+// candidate is tried, stopping YouTube only after 403s on
+// PDF_CANDIDATE_403_LIMIT distinct candidates.
 // Plan entries are strings or { url, title } (title is
 // relatedness-gated first). The caller passes the shot's sourceUrl
 // first, then the media plan's per-shot URLs, then the global
@@ -2265,6 +2333,14 @@ async function fetchYoutubeDirectClipPdf(urls, destPath, rawStem, clipDur, ctx, 
     } catch (error) {
       if (error?.pdfSourceStopped) throw error;
       markDead();
+      if (error?.pdfCandidate403) {
+        const count = notePdfCandidate403(ctx, 'youtube', id || url);
+        log.info(`[documentary] YouTube candidate 403 (${id || url}) — candidate dead, ${count}/${PDF_CANDIDATE_403_LIMIT} distinct YouTube 403(s) this build${count >= PDF_CANDIDATE_403_LIMIT ? '' : ', trying the next candidate'}`);
+        if (count >= PDF_CANDIDATE_403_LIMIT) {
+          throw pdfSourceStoppedError('youtube', `HTTP 403 on ${count} distinct YouTube candidates`);
+        }
+        continue;
+      }
       log.info(`[documentary] YouTube direct download failed (${id || url}): ${error.message}`);
       continue;
     }
@@ -2595,14 +2671,16 @@ async function resolveDocumentaryMedia({
     log.warn(`[documentary] Saved media checkpoint was gated for niche "${savedNiche || 'none'}" but this job's niche is "${niche?.franchise || 'none'}" — discarding ${Object.keys(mediaCheckpoints).length} checkpoint shot(s) and fetching clean`);
     mediaCheckpoints = {};
   }
-  // A 429 / hard 403 STOPS a source for the build (PDF §6/§10 —
-  // "One 429 means stop", "Stop at a 429 or a hard 403"). The
-  // 10-minute cool-down that used to re-open it in pass 2 only
-  // re-burned the same doomed attempts: TC039's Commons 403s lasted
-  // the whole 88-minute build, CZ018's the whole 66 minutes. The
-  // verdict is per-day, not permanent — the source is tested once
-  // on the next build day. `stoppedUntil` holds Infinity for a
-  // stopped source; isPdfSourcePaused reads it like any deadline.
+  // A 429 / bot-check STOPS a source for the build (PDF §6/§10 —
+  // "One 429 means stop"); a candidate 403 kills that candidate
+  // and the source stops only after 403s on
+  // PDF_CANDIDATE_403_LIMIT distinct candidates (or a Commons
+  // API-level 403). The 10-minute cool-down that used to re-open
+  // a stopped source in pass 2 only re-burned the same doomed
+  // attempts. The verdict is per-day, not permanent — the source
+  // is tested once on the next build day. `stoppedUntil` holds
+  // Infinity for a stopped source; isPdfSourcePaused reads it
+  // like any deadline.
   const stoppedUntil = new Map();
   const usedVideoIds = new Set();
   const usedMediaUrls = new Set();
@@ -2636,7 +2714,7 @@ async function resolveDocumentaryMedia({
 
   // Beat-first plan (PDF §1): one search need per beat/shot, written
   // BEFORE any search — the shopping list the whole stage works from.
-  log.info(`[documentary] PDF media plan: ${shots.length} shot(s), Commons first, YouTube second (per-shot sourceUrl, then plan), image-search stills third; one 429 stops a source for the build`);
+  log.info(`[documentary] PDF media plan: ${shots.length} shot(s), Commons first, YouTube second (per-shot sourceUrl, then plan), image-search stills third; one 429 stops a source, a candidate 403 skips that candidate and ${PDF_CANDIDATE_403_LIMIT} distinct 403s stop the source`);
   for (let i = 0; i < shots.length; i += 1) {
     log.info(`[documentary] PDF need ${i + 1}/${shots.length} (${shots[i].beat}): "${shots[i].query}"`);
   }
@@ -2681,6 +2759,9 @@ async function resolveDocumentaryMedia({
     // searched twice in one build, and repeated search timeouts
     // pause the Commons search rung instead of stacking a timeout
     // on every shot (see fetchCommonsClipPdf).
+    // Distinct candidate 403s per source this build (see
+    // notePdfCandidate403); the source stops at the limit.
+    pdfCandidate403s: new Map(),
     commonsSearchCache: new Map(),
     commonsSearchTimeoutStreak: 0,
     commonsSearchPausedUntil: 0,
@@ -2755,7 +2836,7 @@ async function resolveDocumentaryMedia({
       } catch (error) {
         if (error?.pdfSourceStopped === 'wikimedia') {
           stoppedUntil.set('wikimedia', Infinity);
-          log.info('[documentary] Wikimedia STOPPED for this build (PDF §6 — one 429/403 stops the source) — remaining shots skip Commons');
+          log.info('[documentary] Wikimedia STOPPED for this build (429/bot-check, Commons API block, or 403 on 3 distinct candidates) — remaining shots skip Commons');
         } else {
           log.info(`[documentary] Commons clip failed for shot ${i + 1}: ${error.message}`);
         }
@@ -2793,7 +2874,7 @@ async function resolveDocumentaryMedia({
           } catch (error) {
             if (error?.pdfSourceStopped === 'youtube') {
               stoppedUntil.set('youtube', Infinity);
-              log.info('[documentary] YouTube STOPPED for this build (PDF §6 — one 429/403 stops the source) — remaining shots skip YouTube');
+              log.info('[documentary] YouTube STOPPED for this build (429/bot-check, or 403 on 3 distinct candidates) — remaining shots skip YouTube');
             } else {
               log.info(`[documentary] YouTube direct clip failed for shot ${i + 1}: ${error.message}`);
             }
@@ -2822,7 +2903,7 @@ async function resolveDocumentaryMedia({
           } catch (error) {
             if (error?.pdfSourceStopped === 'wikimedia') {
               stoppedUntil.set('wikimedia', Infinity);
-              log.info('[documentary] Wikimedia STOPPED for this build (PDF §6 — one 429/403 stops the source) — remaining shots skip Commons');
+              log.info('[documentary] Wikimedia STOPPED for this build (429/bot-check, Commons API block, or 403 on 3 distinct candidates) — remaining shots skip Commons');
             } else {
               log.info(`[documentary] Commons re-source failed for shot ${i + 1}: ${error.message}`);
             }
@@ -2848,7 +2929,7 @@ async function resolveDocumentaryMedia({
           } catch (error) {
             if (error?.pdfSourceStopped === 'youtube') {
               stoppedUntil.set('youtube', Infinity);
-              log.info('[documentary] YouTube STOPPED for this build (PDF §6 — one 429/403 stops the source) — remaining shots skip YouTube');
+              log.info('[documentary] YouTube STOPPED for this build (429/bot-check, or 403 on 3 distinct candidates) — remaining shots skip YouTube');
             } else {
               log.info(`[documentary] YouTube re-source failed for shot ${i + 1}: ${error.message}`);
             }
@@ -4025,7 +4106,10 @@ module.exports = {
   hasNicheSignal,
   anchorQuery,
   isPdfSourcePaused,
-  pdfIsHardBlockText,
+  pdfIsRateLimitText,
+  pdfIsCandidate403Text,
+  notePdfCandidate403,
+  PDF_CANDIDATE_403_LIMIT,
   ensureVideoPlannedStillsMove,
   CLOSING_STILL_MOTION,
   MAX_COMMONS_CLIP_DURATION_SEC,
