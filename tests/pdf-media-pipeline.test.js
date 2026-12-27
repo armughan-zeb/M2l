@@ -376,7 +376,7 @@ test('downloadClipDirect: Commons uses best<=720p full download; a 429 stops the
   }
 });
 
-test('verifyClipFile + trimDownloadedClip: ffprobe verify, ffmpeg trim spec 8-12s 1080p 30fps muted', async () => {
+test('verifyClipFile + trimDownloadedClip: ffprobe verify, ffmpeg trim spec 8-12s 1080p 24fps muted', async () => {
   const dir = tmp();
   try {
     const raw = path.join(dir, 'raw.mp4');
@@ -399,7 +399,7 @@ test('verifyClipFile + trimDownloadedClip: ffprobe verify, ffmpeg trim spec 8-12
     assert.ok(Math.abs(Number(probe.format.duration) - 8) < 0.6, `trim ~8s, got ${probe.format.duration}`);
     assert.ok(!probe.streams.some((s) => s.codec_type === 'audio'), 'trim is muted');
     const [num, den] = video.r_frame_rate.split('/').map(Number);
-    assert.ok(Math.abs(num / den - 30) < 1, `30fps, got ${video.r_frame_rate}`);
+    assert.ok(Math.abs(num / den - 24) < 1, `24fps standard, got ${video.r_frame_rate}`);
   } finally {
     fs.rmSync(dir, { recursive: true, force: true });
   }
@@ -550,12 +550,12 @@ test('fetchYoutubeDirectClipPdf: plan URLs only, wrong-game title rejected, IDs 
   }
 });
 
-async function resolveWithStubs(dir, shots, { job, stubs, mediaPlan } = {}) {
+async function resolveWithStubs(dir, shots, { job, stubs, mediaPlan, extraOverrides } = {}) {
   const projectDir = makeWork(dir);
   const workDir = path.join(dir, 'work');
   fs.mkdirSync(workDir, { recursive: true });
   const checkpointPath = path.join(dir, 'media-checkpoint.json');
-  const calls = { commons: 0, youtube: 0, still: 0, youtubeUrls: [] };
+  const calls = { commons: 0, youtube: 0, still: 0, stock: 0, youtubeUrls: [] };
   const writeClip = (destPath) => fs.writeFileSync(destPath, Buffer.alloc(2048, 1));
   const overrides = {
     ...(mediaPlan ? { mediaPlan } : {}),
@@ -578,6 +578,16 @@ async function resolveWithStubs(dir, shots, { job, stubs, mediaPlan } = {}) {
       }
       return null;
     },
+    stockVideoFn: async (query, clipFile) => {
+      calls.stock += 1;
+      if (stubs?.stock) {
+        const res = await stubs.stock(query, clipFile);
+        if (res) writeClip(clipFile);
+        return res;
+      }
+      return null;
+    },
+    ...(extraOverrides || {}),
     stillFn: async (query, imgStem) => {
       calls.still += 1;
       if (stubs?.still) return stubs.still(query, imgStem);
@@ -622,7 +632,7 @@ test('resolveDocumentaryMedia: ladder YouTube plan -> Commons -> still, provenan
     assert.deepEqual(result.heroIndices, [0, 1]);
     // Commons is rung 1 (PDF §5): tried for all 3 shots (lands shot 1);
     // YouTube is rung 2: tried only where Commons missed (shots 2, 3).
-    assert.deepEqual(calls, { commons: 3, youtube: 2, still: 1, youtubeUrls: ['https://www.youtube.com/watch?v=dQw4w9WgXcQ', 'https://www.youtube.com/watch?v=dQw4w9WgXcQ'] });
+    assert.deepEqual(calls, { commons: 3, youtube: 2, still: 1, stock: 0, youtubeUrls: ['https://www.youtube.com/watch?v=dQw4w9WgXcQ', 'https://www.youtube.com/watch?v=dQw4w9WgXcQ'] });
     assert.equal(result.mediaReport.length, 3);
     assert.equal(result.mediaReport[0].source, 'https://commons.wikimedia.org/wiki/File:Leonida.webm');
     assert.equal(result.mediaReport[0].assetType, 'video');
@@ -1285,4 +1295,289 @@ test('buildShotsPlanMessages: every query must name the niche, video shots must 
   }).map((m) => m.content).join('\n');
   assert.match(panama, /NICHE ANCHOR IN EVERY QUERY/);
   assert.doesNotMatch(panama, /niche anchor for this video is/);
+});
+
+// --- Phase 2 (Dec 27): timestamp intel, frame gate, stock video,
+// pool ranking, per-shot budget, fleet doctor -------------------
+
+test('chooseClipStartSec: chapters + heatmap tie-break, subtitles, fallback', () => {
+  const info = {
+    duration: 600,
+    chapters: [
+      { title: 'Intro', start_time: 0, end_time: 60 },
+      { title: 'Panama Canal locks transit', start_time: 120, end_time: 240 },
+    ],
+    heatmap: [{ start_time: 150, value: 0.9 }, { start_time: 130, value: 0.2 }],
+  };
+  const chapter = documentary.chooseClipStartSec({ info, query: 'panama canal locks', clipDur: 8, duration: 600 });
+  assert.equal(chapter.startSec, 150, 'heatmap peak inside the matched chapter');
+  assert.match(chapter.reason, /chapter match/);
+  // Heatmap alone never selects: no chapter/subtitle match -> fallback.
+  const heatOnly = documentary.chooseClipStartSec({ info, query: 'volcano eruption lava', clipDur: 8, duration: 600 });
+  assert.equal(heatOnly.startSec, 10);
+  assert.match(heatOnly.reason, /fallback/);
+  const subs = documentary.chooseClipStartSec({
+    subtitles: 'WEBVTT\n\n00:01:10.000 --> 00:01:14.000\nthe canal locks open slowly\n',
+    query: 'canal locks', clipDur: 8, duration: 600,
+  });
+  assert.equal(subs.startSec, 70);
+  assert.match(subs.reason, /subtitle/);
+  // One generic token never moves the cut.
+  const weak = documentary.chooseClipStartSec({
+    subtitles: 'WEBVTT\n\n00:01:10.000 --> 00:01:14.000\nthe canal is wide\n',
+    query: 'canal locks transit', clipDur: 8, duration: 600,
+  });
+  assert.equal(weak.startSec, 10);
+  // Soundbite with no metadata keeps the verified line time.
+  const bite = documentary.chooseClipStartSec({ query: 'speech', clipDur: 4, duration: 600, soundbite: true, sourceStartSec: 42 });
+  assert.equal(bite.startSec, 42);
+  assert.deepEqual(documentary.parseVttCues('WEBVTT\n\n00:00:01.500 --> 00:00:03.000\nhello <b>world</b>\n'),
+    [{ start: 1.5, end: 3, text: 'hello world' }]);
+});
+
+test('rankYoutubeCandidates: ID dedupe, near-duplicate titles, official first, channel diversity', () => {
+  const ranked = documentary.rankYoutubeCandidates([
+    { url: 'https://youtu.be/AAAAAAAAAAA', title: 'GTA VI reaction compilation', channel: 'reacts', duration: 1200 },
+    { url: 'https://www.youtube.com/watch?v=BBBBBBBBBBB', title: 'GTA VI official trailer', channel: 'Rockstar Games', duration: 91 },
+    { url: 'https://www.youtube.com/shorts/BBBBBBBBBBB', title: 'same video other URL', channel: 'copy' },
+    { url: 'https://www.youtube.com/watch?v=CCCCCCCCCCC', title: 'GTA VI official trailer reupload', channel: 'mirror', duration: 91 },
+    { url: 'https://www.youtube.com/watch?v=DDDDDDDDDDD', title: 'Leonida streets gameplay', channel: 'Rockstar Games', duration: 300 },
+    { url: 'https://www.youtube.com/watch?v=EEEEEEEEEEE', title: 'Vice City news report', channel: 'Local News', duration: 240 },
+  ]);
+  const urls = ranked.map((e) => e.url);
+  assert.equal(urls[0], 'https://www.youtube.com/watch?v=BBBBBBBBBBB', 'official trailer first');
+  assert.ok(!urls.some((u) => u.includes('shorts')), 'same video ID under another URL deduped');
+  assert.ok(!urls.some((u) => u.includes('CCCCCCCCCCC')), 'near-duplicate title deduped');
+  assert.ok(urls.indexOf('https://www.youtube.com/watch?v=EEEEEEEEEEE')
+    < urls.indexOf('https://www.youtube.com/watch?v=DDDDDDDDDDD'),
+  'channel diversity: second Rockstar entry penalised behind another channel');
+  assert.ok(ranked.length <= 8);
+});
+
+test('probeClipFrameSignals: black and frozen rejected, moving accepted', async () => {
+  const dir = tmp();
+  try {
+    const black = path.join(dir, 'black.mp4');
+    const frozen = path.join(dir, 'frozen.mp4');
+    const moving = path.join(dir, 'moving.mp4');
+    await execFileAsync('ffmpeg', ['-y', '-v', 'error', '-f', 'lavfi', '-i', 'color=black:s=640x360:r=24:d=8',
+      '-c:v', 'libx264', '-pix_fmt', 'yuv420p', black], { timeout: 60000 });
+    await execFileAsync('ffmpeg', ['-y', '-v', 'error', '-f', 'lavfi', '-i', 'color=red:s=640x360:r=24:d=8',
+      '-c:v', 'libx264', '-pix_fmt', 'yuv420p', frozen], { timeout: 60000 });
+    await makeTestVideo(moving, { duration: 8, width: 640, height: 360 });
+    assert.equal((await documentary.probeClipFrameSignals(black)).ok, false);
+    assert.equal((await documentary.probeClipFrameSignals(frozen)).ok, false);
+    assert.equal((await documentary.probeClipFrameSignals(moving)).ok, true);
+    // Missing file fails open, never blocks the ladder.
+    assert.equal((await documentary.probeClipFrameSignals(path.join(dir, 'nope.mp4'))).ok, true);
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('searchStockVideosPdf: no keys skips silently; fake Pexels key parses licence + file pick', async () => {
+  assert.deepEqual(await documentary.searchStockVideosPdf('train', { env: {} }), []);
+  let fetched = null;
+  const fetchFn = async (url, opts) => {
+    fetched = { url, opts };
+    return {
+      ok: true,
+      json: async () => ({
+        videos: [{
+          id: 42, url: 'https://www.pexels.com/video/42/', duration: 30,
+          video_files: [
+            { link: 'https://videos.pexels.com/a-3840.mp4', width: 3840 },
+            { link: 'https://videos.pexels.com/a-1280.mp4', width: 1280 },
+            { link: 'https://videos.pexels.com/a-640.mp4', width: 640 },
+          ],
+        }],
+      }),
+    };
+  };
+  const out = await documentary.searchStockVideosPdf('freight train', { env: { PEXELS_API_KEY: 'test-key' }, fetchFn });
+  assert.equal(out.length, 1);
+  assert.equal(out[0].url, 'https://videos.pexels.com/a-1280.mp4', 'closest to 720p-class width, never 4K');
+  assert.match(out[0].licence, /Pexels License/);
+  assert.equal(fetched.opts.headers.Authorization, 'test-key');
+  assert.ok(!JSON.stringify(out).includes('test-key'), 'key never rides provenance');
+});
+
+test('fetchStockVideoPdf: fake-key success lands trimmed clip with licence', async () => {
+  const dir = tmp();
+  try {
+    const projectDir = makeWork(dir);
+    const raw = path.join(dir, 'stock-raw.mp4');
+    await makeTestVideo(raw, { duration: 20, width: 1280, height: 720 });
+    const ctx = {
+      signal: undefined, job: { title: 'Trains' }, topicTag: '',
+      usedMediaUrls: new Set(), deadMediaUrls: new Set(),
+      renderWidth: 1920, renderHeight: 1080, budgets: documentary.mediaBudgets(),
+      env: { PEXELS_API_KEY: 'test-key' },
+      overrides: {
+        searchStockVideosFn: async () => [{
+          url: 'https://videos.pexels.com/train.mp4', source: 'https://www.pexels.com/video/1/',
+          title: 'Pexels stock video 1', duration: 20,
+          licence: 'Pexels License (free commercial use, no attribution required)', provider: 'pexels',
+        }],
+        stockDownloadFn: async (url, dest) => { fs.copyFileSync(raw, dest); },
+      },
+    };
+    const dest = path.join(projectDir, 'public', 'footage', 'shot-1.mp4');
+    const got = await documentary.fetchStockVideoPdf('freight train', dest, path.join(projectDir, 'footage-raw', 'shot-1'), 8, ctx);
+    assert.ok(got, 'stock clip lands');
+    assert.match(got.licence, /Pexels/);
+    assert.ok(fs.existsSync(dest));
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('resolveDocumentaryMedia: stockOk shot takes stock video before YouTube', async () => {
+  const dir = tmp();
+  try {
+    const { result, calls } = await resolveWithStubs(dir, [
+      { ...shot(0, 'freight train crossing', 'hook', 192), kind: 'video', stockOk: true },
+    ], {
+      mediaPlan: { youtubeUrls: ['https://www.youtube.com/watch?v=dQw4w9WgXcQ'] },
+      stubs: {
+        commons: async () => null,
+        stock: async () => ({ source: 'https://www.pexels.com/video/1/', videoId: 'free-stock', licence: 'Pexels License', provider: 'pexels' }),
+        youtube: async () => ({ source: 'https://www.youtube.com/watch?v=dQw4w9WgXcQ', videoId: 'dQw4w9WgXcQ' }),
+      },
+    });
+    assert.equal(calls.stock, 1);
+    assert.equal(calls.youtube, 0, 'YouTube extraction saved for specific shots');
+    assert.equal(result.videoShotCount, 1);
+    assert.equal(result.mediaReport[0].licence, 'Pexels License', 'licence in provenance');
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('resolveDocumentaryMedia: hanging rung falls through within per-shot budget, job completes', async () => {
+  const dir = tmp();
+  const prev = process.env.MUSE_DOCUMENTARY_SHOT_MEDIA_BUDGET_MS;
+  process.env.MUSE_DOCUMENTARY_SHOT_MEDIA_BUDGET_MS = '300';
+  try {
+    const started = Date.now();
+    const { result } = await resolveWithStubs(dir, [
+      { ...shot(0, 'gta vi leonida map', 'hook', 192), kind: 'video' },
+    ], {
+      stubs: {
+        commons: async () => new Promise((resolve) => setTimeout(() => resolve(null), 10000)),
+        still: async (query, imgStem) => {
+          const dest = `${imgStem}.jpg`;
+          fs.writeFileSync(dest, Buffer.alloc(2048, 3));
+          return { assetType: 'image', assetPath: `images/${path.basename(dest)}`, source: 'https://example.com/still.jpg' };
+        },
+      },
+    });
+    assert.ok(Date.now() - started < 5000, 'hanging Commons rung did not stall the shot');
+    assert.equal(result.imageShotCount, 1, 'disclosed still fallback landed');
+    assert.ok(result.mediaReport[0].clipAttempts.some((a) => /budget/.test(a.outcome)),
+      'budget fallthrough disclosed in attempts');
+  } finally {
+    if (prev === undefined) delete process.env.MUSE_DOCUMENTARY_SHOT_MEDIA_BUDGET_MS;
+    else process.env.MUSE_DOCUMENTARY_SHOT_MEDIA_BUDGET_MS = prev;
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('resolveDocumentaryMedia: legacy checkpoint (no niche meta) resumes without re-fetch', async () => {
+  const dir = tmp();
+  try {
+    const projectDir = makeWork(dir);
+    const workDir = path.join(dir, 'work');
+    fs.mkdirSync(workDir, { recursive: true });
+    fs.writeFileSync(path.join(projectDir, 'public', 'footage', 'shot-1.mp4'), Buffer.alloc(4096, 1));
+    let rungCalls = 0;
+    const result = await documentary.resolveDocumentaryMedia({
+      shots: [{ beat: 'hook', kind: 'video', dur: 192, query: 'gta vi leonida map', index: 0 }],
+      projectDir, workDir,
+      job: { jobId: 'legacy', title: 'GTA VI: Inside Leonida' },
+      topicTag: 'gta-vi', pythonBin: 'python3',
+      renderWidth: 1920, renderHeight: 1080,
+      onProgress: () => {},
+      mediaCheckpointPath: path.join(dir, 'media-checkpoint.json'),
+      inputDigest: 'legacy-digest',
+      mediaCheckpoints: {
+        0: {
+          query: 'gta vi leonida map', beat: 'hook', assetType: 'video',
+          assetPath: 'footage/shot-1.mp4', source: 'https://commons.wikimedia.org/wiki/File:X.webm',
+          videoId: 'commons-x', hasAudio: false,
+        },
+      },
+      savedCheckpointMeta: null,
+      overrides: {
+        commonsClipFn: async () => { rungCalls += 1; return null; },
+        youtubeClipFn: async () => { rungCalls += 1; return null; },
+        stillFn: async () => { rungCalls += 1; return null; },
+      },
+    });
+    assert.equal(rungCalls, 0, 'verified checkpoint shot never re-fetched');
+    assert.equal(result.videoShotCount, 1);
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('ytDlpRuntimeStatus: matched pair passes, missing EJS warns with exact fix', async () => {
+  const good = await documentary.ytDlpRuntimeStatus({
+    pythonBin: 'python3',
+    runFn: async () => ({ stdout: JSON.stringify({ ytDlp: '2026.12.12', ejs: '0.9.0' }) }),
+  });
+  assert.equal(good.ok, true);
+  const bad = await documentary.ytDlpRuntimeStatus({
+    pythonBin: 'python3',
+    runFn: async () => ({ stdout: JSON.stringify({ ytDlp: '2026.10.26', ejs: null }) }),
+  });
+  assert.equal(bad.ok, false);
+  assert.match(bad.detail, /CONFIG WARNING/);
+  assert.match(bad.detail, /yt-dlp\[default\]/);
+  const boom = await documentary.ytDlpRuntimeStatus({
+    pythonBin: 'python3',
+    runFn: async () => { throw new Error('no python'); },
+  });
+  assert.equal(boom.ok, false, 'check failure warns, never throws');
+});
+
+test('clipRelevanceStatus: default off, opt-in without model fails open with reason', () => {
+  assert.equal(documentary.clipRelevanceStatus({}).enabled, false);
+  const optIn = documentary.clipRelevanceStatus({ MUSE_CLIP_RELEVANCE: '1' });
+  assert.equal(optIn.enabled, false);
+  assert.match(optIn.reason, /failing open/);
+});
+
+test('downloadClipDirect: info-json always for YouTube, subtitles only for soundbites', async () => {
+  const dir = tmp();
+  const prevLog = process.env.FAKE_YTDLP_LOG;
+  const prevFixture = process.env.FAKE_YTDLP_FIXTURE;
+  try {
+    const fixture = path.join(dir, 'real-12s.mp4');
+    await makeTestVideo(fixture, { duration: 12, width: 1280, height: 720 });
+    const logPath = path.join(dir, 'argv.log');
+    fs.writeFileSync(logPath, '');
+    process.env.FAKE_YTDLP_LOG = logPath;
+    process.env.FAKE_YTDLP_FIXTURE = fixture;
+    const fake = writeFakeYtdlp(dir);
+    await documentary.downloadClipDirect(
+      'https://www.youtube.com/watch?v=dQw4w9WgXcQ', path.join(dir, 'muted'),
+      { ...fake, timeoutMs: 30000 },
+    );
+    await documentary.downloadClipDirect(
+      'https://www.youtube.com/watch?v=dQw4w9WgXcQ', path.join(dir, 'bite'),
+      { ...fake, timeoutMs: 30000, soundbite: true },
+    );
+    const [mutedArgs, biteArgs] = readFakeLog(logPath);
+    assert.ok(mutedArgs.includes('--write-info-json'), 'muted: info-json for chapters/heatmap');
+    assert.ok(!mutedArgs.includes('--write-subs'), 'muted: no subtitle spend');
+    assert.ok(biteArgs.includes('--write-info-json'));
+    assert.ok(biteArgs.includes('--write-subs') && biteArgs.includes('--write-auto-subs'));
+    assert.equal(biteArgs[biteArgs.indexOf('--sub-langs') + 1], 'en');
+    assert.equal(biteArgs[biteArgs.indexOf('--sleep-subtitles') + 1], '5');
+  } finally {
+    if (prevLog === undefined) delete process.env.FAKE_YTDLP_LOG; else process.env.FAKE_YTDLP_LOG = prevLog;
+    if (prevFixture === undefined) delete process.env.FAKE_YTDLP_FIXTURE; else process.env.FAKE_YTDLP_FIXTURE = prevFixture;
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
 });

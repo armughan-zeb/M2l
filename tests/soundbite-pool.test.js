@@ -35,13 +35,13 @@ test('normalizeShots: soundbite frames are inserted on top of voiceover coverage
   ], 1800, { title: 'Donald Trump Speech' });
   const bite = shots[1];
   assert.equal(bite.soundbite, true);
-  assert.equal(bite.dur, 120, '4s at 30fps');
+  assert.equal(bite.dur, 96, '4s at 24fps standard');
   assert.equal(bite.speaker, 'Donald Trump');
   assert.equal(bite.sourceStartSec, 42);
   assert.deepEqual(bite.sourceUrls, ['https://www.youtube.com/watch?v=BBB22222222'], 'pool deduped');
   const regular = shots.filter((s) => !s.soundbite).reduce((a, s) => a + s.dur, 0);
   assert.equal(regular, 1800, 'narration shots still cover the full voiceover');
-  assert.equal(shots[shots.length - 1].from + shots[shots.length - 1].dur, 1920, 'timeline extends by the bite');
+  assert.equal(shots[shots.length - 1].from + shots[shots.length - 1].dur, 1896, 'timeline extends by the bite');
 });
 
 test('normalizeShots: soundbites are capped and never open or close the film', () => {
@@ -58,18 +58,18 @@ test('finalizeSoundbiteTimeline: landed bite pauses narration, failed bite colla
   const mk = (over) => ({ index: 0, from: 0, dur: 900, assetType: 'image', assetPath: 'images/a.jpg', ...over });
   const landed = documentary.finalizeSoundbiteTimeline([
     mk({ index: 0 }),
-    mk({ index: 1, dur: 120, soundbite: true, speaker: 'Donald Trump', assetType: 'video', assetPath: 'footage/shot-2.mp4', hasAudio: true, source: 'https://example.com/speech' }),
+    mk({ index: 1, dur: 96, soundbite: true, speaker: 'Donald Trump', assetType: 'video', assetPath: 'footage/shot-2.mp4', hasAudio: true, source: 'https://example.com/speech' }),
     mk({ index: 2 }),
   ], 1800);
-  assert.equal(landed.totalFrames, 1920);
+  assert.equal(landed.totalFrames, 1896);
   assert.equal(landed.soundbites.length, 1);
-  assert.equal(landed.soundbites[0].voiceAtSec, 30);
+  assert.equal(landed.soundbites[0].voiceAtSec, 37.5);
   assert.equal(landed.soundbites[0].durationSec, 4);
-  assert.equal(landed.shots[2].from, 1020);
+  assert.equal(landed.shots[2].from, 996);
 
   const failed = documentary.finalizeSoundbiteTimeline([
     mk({ index: 0 }),
-    mk({ index: 1, dur: 120, soundbite: true, assetType: 'image', assetPath: 'images/b.jpg', hasAudio: false }),
+    mk({ index: 1, dur: 96, soundbite: true, assetType: 'image', assetPath: 'images/b.jpg', hasAudio: false }),
     mk({ index: 2 }),
   ], 1800);
   assert.equal(failed.totalFrames, 1800, 'no silent gap when the bite misses');

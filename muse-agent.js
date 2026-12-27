@@ -549,6 +549,14 @@ async function doctorCommand() {
   }
 
   try {
+    const documentary = require('./adapters/documentary');
+    const yt = await documentary.ytDlpRuntimeStatus();
+    add('yt-dlp + EJS + JS runtime', yt.ok ? 'pass' : 'warn', yt.detail);
+  } catch (error) {
+    add('yt-dlp + EJS + JS runtime', 'warn', `CONFIG WARNING: check failed (${error.message}). Fix: pip install -U "yt-dlp[default]" in vidnets/.venv`);
+  }
+
+  try {
     const stickman = require('./adapters/stickman');
     const st = stickman.stickmanRuntimeStatus();
     if (!st.available) {
