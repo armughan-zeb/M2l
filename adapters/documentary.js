@@ -60,6 +60,11 @@ function envFloat(name, fallback, env = process.env) {
   const raw = Number(env[name]);
   return Number.isFinite(raw) && raw >= 0 ? raw : fallback;
 }
+function envIntOrZero(name, fallback, env = process.env) {
+  if (env[name] === undefined || env[name] === '') return fallback;
+  const raw = Number(env[name]);
+  return Number.isFinite(raw) && raw >= 0 ? Math.floor(raw) : fallback;
+}
 function mediaBudgets(env = process.env) {
   return {
     // PDF media pipeline (Dec 1 replacement — see the PDF pipeline
@@ -74,7 +79,8 @@ function mediaBudgets(env = process.env) {
     // CZ067 lost YouTube for ~30 video-planned shots to one
     // video's 403): that candidate is marked dead and the next
     // distinct candidate is tried; the source stops only after
-    // 403s on 3 DISTINCT candidates (PDF_CANDIDATE_403_LIMIT), or
+    // 8 CONSECUTIVE candidate failures with no landed clip since
+    // (PDF_CANDIDATE_FAILURE_LIMIT, evidence review Dec 27), or
     // on a Commons API-level 403. The verdict is per-day, not
     // permanent: a stopped source is tested once on the next
     // build day.
@@ -86,6 +92,11 @@ function mediaBudgets(env = process.env) {
     ytDownloadTimeoutMs: envInt('MUSE_DOCUMENTARY_YT_DOWNLOAD_TIMEOUT_MS', 150000, env),
     ytSocketTimeoutSec: envInt('MUSE_DOCUMENTARY_YT_SOCKET_TIMEOUT_S', 15, env),
     ytTrimTimeoutMs: envInt('MUSE_DOCUMENTARY_YT_TRIM_TIMEOUT_MS', 60000, env),
+    // Min interval between YouTube extraction starts (evidence
+    // review Dec 27: yt-dlp wiki proven 5-10s between downloads,
+    // -t sleep expands to 10-20s; 20-30s would add ~10+ min per
+    // build, so 10s default + jitter). 0 disables (tests).
+    ytPacingMs: envIntOrZero('MUSE_DOCUMENTARY_YT_PACING_MS', 10000, env),
     stillSearchTimeoutMs: envInt('MUSE_PDF_STILL_SEARCH_TIMEOUT_MS', 30000, env),
     stillDownloadTimeoutMs: envInt('MUSE_PDF_STILL_DOWNLOAD_TIMEOUT_MS', 30000, env),
     // Render memory gate (Dec 3 low-memory update): default 256 MB (override
@@ -1578,12 +1589,14 @@ function isPdfSourcePaused(stoppedUntil, source, nowMs = Date.now()) {
 //   or bot wall: stop the source immediately, never hammer it.
 // - HTTP 403 on ONE candidate download = candidate-specific
 //   (age/region/format/file): mark that candidate dead, try the
-//   next distinct candidate. The source stops only after 403s on
-//   PDF_CANDIDATE_403_LIMIT distinct candidates in the build —
-//   that pattern is a host-level block (TC039's Commons 403s),
-//   not one bad file. A Commons API search 403 stays an immediate
+//   next distinct candidate. The source stops only after 8
+//   consecutive candidate failures with no landed clip since
+//   (evidence review Dec 27 — supersedes the 3-distinct rule:
+//   format/GVS 403s are per-video, and a working lane must not
+//   die to scattered bad candidates). A Commons API search 403
+//   stays an immediate
 //   source stop in searchCommonsVideos (API-level block).
-const PDF_CANDIDATE_403_LIMIT = 3;
+const PDF_CANDIDATE_FAILURE_LIMIT = 8;
 function pdfIsRateLimitText(text) {
   return /(^|\D)429(\D|$)|too many requests/i.test(String(text || ''));
 }
@@ -1591,27 +1604,85 @@ function pdfIsCandidate403Text(text) {
   const value = String(text || '');
   return /(^|\D)403(\D|$)/.test(value) && !pdfIsRateLimitText(value);
 }
-// A candidate-specific 403: carries the source so the ladder can
-// count distinct candidates per source before stopping it.
-function pdfCandidate403Error(source, detail) {
-  const error = new Error(`PDF media: candidate 403 from ${source} (${detail || 'HTTP 403'})`);
-  error.pdfCandidate403 = source;
+// Error taxonomy (evidence review Dec 27, section 3 — exact
+// yt-dlp/YouTube strings). Classes:
+// - 'stop': IP/session wall (bot-check, 429, rate-limit session,
+//   API-page 403) — stop the source for the build immediately.
+// - 'permanent': this video only (private/removed/members/age/
+//   geo/registered-only) — blacklist the ID, do NOT count toward
+//   the failure streak; the next candidate is unaffected.
+// - 'candidate': format/GVS/SABR/media-403/bare unavailable —
+//   drop this candidate, count toward the consecutive-failure
+//   streak; 8 in a row with no landed clip circuit-breaks the
+//   source (a landed clip resets the streak). Bare "Video
+//   unavailable" is ambiguous (often geo), so it counts: many in
+//   a row is the IP-block pattern.
+// - 'config': JS-runtime/EJS missing — a pipeline config bug,
+//   logged loudly and treated as a source stop, never a
+//   candidate failure (formats silently shrink without it).
+function pdfClassifyDownloadError(text) {
+  const value = String(text || '');
+  if (/no supported javascript runtime|extraction without a js runtime|challenge solver script.*skipped|js challenge.*no.*runtime/i.test(value)) return 'config';
+  if (/sign in to confirm you.?re not a bot|try again later|current session has been rate-limited|unable to download api page:.*403/i.test(value)) return 'stop';
+  if (pdfIsRateLimitText(value)) return 'stop';
+  if (/private video|video has been removed|removed by the uploader|join this channel to get access to members-only|sign in to confirm your age|age-restricted|not made this video available in your country|not available from your location|geo.?restriction|only available for registered users/i.test(value)) return 'permanent';
+  if (/requested format is not available|only images are available|gvs po token|sabr|unable to download video data:.*403|cannot be partially downloaded|video unavailable|this video is not available/i.test(value)) return 'candidate';
+  if (pdfIsCandidate403Text(value)) return 'candidate';
+  return null;
+}
+// A candidate-specific failure: carries source + class so the
+// ladder can blacklist/count correctly. pdfCandidate403 kept as
+// the property name for the 403 subclass (tests/logs).
+function pdfCandidateError(source, detail, errorClass = 'candidate') {
+  const error = new Error(`PDF media: candidate ${errorClass} failure from ${source} (${detail || 'download failed'})`);
+  error.pdfCandidateError = source;
+  error.pdfErrorClass = errorClass;
+  if (errorClass === 'candidate') error.pdfCandidate403 = source;
   return error;
 }
-// Record a candidate 403 in ctx (lazy-init so test ctxs without
-// the map work) and return how many DISTINCT candidates from this
-// source have 403ed in the build. The same candidate counted
-// twice is still one — dead-URL memory should prevent the retry,
-// and this keeps the count honest if it ever happens.
-function notePdfCandidate403(ctx, source, candidateKey) {
-  if (!ctx.pdfCandidate403s) ctx.pdfCandidate403s = new Map();
-  let seen = ctx.pdfCandidate403s.get(source);
-  if (!seen) {
-    seen = new Set();
-    ctx.pdfCandidate403s.set(source, seen);
+// EJS solver failure (canary Dec 27: Node 24.22.1 + yt-dlp-ejs
+// 0.8.0 -> "addOnDisposeCallback is not a function", signature/n
+// solving failed, yet a 720p format still resolved via another
+// client). Not a source stop by itself — formats may land — but
+// a loud config warning: update yt-dlp[default] together or
+// install Deno >=2.3. Never silent.
+function pdfIsJsSolverWarningText(text) {
+  return /signature solving failed|n challenge solving failed|error solving .* challenge/i.test(String(text || ''));
+}
+function pdfCandidate403Error(source, detail) {
+  return pdfCandidateError(source, detail, 'candidate');
+}
+// Consecutive candidate-failure streak per source (lazy-init so
+// test ctxs work). A landed clip resets it — the circuit-break
+// is 8 failures with ZERO successes since the last landed clip,
+// not 8 failures scattered across a working build.
+function notePdfCandidateFailure(ctx, source) {
+  if (!ctx.pdfFailureStreak) ctx.pdfFailureStreak = new Map();
+  const next = (ctx.pdfFailureStreak.get(source) || 0) + 1;
+  ctx.pdfFailureStreak.set(source, next);
+  return next;
+}
+function notePdfClipSuccess(ctx, source) {
+  if (!ctx.pdfFailureStreak) ctx.pdfFailureStreak = new Map();
+  ctx.pdfFailureStreak.set(source, 0);
+}
+// Pacing between YouTube extraction starts: min interval +
+// jitter (up to +50%), tracked in ctx. First extraction never
+// waits. ctx.ytPacingMs overrides budgets (0 in tests);
+// ctx.sleepFn/nowFn/randomFn are test seams.
+async function paceYoutubeExtraction(ctx) {
+  const pacingMs = ctx.ytPacingMs !== undefined ? ctx.ytPacingMs : 0; // resolver sets it from budgets; bare test ctxs stay unpaced
+  const nowFn = ctx.nowFn || Date.now;
+  if (!pacingMs || pacingMs <= 0) { ctx.ytLastExtractionStartAt = nowFn(); return 0; }
+  const last = ctx.ytLastExtractionStartAt || 0;
+  const jitter = Math.floor((ctx.randomFn ? ctx.randomFn() : Math.random()) * pacingMs * 0.5);
+  const waitMs = last ? Math.max(0, last + pacingMs + jitter - nowFn()) : 0;
+  if (waitMs > 0) {
+    const sleepFn = ctx.sleepFn || ((ms) => new Promise((resolve) => setTimeout(resolve, ms)));
+    await sleepFn(waitMs);
   }
-  seen.add(String(candidateKey || `candidate-${seen.size + 1}`));
-  return seen.size;
+  ctx.ytLastExtractionStartAt = nowFn();
+  return waitMs;
 }
 
 // Commons API, direct browsing of Commons (not a search engine):
@@ -1740,7 +1811,7 @@ function pickCommonsVideo(page) {
 // pdfCandidate403 error so the caller marks this candidate dead,
 // counts distinct 403s, and tries the next candidate. rawStem has
 // NO extension: yt-dlp writes <stem>.<ext>.
-async function downloadClipDirect(url, rawStem, { signal, timeoutMs, pythonBin, label = '', runProcessFn = runProcess } = {}) {
+async function downloadClipDirect(url, rawStem, { signal, timeoutMs, pythonBin, label = '', runProcessFn = runProcess, soundbite = false, ctx = null } = {}) {
   const py = pythonBin || await resolvePython();
   const budgets = mediaBudgets();
   const isYoutube = /youtu\.?be/i.test(String(url || ''));
@@ -1749,11 +1820,15 @@ async function downloadClipDirect(url, rawStem, { signal, timeoutMs, pythonBin, 
     '-m', 'yt_dlp',
     '--no-cookies',
     '--no-playlist',
-    '--no-warnings',
-    // PDF §6/§10: one attempt each — no retry. '--retries 1'
-    // re-ran the extraction on every failure, doubling the
-    // doomed attempts.
-    '--retries', '0',
+    // Modest retries (evidence review Dec 27): a dead candidate
+    // fails fast and is replaced; fragment retries ride out one
+    // transient fragment failure without re-extracting. No
+    // --limit-rate (folklore for 429 — it caps media bandwidth,
+    // not extraction limits). Warnings stay ON: JS-runtime/GVS
+    // warnings in stderr are taxonomy signals, not noise.
+    '--retries', '1',
+    '--fragment-retries', '2',
+    '--concurrent-fragments', '1',
     '--socket-timeout', String(budgets.ytSocketTimeoutSec),
   ];
   if (isWikimedia) {
@@ -1764,7 +1839,34 @@ async function downloadClipDirect(url, rawStem, { signal, timeoutMs, pythonBin, 
     args.push('--user-agent', WIKIMEDIA_USER_AGENT);
   }
   if (isYoutube) {
-    args.push('-f', 'bv*[height<=720]+ba', '--merge-output-format', 'mp4');
+    // EJS JS challenges (evidence review Dec 27): only Deno is
+    // enabled by default; Node >=22 must be named explicitly or
+    // formats silently shrink. yt-dlp[default] EJS scripts are
+    // in the venv; the runtime is this process's Node.
+    const nodePath = process.execPath;
+    if (nodePath && fs.existsSync(nodePath)) {
+      args.push('--js-runtimes', `node:${nodePath}`);
+      if (ctx && !ctx.jsRuntimeLogged) {
+        ctx.jsRuntimeLogged = true;
+        log.info(`[documentary] YouTube JS runtime: node (${nodePath}) via --js-runtimes for EJS challenge solving`);
+      }
+    } else {
+      log.warn('[documentary] CONFIG BUG: no Node runtime found for yt-dlp EJS (--js-runtimes) — YouTube formats will shrink and 403s rise until fixed');
+    }
+    // Legitimate extractor-args only: one subtitle language,
+    // never auto-translated tracks (rate-limited hardest).
+    args.push('--extractor-args', 'youtube:skip=translated_subs;lang=en');
+    args.push('--sleep-requests', '0.75');
+    if (soundbite) {
+      // Speech needs audio: best <=720p video + best audio merged.
+      args.push('-f', 'bv[height<=720]+ba/b[height<=720]/b', '-S', 'res:720,proto,vcodec:h264,acodec:aac', '--merge-output-format', 'mp4');
+    } else {
+      // Muted: video-only — halves bytes, no merge, no
+      // audio-format 403s. Fallback chain ends permissive; the
+      // landed file is ffprobe-verified for a video stream, so
+      // an audio-only resolve is rejected, never shipped.
+      args.push('-f', 'bv[height<=720]/bv/b[height<=720]/b', '-S', 'res:720,proto,vcodec:h264');
+    }
     // Duration pre-check (PDF §5: YouTube is brief shots only): a
     // 30-43 min video must never be fully downloaded for an 8s cut
     // (TC039 paid for three of them, then rejected each at the
@@ -1788,34 +1890,40 @@ async function downloadClipDirect(url, rawStem, { signal, timeoutMs, pythonBin, 
     });
   } catch (error) {
     const text = `${error?.message || ''}\n${stderrText}`;
-    const source = /youtu\.?be/i.test(String(url || '')) ? 'youtube' : 'wikimedia';
-    const detail = (text.split('\n').find((l) => /429|403|bot/i.test(l)) || 'blocked').trim();
-    // PDF §6/§10: a 429 / bot-check stops that source for the
-    // build immediately — never hammer a throttling or bot wall.
-    if (pdfIsRateLimitText(text) || /sign in to confirm you.?re not a bot/i.test(text)) {
+    const source = isYoutube ? 'youtube' : 'wikimedia';
+    const detail = (text.split('\n').find((l) => /429|403|bot|unavailable|private|age|format|sabr|javascript/i.test(l)) || 'download failed').trim();
+    if (pdfIsJsSolverWarningText(text)) {
+      log.warn('[documentary] CONFIG WARNING: yt-dlp EJS JS challenge solving failed (runtime/solver version mismatch) — formats may be missing; update yt-dlp[default] in the venv or install Deno >=2.3');
+    }
+    const errorClass = pdfClassifyDownloadError(text);
+    if (errorClass === 'config') {
+      log.warn(`[documentary] CONFIG BUG: yt-dlp JS runtime/EJS problem (${detail}) — stopping ${source} for this build; fix the runtime, do not burn candidates`);
+      const stopped = pdfSourceStoppedError(source, `JS runtime config: ${detail}`);
+      stopped.pdfConfigError = true;
+      throw stopped;
+    }
+    // IP/session wall: stop immediately, never hammer it.
+    if (errorClass === 'stop') {
       throw pdfSourceStoppedError(source, detail);
     }
-    // A 403 on this one candidate download is candidate-specific
-    // (age/region/format/file), not proof the source is blocked:
-    // the caller marks this candidate dead, counts distinct 403s,
-    // tries the next candidate, and stops the source only at
-    // PDF_CANDIDATE_403_LIMIT distinct candidates. (The pre-Dec-9
-    // code let Commons 403s fall through uncounted — 415 doomed
-    // attempts in TC039; the Dec 9-27 code stopped the source on
-    // the first 403 — CZ067 lost ~30 video-planned shots to one
-    // video's 403. Counting distinct candidates is the middle
-    // discipline both failures point to.)
-    if (pdfIsCandidate403Text(text)) {
-      throw pdfCandidate403Error(source, detail);
+    // Permanent (this video only) or candidate (format/GVS/403):
+    // the ladder blacklists this candidate; permanent does not
+    // count toward the streak, candidate does.
+    if (errorClass === 'permanent' || errorClass === 'candidate') {
+      throw pdfCandidateError(source, detail, errorClass);
     }
     throw error;
+  }
+  if (pdfIsJsSolverWarningText(stderrText) && !(ctx && ctx.jsSolverWarned)) {
+    if (ctx) ctx.jsSolverWarned = true;
+    log.warn('[documentary] CONFIG WARNING: yt-dlp EJS JS challenge solving failed (runtime/solver version mismatch) — formats may be missing; update yt-dlp[default] in the venv or install Deno >=2.3');
   }
   // The produced file is <stem>.<ext> — find it (one file per stem).
   let produced = null;
   try {
     const dir = path.dirname(rawStem);
     const base = path.basename(rawStem);
-    const files = fs.readdirSync(dir).filter((f) => f.startsWith(`${base}.`)).sort();
+    const files = fs.readdirSync(dir).filter((f) => f.startsWith(`${base}.`) && /\.(mp4|webm|mkv|mov|m4v)$/i.test(f)).sort();
     if (files.length) produced = path.join(dir, files[files.length - 1]);
   } catch { /* ignore */ }
   if (!produced) {
@@ -2212,15 +2320,19 @@ async function fetchCommonsClipPdf(query, destPath, rawStem, clipDur, ctx, opts 
       : video.url;
     let rawPath = null;
     try {
-      rawPath = await (ctx.overrides?.downloadClipFn || downloadClipDirect)(downloadUrl, `${rawStem}-${k}`, { signal, pythonBin: ctx.pythonBin, label: ` Commons "${video.title}"` });
+      rawPath = await (ctx.overrides?.downloadClipFn || downloadClipDirect)(downloadUrl, `${rawStem}-${k}`, { signal, pythonBin: ctx.pythonBin, label: ` Commons "${video.title}"`, soundbite: Boolean(opts.soundbite), ctx });
     } catch (error) {
       if (error?.pdfSourceStopped) throw error;
       ctx.deadMediaUrls?.add(video.url);
-      if (error?.pdfCandidate403) {
-        const count = notePdfCandidate403(ctx, 'wikimedia', video.url);
-        log.info(`[documentary] Commons candidate 403 for "${query}" (${video.title}) — candidate dead, ${count}/${PDF_CANDIDATE_403_LIMIT} distinct Commons 403(s) this build${count >= PDF_CANDIDATE_403_LIMIT ? '' : ', trying the next candidate'}`);
-        if (count >= PDF_CANDIDATE_403_LIMIT) {
-          throw pdfSourceStoppedError('wikimedia', `HTTP 403 on ${count} distinct Commons candidates`);
+      if (error?.pdfCandidateError) {
+        if (error.pdfErrorClass === 'permanent') {
+          log.info(`[documentary] Commons candidate permanently unavailable for "${query}" (${video.title}) — candidate dead, not counted toward the failure streak`);
+          continue;
+        }
+        const streak = notePdfCandidateFailure(ctx, 'wikimedia');
+        log.info(`[documentary] Commons candidate failure for "${query}" (${video.title}) — candidate dead, ${streak}/${PDF_CANDIDATE_FAILURE_LIMIT} consecutive Commons failure(s) since last landed clip${streak >= PDF_CANDIDATE_FAILURE_LIMIT ? '' : ', trying the next candidate'}`);
+        if (streak >= PDF_CANDIDATE_FAILURE_LIMIT) {
+          throw pdfSourceStoppedError('wikimedia', `${streak} consecutive candidate failures with no landed clip`);
         }
         continue;
       }
@@ -2262,6 +2374,7 @@ async function fetchCommonsClipPdf(query, destPath, rawStem, clipDur, ctx, opts 
       }
     }
     usedMediaUrls.add(video.url);
+    notePdfClipSuccess(ctx, 'wikimedia');
     log.info(`[documentary] Commons clip ready for "${query}" (${video.title}, ${check.width}x${check.height}, ${check.duration.toFixed(1)}s)`);
     return { path: destPath, source: video.source, videoId: freeClipVideoId(video.url), title: video.title, hasAudio: Boolean(opts.soundbite) };
   }
@@ -2279,12 +2392,12 @@ async function fetchCommonsClipPdf(query, destPath, rawStem, clipDur, ctx, opts 
 // old --download-sections used to take). A 429 / bot-check stops
 // YouTube for the build (PDF §6 — the resolver never re-opens
 // it); a candidate 403 kills that URL and the next distinct
-// candidate is tried, stopping YouTube only after 403s on
-// PDF_CANDIDATE_403_LIMIT distinct candidates.
+// candidate is tried, stopping YouTube only after 8 consecutive candidate
+// failures with no landed clip since.
 // Plan entries are strings or { url, title } (title is
 // relatedness-gated first). The caller passes the shot's sourceUrl
 // first, then the media plan's per-shot URLs, then the global
-// fallback list — up to 6 are tried (3 per-shot + 3 global),
+// fallback list — up to 4 are tried per call,
 // deduped. The old slice(0, 3) silently cut the global list off:
 // in the 5-min test every shot's list was 3 rotations of the same
 // 14 IDs, so the global fallback never ran for any shot.
@@ -2309,7 +2422,7 @@ async function fetchYoutubeDirectClipPdf(urls, destPath, rawStem, clipDur, ctx, 
     const id = normalizeYoutubeVideoId(url);
     if (id && (ctx.usedVideoIds.has(id) || ctx.deadVideoIds?.has(id))) continue;
     list.push(entry);
-    if (list.length >= 6) break;
+    if (list.length >= 4) break;
   }
   const jobForGate = { title: ctx.job?.title || '', topicTag: ctx.topicTag || '', niche: ctx.job?.niche };
   for (let k = 0; k < list.length; k += 1) {
@@ -2329,15 +2442,20 @@ async function fetchYoutubeDirectClipPdf(urls, destPath, rawStem, clipDur, ctx, 
     };
     let rawPath = null;
     try {
-      rawPath = await (ctx.overrides?.downloadClipFn || downloadClipDirect)(url, `${rawStem}-${k}`, { signal: ctx.signal, pythonBin: ctx.pythonBin, label: ` YouTube ${id || url}` });
+      await paceYoutubeExtraction(ctx);
+      rawPath = await (ctx.overrides?.downloadClipFn || downloadClipDirect)(url, `${rawStem}-${k}`, { signal: ctx.signal, pythonBin: ctx.pythonBin, label: ` YouTube ${id || url}`, soundbite: Boolean(opts.soundbite), ctx });
     } catch (error) {
       if (error?.pdfSourceStopped) throw error;
       markDead();
-      if (error?.pdfCandidate403) {
-        const count = notePdfCandidate403(ctx, 'youtube', id || url);
-        log.info(`[documentary] YouTube candidate 403 (${id || url}) — candidate dead, ${count}/${PDF_CANDIDATE_403_LIMIT} distinct YouTube 403(s) this build${count >= PDF_CANDIDATE_403_LIMIT ? '' : ', trying the next candidate'}`);
-        if (count >= PDF_CANDIDATE_403_LIMIT) {
-          throw pdfSourceStoppedError('youtube', `HTTP 403 on ${count} distinct YouTube candidates`);
+      if (error?.pdfCandidateError) {
+        if (error.pdfErrorClass === 'permanent') {
+          log.info(`[documentary] YouTube candidate permanently unavailable (${id || url}) — candidate dead, not counted toward the failure streak`);
+          continue;
+        }
+        const streak = notePdfCandidateFailure(ctx, 'youtube');
+        log.info(`[documentary] YouTube candidate failure (${id || url}) — candidate dead, ${streak}/${PDF_CANDIDATE_FAILURE_LIMIT} consecutive YouTube failure(s) since last landed clip${streak >= PDF_CANDIDATE_FAILURE_LIMIT ? '' : ', trying the next candidate'}`);
+        if (streak >= PDF_CANDIDATE_FAILURE_LIMIT) {
+          throw pdfSourceStoppedError('youtube', `${streak} consecutive candidate failures with no landed clip`);
         }
         continue;
       }
@@ -2385,6 +2503,7 @@ async function fetchYoutubeDirectClipPdf(urls, destPath, rawStem, clipDur, ctx, 
     if (id) ctx.usedVideoIds.add(id);
     ctx.usedMediaUrls.add(url);
     ctx.ytClipsAccepted = (ctx.ytClipsAccepted || 0) + 1;
+    notePdfClipSuccess(ctx, 'youtube');
     log.info(`[documentary] YouTube clip ready (${id || url}, ${check.duration.toFixed(1)}s, ${check.frames} frames)`);
     return { path: destPath, source: url, videoId: id || '', title, hasAudio: Boolean(opts.soundbite) };
   }
@@ -2674,7 +2793,7 @@ async function resolveDocumentaryMedia({
   // A 429 / bot-check STOPS a source for the build (PDF §6/§10 —
   // "One 429 means stop"); a candidate 403 kills that candidate
   // and the source stops only after 403s on
-  // PDF_CANDIDATE_403_LIMIT distinct candidates (or a Commons
+  // PDF_CANDIDATE_FAILURE_LIMIT consecutive candidate failures (or a Commons
   // API-level 403). The 10-minute cool-down that used to re-open
   // a stopped source in pass 2 only re-burned the same doomed
   // attempts. The verdict is per-day, not permanent — the source
@@ -2714,7 +2833,7 @@ async function resolveDocumentaryMedia({
 
   // Beat-first plan (PDF §1): one search need per beat/shot, written
   // BEFORE any search — the shopping list the whole stage works from.
-  log.info(`[documentary] PDF media plan: ${shots.length} shot(s), Commons first, YouTube second (per-shot sourceUrl, then plan), image-search stills third; one 429 stops a source, a candidate 403 skips that candidate and ${PDF_CANDIDATE_403_LIMIT} distinct 403s stop the source`);
+  log.info(`[documentary] PDF media plan: ${shots.length} shot(s), Commons first, YouTube second (per-shot sourceUrl, then plan), image-search stills third; one 429 stops a source, a candidate failure skips that candidate and ${PDF_CANDIDATE_FAILURE_LIMIT} consecutive failures stop the source`);
   for (let i = 0; i < shots.length; i += 1) {
     log.info(`[documentary] PDF need ${i + 1}/${shots.length} (${shots[i].beat}): "${shots[i].query}"`);
   }
@@ -2759,9 +2878,10 @@ async function resolveDocumentaryMedia({
     // searched twice in one build, and repeated search timeouts
     // pause the Commons search rung instead of stacking a timeout
     // on every shot (see fetchCommonsClipPdf).
-    // Distinct candidate 403s per source this build (see
-    // notePdfCandidate403); the source stops at the limit.
-    pdfCandidate403s: new Map(),
+    // Consecutive candidate-failure streak per source (see
+    // notePdfCandidateFailure); a landed clip resets it.
+    pdfFailureStreak: new Map(),
+    ytPacingMs: budgets.ytPacingMs,
     commonsSearchCache: new Map(),
     commonsSearchTimeoutStreak: 0,
     commonsSearchPausedUntil: 0,
@@ -4108,8 +4228,12 @@ module.exports = {
   isPdfSourcePaused,
   pdfIsRateLimitText,
   pdfIsCandidate403Text,
-  notePdfCandidate403,
-  PDF_CANDIDATE_403_LIMIT,
+  pdfClassifyDownloadError,
+  pdfIsJsSolverWarningText,
+  notePdfCandidateFailure,
+  notePdfClipSuccess,
+  paceYoutubeExtraction,
+  PDF_CANDIDATE_FAILURE_LIMIT,
   ensureVideoPlannedStillsMove,
   CLOSING_STILL_MOTION,
   MAX_COMMONS_CLIP_DURATION_SEC,

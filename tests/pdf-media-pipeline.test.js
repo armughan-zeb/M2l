@@ -99,19 +99,20 @@ test('PDF pipeline: deleted media-lane exports are gone, new PDF exports exist',
     'trimDownloadedClip', 'probeClipFrames', 'isRelatedClipCandidate',
     'isRelatedImageCandidate', 'createImageRegistry', 'registerImageAsset',
     'detectFranchise', 'franchiseInSignal', 'isPdfSourcePaused',
-    'pdfIsRateLimitText', 'pdfIsCandidate403Text', 'notePdfCandidate403',
+    'pdfIsRateLimitText', 'pdfIsCandidate403Text', 'pdfClassifyDownloadError', 'notePdfCandidateFailure', 'notePdfClipSuccess', 'paceYoutubeExtraction',
     'deriveNicheAnchors', 'hasNicheSignal', 'anchorQuery',
     'ensureVideoPlannedStillsMove',
   ];
   for (const name of present) assert.equal(typeof documentary[name], 'function', `${name} must exist`);
-  assert.equal(documentary.PDF_CANDIDATE_403_LIMIT, 3, 'source stops after 403s on 3 distinct candidates');
+  assert.equal(documentary.PDF_CANDIDATE_FAILURE_LIMIT, 8, 'source stops after 8 consecutive candidate failures');
 });
 
 test('PDF pipeline: source forbids impersonation, ytsearch, engine walks, egress pool', () => {
   const src = fs.readFileSync(path.join(__dirname, '..', 'adapters', 'documentary.js'), 'utf8');
   assert.doesNotMatch(src, /ytsearch\d*:/, 'no yt-dlp search invocation');
   assert.doesNotMatch(src, /['"]--impersonate['"]/, 'no --impersonate flag');
-  assert.doesNotMatch(src, /['"]--extractor-args['"]/, 'no --extractor-args flag');
+  assert.doesNotMatch(src, /'youtube:[^']*(player_client|po_token|visitor_data)/, 'no forced client/token/visitor extractor-args');
+  assert.match(src, /youtube:skip=translated_subs;lang=en/, 'only legitimate extractor-args');
   assert.doesNotMatch(src, /MUSE_EGRESS_SEARCH_SLOTS/, 'no egress pool machinery');
   assert.doesNotMatch(src, /fetchAgentMediaCandidates|mediaPoolLiveness|makeGraphicFallback|mediaCacheLedger|stallRecovery|stallWatchdog/, 'no agent-recovery / ledger / stall machinery');
   assert.doesNotMatch(src, /require\(['"]\.\.\/lib\/mediaCacheLedger['"]\)/, 'no ledger require');
@@ -194,7 +195,7 @@ test('searchCommonsVideos: 429 stops the source, 500 is a miss, success picks vi
   assert.equal(videos[0].url, 'https://upload.wikimedia.org/test-1280.webm');
 });
 
-test('downloadClipDirect: YouTube full download, merged video+audio, no sections (PDF §6)', async () => {
+test('downloadClipDirect: YouTube muted full download, video-only, JS runtime, no sections', async () => {
   const dir = tmp();
   const prevLog = process.env.FAKE_YTDLP_LOG;
   const prevFixture = process.env.FAKE_YTDLP_FIXTURE;
@@ -221,7 +222,13 @@ test('downloadClipDirect: YouTube full download, merged video+audio, no sections
     assert.deepEqual(args.slice(0, 2), ['-m', 'yt_dlp']);
     assert.ok(args.includes('--no-cookies'));
     assert.ok(args.includes('--no-playlist'));
-    assert.deepEqual(args.slice(args.indexOf('--retries'), args.indexOf('--retries') + 2), ['--retries', '0'], 'PDF §6: one attempt each, no retry');
+    assert.deepEqual(args.slice(args.indexOf('--retries'), args.indexOf('--retries') + 2), ['--retries', '1'], 'modest retries');
+    assert.deepEqual(args.slice(args.indexOf('--fragment-retries'), args.indexOf('--fragment-retries') + 2), ['--fragment-retries', '2']);
+    assert.deepEqual(args.slice(args.indexOf('--concurrent-fragments'), args.indexOf('--concurrent-fragments') + 2), ['--concurrent-fragments', '1']);
+    assert.ok(!args.includes('--limit-rate'), 'no limit-rate folklore');
+    assert.ok(args[args.indexOf('--js-runtimes') + 1].startsWith('node:'), 'Node JS runtime for EJS');
+    assert.equal(args[args.indexOf('--extractor-args') + 1], 'youtube:skip=translated_subs;lang=en');
+    assert.deepEqual(args.slice(args.indexOf('--sleep-requests'), args.indexOf('--sleep-requests') + 2), ['--sleep-requests', '0.75']);
     // Duration pre-check: a long YouTube video is skipped from its
     // metadata, never fully downloaded for an 8s cut (TC039 paid
     // for three 30-43 min downloads, then rejected each).
@@ -233,12 +240,20 @@ test('downloadClipDirect: YouTube full download, merged video+audio, no sections
     // so the format is best ≤720p video + best audio merged to one
     // mp4 — with NO `/b` fallback, which is what could resolve to
     // an audio-only format when the video list was throttled.
-    assert.equal(args[args.indexOf('-f') + 1], 'bv*[height<=720]+ba');
-    assert.ok(args.includes('--merge-output-format'), 'video+audio merge to one mp4');
+    assert.equal(args[args.indexOf('-f') + 1], 'bv[height<=720]/bv/b[height<=720]/b', 'muted is video-only with fallbacks');
+    assert.equal(args[args.indexOf('-S') + 1], 'res:720,proto,vcodec:h264');
+    assert.ok(!args.includes('--merge-output-format'), 'muted needs no merge');
     assert.ok(!args.includes('--download-sections'), 'no section download');
-    assert.ok(!args.some((a) => a.includes('/b[height<=720]')), 'no fallback that could resolve to audio-only');
     assert.equal(args[args.length - 1], 'https://www.youtube.com/watch?v=dQw4w9WgXcQ');
-    assert.ok(!args.some((a) => /impersonate|ytsearch|extractor-args|--cookies/.test(a)), 'no impersonation/search/cookies flags');
+    // Soundbite: audio merged back in.
+    await documentary.downloadClipDirect(
+      'https://www.youtube.com/watch?v=dQw4w9WgXcQ', path.join(dir, 'shot-2'),
+      { ...fake, timeoutMs: 30000, soundbite: true },
+    );
+    const biteArgs = readFakeLog(logPath)[1];
+    assert.equal(biteArgs[biteArgs.indexOf('-f') + 1], 'bv[height<=720]+ba/b[height<=720]/b');
+    assert.ok(biteArgs.includes('--merge-output-format'), 'soundbite merges audio');
+    assert.ok(!args.some((a) => /impersonate|ytsearch|player_client|po_token|--cookies/.test(a)), 'no impersonation/search/cookies flags');
   } finally {
     if (prevLog === undefined) delete process.env.FAKE_YTDLP_LOG; else process.env.FAKE_YTDLP_LOG = prevLog;
     if (prevFixture === undefined) delete process.env.FAKE_YTDLP_FIXTURE; else process.env.FAKE_YTDLP_FIXTURE = prevFixture;
@@ -672,12 +687,30 @@ test('block classification: 429 is a source stop, one 403 is candidate-specific'
   assert.equal(candidate('ERROR: HTTP Error 404: Not Found'), false);
   assert.equal(candidate(''), false);
   assert.equal(candidate(null), false);
-  // Distinct counting: same candidate twice is still one; lazy ctx.
+  // Taxonomy (evidence review section 3).
+  const classify = documentary.pdfClassifyDownloadError;
+  assert.equal(classify("ERROR: Sign in to confirm you're not a bot"), 'stop');
+  assert.equal(classify("ERROR: This content isn't available, try again later"), 'stop');
+  assert.equal(classify('ERROR: HTTP Error 429: Too Many Requests'), 'stop');
+  assert.equal(classify('ERROR: Private video'), 'permanent');
+  assert.equal(classify('ERROR: Join this channel to get access to members-only content'), 'permanent');
+  assert.equal(classify('ERROR: Sign in to confirm your age'), 'permanent');
+  assert.equal(classify('ERROR: The uploader has not made this video available in your country'), 'permanent');
+  assert.equal(classify('ERROR: Requested format is not available'), 'candidate');
+  assert.equal(classify('WARNING: client https formats require a GVS PO Token which was not provided'), 'candidate');
+  assert.equal(classify('ERROR: unable to download video data: HTTP Error 403: Forbidden'), 'candidate');
+  assert.equal(classify('ERROR: Video unavailable'), 'candidate');
+  assert.equal(classify('ERROR: No supported JavaScript runtime could be found'), 'config');
+  assert.equal(classify('ERROR: HTTP Error 404: Not Found'), null);
+  assert.equal(documentary.pdfIsJsSolverWarningText('WARNING: Signature solving failed: Some formats may be missing'), true);
+  assert.equal(documentary.pdfIsJsSolverWarningText('ERROR: Video unavailable'), false);
+  // Streak: consecutive failures, success resets; lazy ctx.
   const ctx = {};
-  assert.equal(documentary.notePdfCandidate403(ctx, 'youtube', 'AAAAAAAAAAA'), 1);
-  assert.equal(documentary.notePdfCandidate403(ctx, 'youtube', 'AAAAAAAAAAA'), 1);
-  assert.equal(documentary.notePdfCandidate403(ctx, 'youtube', 'BBBBBBBBBBB'), 2);
-  assert.equal(documentary.notePdfCandidate403(ctx, 'wikimedia', 'https://upload.wikimedia.org/a.webm'), 1);
+  assert.equal(documentary.notePdfCandidateFailure(ctx, 'youtube'), 1);
+  assert.equal(documentary.notePdfCandidateFailure(ctx, 'youtube'), 2);
+  documentary.notePdfClipSuccess(ctx, 'youtube');
+  assert.equal(documentary.notePdfCandidateFailure(ctx, 'youtube'), 1, 'landed clip resets streak');
+  assert.equal(documentary.notePdfCandidateFailure(ctx, 'wikimedia'), 1);
 });
 
 function candidate403Ctx(dir, raw, downloads, failIds) {
@@ -688,14 +721,16 @@ function candidate403Ctx(dir, raw, downloads, failIds) {
     deadMediaUrls: new Set(), deadVideoIds: new Set(),
     pythonBin: 'python3', renderWidth: 1920, renderHeight: 1080,
     budgets: documentary.mediaBudgets(),
-    // No pdfCandidate403s on purpose: the ladder must lazy-init it.
+    ytPacingMs: 0,
+    // No pdfFailureStreak on purpose: the ladder must lazy-init it.
     overrides: {
       downloadClipFn: async (url) => {
         downloads.push(url);
         const id = documentary.normalizeYoutubeVideoId(url);
         if (failIds.has(id)) {
           const err = new Error('ERROR: HTTP Error 403: Forbidden');
-          err.pdfCandidate403 = 'youtube';
+          err.pdfCandidateError = 'youtube';
+          err.pdfErrorClass = failIds.get ? (failIds.get(id) || 'candidate') : 'candidate';
           throw err;
         }
         return raw;
@@ -722,35 +757,70 @@ test('fetchYoutubeDirectClipPdf: two candidate 403s do not stop YouTube — the 
     assert.equal(got.videoId, 'dQw4w9WgXcQ');
     assert.deepEqual(downloads, urls.map((u) => u.url), 'each candidate tried once, in order, no same-URL retry');
     assert.ok(ctx.deadVideoIds.has('AAAAAAAAAAA') && ctx.deadVideoIds.has('BBBBBBBBBBB'), '403 candidates are dead for the build');
-    assert.equal(ctx.pdfCandidate403s.get('youtube').size, 2);
+    assert.equal(ctx.pdfFailureStreak.get('youtube'), 0, 'landed clip reset the streak');
   } finally {
     fs.rmSync(dir, { recursive: true, force: true });
   }
 });
 
-test('fetchYoutubeDirectClipPdf: 403s on 3 distinct candidates stop YouTube for the build', async () => {
+test('fetchYoutubeDirectClipPdf: 7 consecutive candidate failures do not stop YouTube, the 8th does', async () => {
   const dir = tmp();
   try {
     const projectDir = makeWork(dir);
     const raw = path.join(dir, 'real-12s.mp4');
     await makeTestVideo(raw, { duration: 12, width: 1280, height: 720 });
-    const ids = ['AAAAAAAAAAA', 'BBBBBBBBBBB', 'CCCCCCCCCCC', 'dQw4w9WgXcQ'];
-    const urls = ids.map((id) => ({
-      url: `https://www.youtube.com/watch?v=${id}`, title: 'GTA VI official trailer',
-    }));
+    const ids = ['AAAAAAAAAAA','BBBBBBBBBBB','CCCCCCCCCCC','DDDDDDDDDDD','EEEEEEEEEEE','FFFFFFFFFFF','GGGGGGGGGGG','HHHHHHHHHHH','IIIIIIIIIII'];
+    const mk = (list) => list.map((id) => ({ url: `https://www.youtube.com/watch?v=${id}`, title: 'GTA VI official trailer' }));
     const downloads = [];
-    const ctx = candidate403Ctx(dir, raw, downloads, new Set(ids.slice(0, 3)));
+    const ctx = candidate403Ctx(dir, raw, downloads, new Set(ids));
     const dest = path.join(projectDir, 'public', 'footage', 'shot-1.mp4');
     const rawStem = path.join(projectDir, 'footage-raw', 'shot-1');
+    // Pool cap 4 per call: first call tries 4, returns null, no stop.
+    assert.equal(await documentary.fetchYoutubeDirectClipPdf(mk(ids.slice(0, 6)), dest, rawStem, 8, ctx), null);
+    assert.equal(downloads.length, 4, 'pool attempt cap is 4 per call');
+    assert.equal(ctx.pdfFailureStreak.get('youtube'), 4);
+    // Second call: failures 5-7 do not stop, 8th circuit-breaks;
+    // the 9th candidate is never attempted.
     await assert.rejects(
-      () => documentary.fetchYoutubeDirectClipPdf(urls, dest, rawStem, 8, ctx),
+      () => documentary.fetchYoutubeDirectClipPdf(mk(ids.slice(4)), dest, rawStem, 8, ctx),
       (err) => err.pdfSourceStopped === 'youtube',
     );
-    assert.equal(downloads.length, 3, 'the fourth candidate is never attempted once the source stops');
-    assert.equal(ctx.pdfCandidate403s.get('youtube').size, 3);
+    assert.equal(downloads.length, 8);
+    assert.equal(ctx.pdfFailureStreak.get('youtube'), 8);
   } finally {
     fs.rmSync(dir, { recursive: true, force: true });
   }
+});
+
+test('fetchYoutubeDirectClipPdf: permanent errors blacklist the ID but never count toward the streak', async () => {
+  const dir = tmp();
+  try {
+    const projectDir = makeWork(dir);
+    const raw = path.join(dir, 'real-12s.mp4');
+    await makeTestVideo(raw, { duration: 12, width: 1280, height: 720 });
+    const fail = new Map([['AAAAAAAAAAA', 'permanent'], ['BBBBBBBBBBB', 'permanent'], ['CCCCCCCCCCC', 'candidate']]);
+    const urls = [...fail.keys(), 'dQw4w9WgXcQ'].map((id) => ({ url: `https://www.youtube.com/watch?v=${id}`, title: 'GTA VI official trailer' }));
+    const downloads = [];
+    const ctx = candidate403Ctx(dir, raw, downloads, fail);
+    const got = await documentary.fetchYoutubeDirectClipPdf(urls, path.join(projectDir, 'public', 'footage', 'shot-1.mp4'), path.join(projectDir, 'footage-raw', 'shot-1'), 8, ctx);
+    assert.ok(got, 'good candidate lands after permanent + candidate failures');
+    assert.ok(ctx.deadVideoIds.has('AAAAAAAAAAA') && ctx.deadVideoIds.has('BBBBBBBBBBB'));
+    assert.equal(ctx.pdfFailureStreak.get('youtube'), 0, 'success reset; permanent never counted');
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('paceYoutubeExtraction: min interval with jitter, zero disables', async () => {
+  let now = 100000;
+  const sleeps = [];
+  const ctx = { ytPacingMs: 10000, nowFn: () => now, randomFn: () => 0, sleepFn: async (ms) => { sleeps.push(ms); now += ms; } };
+  assert.equal(await documentary.paceYoutubeExtraction(ctx), 0, 'first extraction never waits');
+  now += 3000;
+  assert.equal(await documentary.paceYoutubeExtraction(ctx), 7000, 'waits out the 10s interval');
+  assert.deepEqual(sleeps, [7000]);
+  const off = { ytPacingMs: 0, nowFn: () => now, sleepFn: async () => { throw new Error('must not sleep'); } };
+  assert.equal(await documentary.paceYoutubeExtraction(off), 0);
 });
 
 test('fetchYoutubeDirectClipPdf: a failed URL is dead for the build — the re-source round never re-downloads it', async () => {
