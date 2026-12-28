@@ -26,6 +26,7 @@ const remotionStream = require('../lib/remotionStream');
 const { cleanGeneratedCode, runProcess, adaptiveRemotionConcurrency, inferWithMuse, createFrameProgressReporter, readStageCheckpoint, writeStageCheckpoint } = require('../lib/museBridgeInfer');
 const memoryJanitor = require('../lib/memoryJanitor');
 const directorEdit = require('../lib/directorEdit');
+const { resolveGenreStyle } = require('../lib/genreStyle');
 const {
   SCENE_LAYOUTS,
   SAFE_ZONES,
@@ -4914,6 +4915,12 @@ async function render(job, scriptText, workDir, options = {}) {
 
   const normalizedShots = normalizeShots(plan.shots, totalFrames, { title: job.title || 'Documentary', topicTag: plan.topicTag || '', channel: job.channel || {} });
 
+  // Subject-native genre style (Dec 28): resolved once from
+  // genre/niche/channel/title/topicTag/script and hard-constrains
+  // director blueprint, hero codegen, Visual DNA and layout planning.
+  const genreStyle = resolveGenreStyle(job, { topicTag: plan.topicTag || '', scriptText: narration });
+  log.info(`[documentary] Job ${job.jobId}: genre style ${genreStyle.id} (${genreStyle.label}) — editing constrained to subject world`);
+
   // Director edit (Dec 27, balanced): ONE blueprint call after shots
   // planning, before media, so hero scenes drive their media query.
   // Checkpointed by input digest; any failure = no heroes, disclosed,
@@ -4935,7 +4942,7 @@ async function render(job, scriptText, workDir, options = {}) {
     let savedBlueprint = null;
     try {
       const parsed = JSON.parse(fs.readFileSync(blueprintPath, 'utf8'));
-      if (parsed?.digest === inputDigest && Array.isArray(parsed.heroes)) savedBlueprint = parsed;
+      if (parsed?.digest === inputDigest && Array.isArray(parsed.heroes) && parsed.genreId === genreStyle.id) savedBlueprint = parsed;
     } catch { /* ignore */ }
     if (savedBlueprint) {
       directorState.heroes = savedBlueprint.heroes;
@@ -4962,6 +4969,7 @@ async function render(job, scriptText, workDir, options = {}) {
             budget: directorState.budget,
             recentIdeas,
             channelName,
+            genreStyle,
           }),
           responseFormat: directorEdit.BLUEPRINT_SCHEMA,
           jobId: job.jobId,
@@ -4978,11 +4986,13 @@ async function render(job, scriptText, workDir, options = {}) {
           candidateIndices,
           budget: directorState.budget,
           recentIdeas,
+          genreStyle,
         });
         directorState.heroes = normalized.heroes;
         directorState.dropped = normalized.dropped;
         writeJsonAtomic(blueprintPath, {
           digest: inputDigest,
+          genreId: genreStyle.id,
           budget: directorState.budget,
           heroes: directorState.heroes,
           dropped: directorState.dropped,
@@ -5084,6 +5094,7 @@ async function render(job, scriptText, workDir, options = {}) {
     headerText: plan.headerText || job.title || '',
     stylePreset: plan.stylePreset || job.documentaryOptions?.stylePreset || '',
     creativeDirection: plan.creativeDirection || null,
+    genreStyle,
   });
   const editorialShots = planEditorialShots(resolvedShots, visualDNA);
   // Director heroes were planned against normalizedShots indices;
@@ -5369,6 +5380,11 @@ async function render(job, scriptText, workDir, options = {}) {
 
   const manifestPath = stampDocumentaryManifest(rawVideo, {
     jobId: job.jobId,
+    genreId: genreStyle.id,
+    themeId: visualDNA.themeId,
+    fontId: visualDNA.fontId,
+    styleGrammar: visualDNA.styleGrammar,
+    openerGrammar: visualDNA.openerGrammar,
     topicTag: plan.topicTag || '',
     headerText: plan.headerText || '',
     voice,

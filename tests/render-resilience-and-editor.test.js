@@ -343,10 +343,11 @@ test('documentaryEditor enforces multi-zone positioning, real SVG data_chart/map
   // planned[3] (the Ken Burns still) stays Remotion here — not for its
   // camera move (slow-zoom stills go to ffmpeg now, Dec 1 routing fix,
   // pinned directly in hybrid-render.test.js) but because the planner
-  // gave it the animated ink_bleed transition in this 6-shot context.
+  // gave it an animated transition in this 6-shot context (genre
+  // style Dec 28: engineering forbids ink_bleed, remaps to snap_zoom).
   assert.equal(hybrid.classifyShot({ ...planned[1], assetPath: 'footage/calm.mp4' }).mode, 'ffmpeg', 'idle static clip goes to ffmpeg');
   assert.equal(hybrid.classifyShot({ ...planned[3], assetPath: 'images/still.jpg' }).mode, 'remotion', 'animated transition stays on Remotion even on a slow-zoom still');
-  assert.match(hybrid.classifyShot({ ...planned[3], assetPath: 'images/still.jpg' }).reason, /animated transition \(ink_bleed\)/);
+  assert.match(hybrid.classifyShot({ ...planned[3], assetPath: 'images/still.jpg' }).reason, /animated transition \(snap_zoom\)/);
   assert.equal(hybrid.classifyShot({ ...planned[0], assetPath: 'footage/ship.mp4' }).mode, 'remotion', 'map_route goes to Remotion');
   assert.equal(hybrid.classifyShot({ ...planned[2], assetPath: 'images/hull.jpg' }).mode, 'remotion', 'data_chart goes to Remotion');
   // Legacy process_flow upgrades to spatial process_diagram
