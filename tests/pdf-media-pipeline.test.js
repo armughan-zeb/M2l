@@ -1272,7 +1272,7 @@ test('normalizeShots anchors scene-only queries to the niche (VE023 case)', () =
   assert.equal(shots[2].query, 'GTA VI bank teller glancing up from computer screen');
 });
 
-test('buildShotsPlanMessages: every query must name the niche, video shots must carry sourceUrl', () => {
+test('buildShotsPlanMessages: every query must name the niche, video shots carry clipQuery not invented URLs', () => {
   const msgs = documentary.buildShotsPlanMessages({
     title: 'GTA VI: Inside Leonida',
     scriptText: 'Lucia and Jason drive through Leonida as the sun sets over Vice City.',
@@ -1283,8 +1283,8 @@ test('buildShotsPlanMessages: every query must name the niche, video shots must 
   assert.match(msgs, /NICHE ANCHOR IN EVERY QUERY/);
   assert.match(msgs, /niche anchor for this video is "GTA VI"/);
   assert.match(msgs, /NEVER write a scene-only query/);
-  assert.match(msgs, /VIDEO SHOTS CARRY THEIR CLIP URL \(`sourceUrl`\)/);
-  assert.match(msgs, /Official trailer\/source URLs first/);
+  assert.match(msgs, /VIDEO SHOTS CARRY A SHORT CLIP QUERY \(`clipQuery`\)/);
+  assert.match(msgs, /Do NOT invent YouTube URLs/);
   // A non-niche video gets the generic rule, not a GTA anchor.
   const panama = documentary.buildShotsPlanMessages({
     title: 'The Panama Canal',

@@ -389,8 +389,8 @@ test('stop-on-429: the source stays stopped for the rest of the job', async () =
   try {
     let commonsCalls = 0;
     const { calls } = await resolveWithStubs(dir, [
-      shot(0, 'gta vi leonida map', 'hook'),
-      shot(1, 'gta vi streets', 'context'),
+      shot(0, 'gta vi leonida map', 'hook', 8, { kind: 'video' }),
+      shot(1, 'gta vi streets', 'context', 8, { kind: 'video' }),
     ], {
       mediaPlan: { youtubeUrls: ['https://www.youtube.com/watch?v=dQw4w9WgXcQ'] },
       stubs: {
