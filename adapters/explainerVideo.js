@@ -21,6 +21,7 @@ const { spawn } = require('child_process');
 const log = require('../lib/log');
 const { writeJsonAtomic } = require('../lib/config');
 const { resolveVideoStyle, resolveVideoMode } = require('../lib/videoStyle');
+const { parseJsonOutput } = require('../lib/command');
 
 const ENGINE_ROOT = path.join(__dirname, '..', 'explainer-video');
 let ensureDepsPromise = null;
@@ -279,7 +280,7 @@ async function render(job, scriptText, workDir, options = {}) {
     options.onProgress?.(25, `Extracting ${styleId} reference frames`);
     const out = await runNodeWithBrowserRetry(path.join(ENGINE_ROOT, 'scripts', 'extract-reference-frames.mjs'),
       [styleId, '--aspect', mode.aspect], { cwd: ENGINE_ROOT, onProgress: options.onProgress, signal: options.signal });
-    referenceFrames = JSON.parse(out.trim().split('\n').pop());
+    referenceFrames = parseJsonOutput(out) || {};
     log.info(`Explainer reference frames: ${referenceFrames.contact} (cached=${referenceFrames.cached})`);
   }
   const videoPath = path.join(workDir, 'video.mp4');
@@ -297,7 +298,7 @@ async function render(job, scriptText, workDir, options = {}) {
   }
   const out = await runNodeWithBrowserRetry(path.join(ENGINE_ROOT, 'core', 'build-film.mjs'), buildArgs,
     { cwd: ENGINE_ROOT, onProgress: options.onProgress, signal: options.signal });
-  const result = JSON.parse(out.trim().split('\n').pop());
+  const result = parseJsonOutput(out) || {};
   if (!fs.existsSync(videoPath) || fs.statSync(videoPath).size === 0) {
     throw new Error('Explainer render reported success but video.mp4 is missing/empty.');
   }

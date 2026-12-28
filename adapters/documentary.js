@@ -4459,6 +4459,9 @@ async function render(job, scriptText, workDir, options = {}) {
       signal,
       workDir,
       inferFn: options.inferFn,
+      validate: (data) => (Array.isArray(data?.shots) && data.shots.length > 0)
+        ? true
+        : 'Shot plan JSON must contain a non-empty "shots" array.',
     });
     inferRequests.push({ id: reply.id, operation: 'documentary_shots_plan' });
     plan = reply.data;
@@ -4527,6 +4530,9 @@ async function render(job, scriptText, workDir, options = {}) {
           signal,
           workDir,
           inferFn: options.inferFn,
+          // Optional enhancement with a disclosed fixed-layout
+          // fallback: bounded retries, never blocks production long.
+          maxAttempts: 2,
         });
         inferRequests.push({ id: reply.id, operation: 'documentary_director_blueprint' });
         const normalized = directorEdit.normalizeBlueprint(reply.data, {

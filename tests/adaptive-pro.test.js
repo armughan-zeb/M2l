@@ -58,7 +58,9 @@ test('plan designs batches in parallel, retries a failed batch, enforces variety
     {mode: 'shorts', width: 1080, height: 1920}, workDir, {inferFn});
   assert.ok(max > 1, 'design batches overlapped, max in flight ' + max);
   assert.equal(stats.batches, 3);
-  assert.equal(stats.retriedBatches, 1);
+  // Persistent inference retry absorbs the hiccup inside inferWithMuse,
+  // so no outer batch retry round is needed anymore.
+  assert.equal(stats.retriedBatches, 0);
   assert.ok(stats.maxInFlight > 1);
   // Variety: Muse returned hero/mesh-gradient for every beat.
   for (let i = 1; i < list.length; i++)
@@ -100,7 +102,8 @@ test('adaptive long script sections write in parallel, order + budgets preserved
   };
   const out = await generateAdaptiveScriptParallel(job, tmp(), {inferFn});
   assert.ok(max > 1 && max <= 4, 'sections overlapped within pool cap, max ' + max);
-  assert.equal(out.parallel.retried, 1);
+  // Section hiccup absorbed by persistent inference retry.
+  assert.equal(out.parallel.retried, 0);
   assert.deepEqual(out.sections.map(s => s.label), plans.map(p => p.label));
   const positions = plans.map(p => out.scriptText.indexOf(p.label.replace(/\s/g, '') + '0'));
   assert.deepEqual([...positions].sort((a, b) => a - b), positions, 'script order deterministic');
@@ -178,6 +181,8 @@ test('plan validates beats before caching, recovers malformed batch via retry, a
   const stats = await plan({jobId: 'pro-validate-before-cache', title: 'Vidnets Automation'}, list,
     {mode: 'shorts', width: 1080, height: 1920}, workDir, {inferFn});
   assert.equal(firstBatchAttempts, 2, 'malformed batch must be retried rather than cached');
-  assert.equal(stats.retriedBatches, 1);
+  // Persistent inference retry absorbs the hiccup inside inferWithMuse,
+  // so no outer batch retry round is needed anymore.
+  assert.equal(stats.retriedBatches, 0);
   assert.equal(new Set(list.map(s => s.visual.toLowerCase())).size, list.length, 'disambiguated visuals remain unique');
 });

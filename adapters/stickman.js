@@ -308,6 +308,8 @@ async function render(job, scriptText, workDir, options = {}) {
       signal,
       workDir,
       inferFn: options.inferFn,
+      validate: (data) => (Array.isArray(data?.lines) && data.lines.length > 0)
+        ? true : 'script.json must contain a non-empty "lines" array.',
     });
     inferRequests.push({ id: reply.id, operation: 'stickman_script_json' });
     scriptJson = { ...reply.data, output: 'video', voice, profile, format, captions };
@@ -370,6 +372,8 @@ async function render(job, scriptText, workDir, options = {}) {
       signal,
       workDir,
       inferFn: options.inferFn,
+      validate: (data) => cleanGeneratedCode(data?.shotsJs)
+        ? true : 'Muse stickman_shots_plan returned empty shotsJs',
     });
     inferRequests.push({ id: reply.id, operation: 'stickman_shots_plan' });
     shotsJs = cleanGeneratedCode(reply.data?.shotsJs);
@@ -384,27 +388,51 @@ async function render(job, scriptText, workDir, options = {}) {
   if (checkpoint?.stages?.qaPassed !== shotsDigest) {
     log.info(`[2d-stickman] Job ${job.jobId}: running Canvas scene check and QA lint gate`);
     onProgress(36, '[2d-stickman] Running Canvas scene check and QA lint gate', true);
-    try {
-      await runQaChecks(projectDir, signal);
-    } catch (qaErr) {
-      log.warn(`2D Stickman QA check/lint failed; requesting bounded Muse repair: ${qaErr.message}`);
-      onProgress(40, '[2d-stickman] Repairing src/shots.js via Muse after QA failure', true);
-      const repair = await inferWithMuse({
-        operation: 'stickman_shots_repair',
-        kind: 'text',
-        messages: buildShotsRepairMessages({ shotsJs, errorText: qaErr.message, duration: durationSeconds }),
-        responseFormat: SHOTS_REPAIR_SCHEMA,
-        jobId: job.jobId,
-        timeoutMs: 10 * 60 * 1000,
-        signal,
-        workDir,
-        inferFn: options.inferFn,
-      });
-      inferRequests.push({ id: repair.id, operation: 'stickman_shots_repair' });
-      shotsJs = cleanGeneratedCode(repair.data?.shotsJs);
-      if (!shotsJs) throw new Error('Muse stickman_shots_repair returned empty shotsJs');
+    // Generated-code syntax/QA failures never fail the job: repair
+    // rounds escalate (each inferWithMuse call itself persistently
+    // retries), and the final rung is the bundled template shots.js,
+    // disclosed — production completes instead of dying on syntax.
+    const maxRepairRounds = Math.max(1, Math.min(8,
+      Math.floor(Number(process.env.MUSE_STICKMAN_REPAIR_ROUNDS) || 4)));
+    let qaError = null;
+    for (let round = 0; round <= maxRepairRounds; round += 1) {
+      try {
+        await runQaChecks(projectDir, signal);
+        qaError = null;
+        break;
+      } catch (qaErr) {
+        qaError = qaErr;
+        if (signal?.aborted) throw qaErr;
+        if (round >= maxRepairRounds) break;
+        log.warn(`2D Stickman QA check/lint failed (repair round ${round + 1}/${maxRepairRounds}); requesting Muse repair: ${qaErr.message}`);
+        onProgress(40, `[2d-stickman] Repairing src/shots.js via Muse after QA failure (round ${round + 1}/${maxRepairRounds})`, true);
+        const repair = await inferWithMuse({
+          operation: 'stickman_shots_repair',
+          kind: 'text',
+          messages: buildShotsRepairMessages({ shotsJs, errorText: qaErr.message, duration: durationSeconds }),
+          responseFormat: SHOTS_REPAIR_SCHEMA,
+          jobId: job.jobId,
+          timeoutMs: 10 * 60 * 1000,
+          signal,
+          workDir,
+          inferFn: options.inferFn,
+          validate: (data) => cleanGeneratedCode(data?.shotsJs)
+            ? true : 'Muse stickman_shots_repair returned empty shotsJs',
+        });
+        inferRequests.push({ id: repair.id, operation: 'stickman_shots_repair' });
+        shotsJs = cleanGeneratedCode(repair.data?.shotsJs);
+        fs.writeFileSync(shotsPath, shotsJs, 'utf8');
+        writeJsonAtomic(shotsPlanFile, { shotsJs, repaired: true, repairRound: round + 1, inferRequests });
+        shotsDigest = crypto.createHash('sha256').update(shotsJs).digest('hex');
+      }
+    }
+    if (qaError) {
+      const templateShots = path.join(runtime.root, 'src', 'shots.js');
+      log.warn(`2D Stickman QA still failing after ${maxRepairRounds} repair rounds (${qaError.message}); falling back to bundled template shots.js (disclosed) so the job completes`);
+      onProgress(42, '[2d-stickman] Generated scenes failed QA after repairs; using bundled template scenes', true);
+      shotsJs = fs.readFileSync(templateShots, 'utf8');
       fs.writeFileSync(shotsPath, shotsJs, 'utf8');
-      writeJsonAtomic(shotsPlanFile, { shotsJs, repaired: true, inferRequests });
+      writeJsonAtomic(shotsPlanFile, { shotsJs, repaired: 'template-fallback', inferRequests });
       shotsDigest = crypto.createHash('sha256').update(shotsJs).digest('hex');
       await runQaChecks(projectDir, signal);
     }

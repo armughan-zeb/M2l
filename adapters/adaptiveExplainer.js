@@ -172,7 +172,8 @@ async function plan(job,scenes,orientation,workDir,options) {
           'Create 3 to 12 layers each, back to front. Every layout unique; no templates, host or generated footage. Explain the verb, only supported facts, keep copy short.',
           'Types: text, rect, ring, disk, line or path (d is a pure SVG path on 0..100 viewBox). Color is six-digit hex. Centers x,y in percent, w,h percentages in (0,100]. Keep text inside and separated. Distinct motion per element: draw, pop, slide, grow, type, spin, pulse, lift, shrink. cue is the zero-based word index triggering it. Stagger movement throughout; something moves every second.',
           'Canvas excludes captions. For beats with a source the real screenshot is displayed in a browser frame above (portrait) or left (landscape); design the complementary graphic in the remaining space. A real logo, when supplied, renders as a logo chip. Never draw fake UI or a fake logo, never invent statistics.'
-        ].join(' ')},{role:'user',content:JSON.stringify(input)}]});
+        ].join(' ')},{role:'user',content:JSON.stringify(input)}],
+        validate:(d)=>{ validateBatch(d); return true; }});
       data=answer.data;
       designs=validateBatch(data);
       writeJsonAtomic(file,data);

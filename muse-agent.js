@@ -1580,7 +1580,12 @@ async function startCommand(args) {
     log.warn(`Saved-job resume probe failed at startup (${error.message}); daemon keeps polling and will resume it locally`);
     resumed = { deferred: true, jobId: savedJob?.jobId };
   }
-  if (resumed?.skipped) {
+  if (resumed?.supabaseResume) {
+    // Supabase-sourced saved job: no CMS probe (it 404s and looped
+    // ~40 min on PM001). The poll loop reclaims it via Supabase.
+    log.info(`Saved job ${resumed.jobId} is Supabase-sourced; reclaiming via Supabase queue from checkpoint`);
+    current = null;
+  } else if (resumed?.skipped) {
     // Another executor owns the saved job (e.g. an external runner, or a
     // previous daemon that is still alive). Not settled — the owner will
     // clear the marker when it finishes, and the poll loop below keeps
@@ -1614,7 +1619,14 @@ async function startCommand(args) {
     // the previous run may have failed to report its failure to a down
     // CMS, so the marker is still there and the job must be re-attached
     // (executeJob reuses its checkpoints) before anything new is claimed.
-    if (config.readActiveJob()) {
+    const activeMarker = config.readActiveJob();
+    // Supabase-sourced marker + Supabase queue configured: do NOT enter
+    // the CMS resume loop — fall through to claimNext({preferJobId})
+    // below, which reclaims the lease and resumes from checkpoints.
+    const supabaseResumePending = Boolean(activeMarker?.supabaseClaim)
+      && args['no-supabase-queue'] !== true
+      && supabaseQueueClient.resolveSupabaseQueueConfig(config).enabled;
+    if (activeMarker && !supabaseResumePending) {
       let retry = null;
       try {
         // Two probes per iteration, then resumeActiveJob runs the saved
@@ -1648,6 +1660,15 @@ async function startCommand(args) {
         resumeFailures += 1;
         const delay = retryDelayMs(resumeFailures - 1, { baseMs: pollMs, maxMs: retryOptions.maxMs });
         log.warn(`Saved-job resume skipped for job ${retry.jobId} (already running under pid ${retry.executorPid}); re-attempting in ${Math.round(delay / 1000)}s — saved work retained`);
+        await sleep(delay, abort.signal);
+        continue;
+      }
+      if (retry?.supabaseResume) {
+        // Supabase queue not configured right now: wait for it instead
+        // of probing the CMS (which has no record of this job).
+        resumeFailures += 1;
+        const delay = retryDelayMs(resumeFailures - 1, { baseMs: pollMs, maxMs: retryOptions.maxMs });
+        log.warn(`Saved job ${retry.jobId} is Supabase-sourced but the Supabase queue is not configured; waiting ${Math.round(delay / 1000)}s — saved work retained`);
         await sleep(delay, abort.signal);
         continue;
       }

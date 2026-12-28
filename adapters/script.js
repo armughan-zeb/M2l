@@ -513,6 +513,12 @@ async function generateScript(job, workDir, { signal, onDetail, onProgress, infe
     signal,
     inferFn,
     json: false,
+    // Validation is part of the persistent retry: an unusable script
+    // re-asks with the exact validation error instead of failing.
+    validate: (data) => {
+      const c = validateScript(String(data || '').trim(), job);
+      return c.ok ? true : `${c.error}. Muse returned unusable narration.`;
+    },
   });
 
   const scriptText = String(reply.data || '').trim();
