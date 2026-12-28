@@ -152,3 +152,38 @@ test('executeSupabaseJob aborts safely when lease is lost (not_owner) without fa
   assert.equal(calls.includes('complete'), false);
   assert.equal(calls.includes('fail'), false);
 });
+
+test('createSupabaseQueueClient falls back to CMS relay on direct timeout and respects cooldown', async () => {
+  const hitUrls = [];
+  const cooldownMap = new Map();
+  const token = 'muse_relay_fallback_test_token_123456';
+  const client = sbClientLib.createSupabaseQueueClient({
+    functionUrl: 'https://blocked.supabase.co/functions/v1/muse-queue',
+    relayUrl: 'https://cms.vidnets.com/api/muse/agent/supabase-queue',
+    publishableKey: 'sb_pub_test',
+    token,
+    cooldownMap,
+    directCooldownMs: 60_000,
+    fetchImpl: async (url) => {
+      hitUrls.push(url);
+      if (String(url).includes('blocked.supabase.co')) {
+        const err = new Error('The operation was aborted due to timeout');
+        err.name = 'TimeoutError';
+        throw err;
+      }
+      return { ok: true, status: 200, json: async () => ({ ok: true, job: null, retryAfterMs: 20000 }) };
+    }
+  });
+  const r1 = await client.claimNext();
+  assert.equal(r1.ok, true);
+  assert.equal(client.getLastTransport(), 'relay');
+  assert.deepEqual(hitUrls, [
+    'https://blocked.supabase.co/functions/v1/muse-queue',
+    'https://cms.vidnets.com/api/muse/agent/supabase-queue'
+  ]);
+
+  // Second call skips blocked direct URL during cooldown.
+  hitUrls.length = 0;
+  await client.claimNext();
+  assert.deepEqual(hitUrls, ['https://cms.vidnets.com/api/muse/agent/supabase-queue']);
+});

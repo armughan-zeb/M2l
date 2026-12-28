@@ -19,6 +19,8 @@
 const fs = require('fs');
 const os = require('os');
 const path = require('path');
+const dns = require('dns');
+if (typeof dns.setDefaultResultOrder === 'function') dns.setDefaultResultOrder('ipv4first');
 
 function applyEarlyWorkerDir(argv = process.argv.slice(2), env = process.env) {
   let workerDir = String(env.MUSE_WORKER_DIR || '').trim();
@@ -775,7 +777,7 @@ async function startCommand(args) {
   if (args.auto === true || args.autonomous === true || args['auto-loop'] === true) {
     process.env.MUSE_AUTO_LOOP = '1';
   }
-  const { saved, token: workerToken, client } = requireClient();
+  const { saved, token: workerToken, baseUrl: cmsBaseUrl, client } = requireClient();
   if (pinnedAgentId && saved.agentId !== pinnedAgentId) {
     throw new Error('Worker identity mismatch. Restore the paired configuration before starting.');
   }
@@ -1805,7 +1807,8 @@ async function startCommand(args) {
         sbClient = supabaseQueueClient.createSupabaseQueueClient({
           functionUrl: sbCfg.functionUrl,
           publishableKey: sbCfg.publishableKey,
-          token: workerToken || saved.token
+          token: workerToken || saved.token,
+          relayUrl: cmsBaseUrl ? `${cmsBaseUrl}${sbCfg.relayPath || '/api/muse/agent/supabase-queue'}` : ''
         });
         const gitMeta = repoUpdater ? repoUpdater.getMeta() : { branch: '', commit: '' };
         const activeLocal = config.readActiveJob();
