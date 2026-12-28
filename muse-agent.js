@@ -963,6 +963,17 @@ async function startCommand(args) {
   // 3-hour CMS outage ran ~70 fallback attempts with zero log lines.
   let lastDriveScanSummary = '';
   let drivePassRunning = false;
+  // Loop-busy activity (Dec 28, 2026): the poll loop awaits
+  // DeliveryRecovery/autocontinue passes before stamping a poll
+  // attempt; the watchdog must read that as busy-scan, not wedge
+  // (a wake cannot interrupt those awaits). Cleared each iteration;
+  // capped in isWatchdogIdle so a true wedge still restarts.
+  let loopBusySinceMs = 0;
+  let loopBusyLabel = '';
+  const markLoopBusy = (label) => {
+    if (!loopBusySinceMs) { loopBusySinceMs = Date.now(); loopBusyLabel = label; }
+  };
+  const clearLoopBusy = () => { loopBusySinceMs = 0; loopBusyLabel = ''; };
   const discoverDriveCandidate = async ({ preferTaskIds = [], preferTitles = [], onlyPreferred = false } = {}) => {
     let savedDrive = driveClient.loadSavedDriveConfig();
     if (!savedDrive.clientId || !savedDrive.refreshToken) {
@@ -1032,6 +1043,13 @@ async function startCommand(args) {
   // what the next pass uses, so starting a second one would only
   // stack sheet reads. Returns the scan promise for awaiters.
   const startDriveScan = (opts = {}) => {
+    // Supabase queue owns claiming (Dec 28): a sheet scan whose
+    // candidate can never be claimed (tryDriveCloudQueuePass refuses
+    // under Supabase) is pure Sheets quota burn — startup/warm scans
+    // included. Sheets fallback opt-in re-enables it.
+    if (args['no-supabase-queue'] !== true && supabaseQueueClient.isConfigured(config) && process.env.MUSE_ALLOW_SHEETS_FALLBACK !== '1') {
+      return Promise.resolve(null);
+    }
     driveScan = discoverDriveCandidate(opts)
       .then(candidate => { driveCandidate = candidate; })
       .catch(error => log.warn('[DriveFallback] Drive queue scan failed: ' + error.message))
@@ -1508,6 +1526,7 @@ async function startCommand(args) {
       drivePassRunning: drivePassRunning || Boolean(driveScan),
       claimsPaused,
       workRoot: config.WORK_ROOT,
+      loopBusySinceMs,
     });
     const pollAgeMs = Date.now() - Math.max(lastPollAttemptAt, lastPollSuccessAt, daemonStartedAt);
     if (cmsWasOffline || (isIdle && pollAgeMs > 30_000)) {
@@ -1607,6 +1626,7 @@ async function startCommand(args) {
 
   while (!stopping) {
     if (fatal) break;
+    clearLoopBusy();
 
     // One video at a time: while a Drive pass is executing a job, the
     // poll loop neither resumes the saved job nor claims a CMS job.
@@ -1712,6 +1732,7 @@ async function startCommand(args) {
     // so finish and replay completed deliveries even while claimsPaused is true.
     if (!once && args['no-drive-fallback'] !== true && Date.now() - lastFinishedDeliveryAt >= 60_000) {
       lastFinishedDeliveryAt = Date.now();
+      markLoopBusy('DeliveryRecovery');
       void jobRunner.flushCompletedReceipts(client).catch(() => {});
       let orphans = jobRunner.findOrphanedDriveDeliveries(config.WORK_ROOT);
       // Receipt reconciliation FIRST (Dec 18, 2026): masters already
@@ -1811,6 +1832,7 @@ async function startCommand(args) {
       if (deliveredAny) continue;
     }
 
+    clearLoopBusy();
     // A fresh pool heartbeat or real answer also grants readiness without
     // invoking the probe callback. Mirror the actual result in both paths.
     claimsPaused = !await refreshInboxHealth();
@@ -1842,8 +1864,10 @@ async function startCommand(args) {
       const stuckWork = autocontinue.orderStuckWork({ orphans, stuckJobs });
       if (stuckWork.total > 0) {
         lastStuckDivertAt = Date.now();
+        markLoopBusy('Autocontinue');
         log.info(`[Autocontinue] ${stuckWork.total} stuck job(s) before any new claim: ${stuckWork.items.map(i => `${i.kind} ${i.taskId || i.jobId} "${i.title || ''}"`).join('; ')}`);
         const ranDrive = await tryDriveCloudQueuePass('Autocontinue stuck work', { preferTaskIds: stuckWork.taskIds, preferTitles: stuckWork.titles, onlyPreferred: true });
+        clearLoopBusy();
         if (ranDrive) {
           if (once) break;
           continue;
