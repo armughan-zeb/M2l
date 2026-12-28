@@ -62,6 +62,8 @@ const { startResidentInbox, probeInbox, createInboxReadiness } = require('./lib/
 const { resolveVideoStyle, resolveVideoMode, ENGINES } = require('./lib/videoStyle');
 const driveClient = require('./lib/driveClient');
 const driveQueue = require('./lib/driveQueue');
+const supabaseQueueClient = require('./lib/supabaseQueueClient');
+const supabaseJobRunner = require('./lib/supabaseJobRunner');
 const autocontinue = require('./lib/autocontinue');
 const { runMemoryJanitor } = require('./lib/memoryJanitor');
 const { isWatchdogIdle, decideWatchdogAction } = require('./lib/watchdogIdle');
@@ -1024,6 +1026,7 @@ async function startCommand(args) {
 
   const tryDriveCloudQueuePass = async (reasonLabel, { awaitScan = false, preferTaskIds = [], preferTitles = [], onlyPreferred = false, onlyExistingMaster = false } = {}) => {
     if (args['no-drive-fallback'] === true || stopping || abort.signal.aborted) return false;
+    if (args['no-supabase-queue'] !== true && supabaseQueueClient.isConfigured(config) && process.env.MUSE_ALLOW_SHEETS_FALLBACK !== '1') return false;
     if (!onlyExistingMaster && (claimsPaused || lastActiveState === false)) return false;
     if (drivePassRunning) {
       log.info(`[DriveFallback] ${reasonLabel}: a Drive pass is already running — skipping this attempt`);
@@ -1326,6 +1329,10 @@ async function startCommand(args) {
       if (response.updateRequest) {
         repoUpdater.queue(response.updateRequest).catch(error => log.warn('Update acknowledgement failed: ' + error.message));
       }
+      if (response.supabaseQueue) {
+        try { supabaseQueueClient.syncFromHeartbeat(config, response.supabaseQueue); }
+        catch { /* non-fatal */ }
+      }
       if (response.resumeClaimsRequest?.id) {
         pendingResumeClaimsReqId = String(response.resumeClaimsRequest.id);
         resetCmsBreaker();
@@ -1449,6 +1456,10 @@ async function startCommand(args) {
       // The timer may warm a scan and wake the poll loop. Only the loop
       // can claim. Otherwise jobs/next and a timer claim can both succeed.
       if (claimsPaused || lastActiveState === false || config.readActiveJob()) return;
+      if (args['no-supabase-queue'] !== true && supabaseQueueClient.isConfigured(config) && process.env.MUSE_ALLOW_SHEETS_FALLBACK !== '1') {
+        pollRetryWake?.abort();
+        return;
+      }
       if (!driveScan && !driveCandidate && Date.now() >= nextIdleScanAt && process.env.MUSE_AUTO_DRIVE_QUEUE !== '0') startDriveScan();
       pollRetryWake?.abort();
     }, drivePassIntervalMs);
@@ -1767,6 +1778,109 @@ async function startCommand(args) {
         }
       }
     }
+    // Direct Supabase Queue (laptop-off ready, 0 Google Sheets reads, fair scheduling):
+    // When configured (via env or auto-synced CMS heartbeat), claim straight from Supabase
+    // before touching CMS /jobs/next or Google Sheets.
+    const sbCfg = args['no-supabase-queue'] !== true ? supabaseQueueClient.resolveSupabaseQueueConfig(config) : { enabled: false };
+    if (sbCfg.enabled) {
+      let sbClient;
+      let sbRes;
+      try {
+        sbClient = supabaseQueueClient.createSupabaseQueueClient({
+          functionUrl: sbCfg.functionUrl,
+          publishableKey: sbCfg.publishableKey,
+          token: saved.token
+        });
+        const gitMeta = repoUpdater ? repoUpdater.getMeta() : { branch: '', commit: '' };
+        const activeLocal = config.readActiveJob();
+        lastPollAttemptAt = Date.now();
+        sbRes = await sbClient.claimNext({
+          leaseSeconds: Math.max(120, Math.min(3600, Number(process.env.MUSE_SUPABASE_LEASE_SECONDS) || 600)),
+          preferJobId: activeLocal?.supabaseClaim?.jobId || null,
+          pollState: {
+            claimsPaused,
+            lastPollAttemptAt,
+            lastPollSuccessAt,
+            pollFailures,
+            gitBranch: gitMeta.branch,
+            gitCommit: gitMeta.commit
+          }
+        });
+        lastPollSuccessAt = Date.now();
+        pollFailures = 0;
+      } catch (sbErr) {
+        if (sbErr.status === 401) {
+          fatal = new Error('This worker credential was revoked on Supabase queue. Run "node muse-agent.js pair".');
+          abort.abort();
+          break;
+        }
+        pollFailures += 1;
+        const delay = retryDelayMs(pollFailures - 1, { baseMs: Math.max(5000, pollMs), maxMs: 60000 });
+        log.warn(`[SupabaseQueue] Claim failed (attempt ${pollFailures}: ${sbErr.message}); retrying in ${Math.round(delay / 1000)}s`);
+        await sleep(delay, abort.signal);
+        continue;
+      }
+
+      if (sbRes?.job) {
+        let savedDrive = driveClient.loadSavedDriveConfig();
+        if (!savedDrive.clientId || !savedDrive.refreshToken) {
+          await syncDriveCredentialsFromCms({ force: true }).catch(() => {});
+          savedDrive = driveClient.loadSavedDriveConfig();
+        }
+        if (!savedDrive.clientId || !savedDrive.refreshToken) {
+          log.warn('[SupabaseQueue] Drive credentials missing on worker; failing job as transient until Drive is connected');
+          await sbClient.fail({
+            jobId: sbRes.job.id,
+            leaseToken: sbRes.job.leaseToken,
+            error: 'Drive credentials not connected on worker',
+            transient: true,
+            retryAfterSeconds: 120
+          }).catch(() => {});
+          await sleep(15000, abort.signal);
+          continue;
+        }
+        const drive = driveClient.createDriveClient(savedDrive);
+        current = { jobId: sbRes.job.id, stage: 'claimed', progress: 0, detail: sbRes.job.title };
+        log.info(`[SupabaseQueue] Claimed ${sbRes.job.taskId || sbRes.job.id}: ${sbRes.job.title}${sbRes.recovered ? ' (resumed)' : ''}`);
+        try {
+          try { runMemoryJanitor({ activeJobIds: [sbRes.job.id] }); } catch { /* never blocks */ }
+          const execRes = await supabaseJobRunner.executeSupabaseJob({
+            sbClient,
+            drive,
+            creds: savedDrive,
+            remoteJob: sbRes.job,
+            workerName: saved.agentName || 'Muse Worker',
+            signal: abort.signal,
+            leaseSeconds: Math.max(120, Math.min(3600, Number(process.env.MUSE_SUPABASE_LEASE_SECONDS) || 600)),
+            onProgress: (jobObj, detail) => {
+              current = { jobId: jobObj.jobId, stage: 'Supabase', progress: Number(String(detail).match(/(\d{1,3})%/)?.[1]) || 0, detail };
+            }
+          });
+          if (execRes.completed) {
+            log.info(`[SupabaseQueue] Completed ${sbRes.job.taskId || sbRes.job.id} → Drive ${execRes.completed.fileId}`);
+          } else if (execRes.leaseLost) {
+            log.warn(`[SupabaseQueue] Lease lost on ${sbRes.job.id}: ${execRes.error}`);
+          } else if (!execRes.interrupted) {
+            log.warn(`[SupabaseQueue] Failed ${sbRes.job.id} (transient=${execRes.transient}): ${execRes.error}`);
+          }
+        } finally {
+          current = null;
+        }
+        if (once) break;
+        await sleep(Math.max(1000, Number(sbRes.retryAfterMs) || 2000), abort.signal);
+        continue;
+      }
+
+      if (once) break;
+      // Do NOT fall back to scanning Google Sheets when Supabase queue is active
+      // unless explicitly opted in (keeps Sheets reads at 0 across the entire fleet).
+      if (process.env.MUSE_ALLOW_SHEETS_FALLBACK !== '1') {
+        const waitMs = Math.max(3000, Math.min(60000, Number(sbRes?.retryAfterMs) || 20000));
+        await sleep(waitMs, abort.signal);
+        continue;
+      }
+    }
+
     lastPollAttemptAt = Date.now();
     let claim;
     try {
