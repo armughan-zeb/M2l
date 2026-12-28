@@ -1744,6 +1744,34 @@ async function startCommand(args) {
       let deliveredAny = false;
       for (const orphan of orphans) {
         if (stopping || abort.signal.aborted) break;
+        // Supabase-sourced finished masters (Dec 28 PM001): no sheet
+        // row exists for the claim pass below, so deliver directly
+        // from the drive-job identity, first, before any new claim.
+        // Transient failure parks with backoff inside the runner.
+        if (orphan.source === 'supabase' && orphan.channelFolderId) {
+          try {
+            const savedCreds = driveClient.loadSavedDriveConfig();
+            if (savedCreds?.clientId && savedCreds?.clientSecret && savedCreds?.refreshToken) {
+              log.info(`[DeliveryRecovery] Delivering stranded Supabase master ${orphan.jobId} (${orphan.taskId || '?'}) "${orphan.title || ''}" directly to Google Drive`);
+              current = { jobId: orphan.jobId, stage: 'Drive', progress: 99, detail: 'Delivering finished master to Google Drive' };
+              const activeClaim = config.readActiveJob();
+              const res = await supabaseJobRunner.deliverOrphanedSupabaseMaster({
+                drive: driveClient.createDriveClient(savedCreds),
+                jobId: orphan.jobId,
+                leaseToken: activeClaim?.jobId === orphan.jobId ? (activeClaim.supabaseClaim?.leaseToken || '') : '',
+                signal: abort.signal
+              });
+              if (res?.ok) deliveredAny = true;
+            } else {
+              log.warn(`[DeliveryRecovery] No saved Drive credentials — Supabase master ${orphan.jobId} delivery deferred, retry next cycle`);
+            }
+          } catch (err) {
+            log.warn(`[DeliveryRecovery] Supabase master delivery failed for ${orphan.jobId}: ${err.message}; parked for persistent retry`);
+          } finally {
+            current = null;
+          }
+          continue;
+        }
         if (!String(orphan.jobId || '').startsWith('drv_') && orphan.hasJobPayload) {
           log.info(`[DeliveryRecovery] Delivering finished master ${orphan.jobId}${orphan.taskId ? ` (${orphan.taskId})` : ''} "${orphan.title || ''}" directly to Google Drive`);
           try {
@@ -1763,7 +1791,8 @@ async function startCommand(args) {
         }
       }
       if (stopping || abort.signal.aborted) break;
-      const drvOrphans = orphans.filter(o => String(o.jobId || '').startsWith('drv_') || !o.hasJobPayload);
+      const drvOrphans = orphans.filter(o => o.source !== 'supabase'
+        && (String(o.jobId || '').startsWith('drv_') || !o.hasJobPayload));
       if (drvOrphans.length > 0) {
         const orphanWork = autocontinue.orderStuckWork({ orphans: drvOrphans, stuckJobs: [] });
         log.info(`[DeliveryRecovery] ${orphanWork.total} Drive master(s) awaiting upload/receipt: ${orphanWork.items.map(i => `${i.taskId || i.jobId} "${i.title || ''}"`).join('; ')}`);
