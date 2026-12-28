@@ -188,7 +188,7 @@ function buildPollState({ claimsPaused = false, lastPollAttemptAt = 0, lastPollS
   };
 }
 
-function heartbeatInfo(currentJobId = '', current = null, queueSnapshot = null, { logs = null, activePayload = null, gitBranch = '', gitCommit = '', pollState = null } = {}) {
+function heartbeatInfo(currentJobId = '', current = null, queueSnapshot = null, { logs = null, activePayload = null, gitBranch = '', gitCommit = '', pollState = null, supabaseState = null } = {}) {
   // The heartbeat is the second live channel to the CMS (every 20s):
   // besides status/currentJobId it now carries the job's current stage,
   // percent and detail, so the CMS can show live progress even if a
@@ -208,6 +208,14 @@ function heartbeatInfo(currentJobId = '', current = null, queueSnapshot = null, 
     // Lets the CMS distinguish claims-paused / poll-blocked / CMS-down
     // from a dead poller before flagging heartbeat-without-poll.
     info.pollState = buildPollState(pollState);
+  }
+  if (supabaseState && typeof supabaseState === 'object') {
+    info.supabaseState = {
+      enabled: supabaseState.enabled === true,
+      lastClaimAt: supabaseState.lastClaimAt ? new Date(supabaseState.lastClaimAt).toISOString() : null,
+      lastError: String(supabaseState.lastError || '').slice(0, 240),
+      claimsPaused: supabaseState.claimsPaused === true
+    };
   }
   if (currentJobId && current && typeof current.stage === 'string') {
     info.currentStage = current.stage;
@@ -767,7 +775,7 @@ async function startCommand(args) {
   if (args.auto === true || args.autonomous === true || args['auto-loop'] === true) {
     process.env.MUSE_AUTO_LOOP = '1';
   }
-  const { saved, client } = requireClient();
+  const { saved, token: workerToken, client } = requireClient();
   if (pinnedAgentId && saved.agentId !== pinnedAgentId) {
     throw new Error('Worker identity mismatch. Restore the paired configuration before starting.');
   }
@@ -884,6 +892,8 @@ async function startCommand(args) {
   let lastStuckDivertAt = 0;
   let lastIdleDrivePassAt = 0;
   let lastFinishedDeliveryAt = 0;
+  let lastSbClaimAt = 0;
+  let lastSbError = '';
   // Expedited CMS re-probe while offline (Dec 3, 2026): one timer only,
   // so a recovered CMS is noticed within seconds, not on the next 20s
   // heartbeat tick.
@@ -1287,6 +1297,12 @@ async function startCommand(args) {
             lastPollSuccessAt,
             pollFailures,
             active: lastActiveState
+          },
+          supabaseState: {
+            enabled: args['no-supabase-queue'] !== true && supabaseQueueClient.isConfigured(config),
+            lastClaimAt: lastSbClaimAt,
+            lastError: lastSbError,
+            claimsPaused
           }
         }),
         { isStopping: () => stopping, signal: abort.signal }
@@ -1789,7 +1805,7 @@ async function startCommand(args) {
         sbClient = supabaseQueueClient.createSupabaseQueueClient({
           functionUrl: sbCfg.functionUrl,
           publishableKey: sbCfg.publishableKey,
-          token: saved.token
+          token: workerToken || saved.token
         });
         const gitMeta = repoUpdater ? repoUpdater.getMeta() : { branch: '', commit: '' };
         const activeLocal = config.readActiveJob();
@@ -1807,8 +1823,11 @@ async function startCommand(args) {
           }
         });
         lastPollSuccessAt = Date.now();
+        lastSbClaimAt = lastPollSuccessAt;
+        lastSbError = '';
         pollFailures = 0;
       } catch (sbErr) {
+        lastSbError = String(sbErr?.message || sbErr).slice(0, 240);
         if (sbErr.status === 401) {
           fatal = new Error('This worker credential was revoked on Supabase queue. Run "node muse-agent.js pair".');
           abort.abort();
