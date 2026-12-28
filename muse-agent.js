@@ -212,11 +212,13 @@ function heartbeatInfo(currentJobId = '', current = null, queueSnapshot = null, 
     info.pollState = buildPollState(pollState);
   }
   if (supabaseState && typeof supabaseState === 'object') {
+    supabaseState.transport = ['direct', 'relay'].includes(supabaseState.transport) ? supabaseState.transport : '';
     info.supabaseState = {
       enabled: supabaseState.enabled === true,
       lastClaimAt: supabaseState.lastClaimAt ? new Date(supabaseState.lastClaimAt).toISOString() : null,
       lastError: String(supabaseState.lastError || '').slice(0, 240),
-      claimsPaused: supabaseState.claimsPaused === true
+      claimsPaused: supabaseState.claimsPaused === true,
+      transport: supabaseState.transport
     };
   }
   if (currentJobId && current && typeof current.stage === 'string') {
@@ -896,6 +898,7 @@ async function startCommand(args) {
   let lastFinishedDeliveryAt = 0;
   let lastSbClaimAt = 0;
   let lastSbError = '';
+  let lastSbTransport = '';
   // Expedited CMS re-probe while offline (Dec 3, 2026): one timer only,
   // so a recovered CMS is noticed within seconds, not on the next 20s
   // heartbeat tick.
@@ -1304,7 +1307,8 @@ async function startCommand(args) {
             enabled: args['no-supabase-queue'] !== true && supabaseQueueClient.isConfigured(config),
             lastClaimAt: lastSbClaimAt,
             lastError: lastSbError,
-            claimsPaused
+            claimsPaused,
+            transport: lastSbTransport
           }
         }),
         { isStopping: () => stopping, signal: abort.signal }
@@ -1828,6 +1832,7 @@ async function startCommand(args) {
         lastPollSuccessAt = Date.now();
         lastSbClaimAt = lastPollSuccessAt;
         lastSbError = '';
+        lastSbTransport = sbClient.getLastTransport ? sbClient.getLastTransport() : '';
         pollFailures = 0;
       } catch (sbErr) {
         lastSbError = String(sbErr?.message || sbErr).slice(0, 240);
