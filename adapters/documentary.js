@@ -27,6 +27,7 @@ const { cleanGeneratedCode, runProcess, adaptiveRemotionConcurrency, inferWithMu
 const memoryJanitor = require('../lib/memoryJanitor');
 const directorEdit = require('../lib/directorEdit');
 const { resolveGenreStyle } = require('../lib/genreStyle');
+const clipVision = require('../lib/clipVision');
 const {
   SCENE_LAYOUTS,
   SAFE_ZONES,
@@ -3809,6 +3810,11 @@ async function resolveDocumentaryMedia({
     // (rung 'source-pool'), capped per source, never repeated.
     clipSourcePool: [],
     poolWindowsLanded: 0,
+    // Per-clip visual verification (Dec 29): verdict cache by
+    // source+window+tier+subject, decision counts for clip-yield.
+    visionVerdictCache: new Map(),
+    visionCounts: { accept: 0, reject: 0, uncertain: 0, unverified: 0 },
+    visionFrameDir: path.join(rawDir, 'vision-frames'),
     plannedVideoCount: shots.filter((sh) => sh.kind === 'video').length,
     // Anchor tokens: clipQuery words on >40% of video shots
     // (niche anchor, e.g. honey/badger/savanna) prove nothing
@@ -3854,6 +3860,7 @@ async function resolveDocumentaryMedia({
       soundbite: Boolean(shot.soundbite), speaker: shot.speaker || '', hasAudio: Boolean(full.hasAudio),
       licence: full.licence || '', provider: full.provider || '', title: full.title || '',
       matchTier: full.matchTier || '', clipZone: shot.clipZone || '',
+      vision: full.vision || null,
       reused, reusedFromShot, missed: false,
       cause: reused
         ? 'no fresh asset — closest verified reuse'
@@ -3911,6 +3918,7 @@ async function resolveDocumentaryMedia({
         videoId: fetched.videoId || '', hasAudio: Boolean(fetched.hasAudio),
         licence: fetched.licence || '', provider: fetched.provider || '', title: fetched.title || '',
         matchTier: fetched.matchTier || 'exact',
+        vision: fetched.vision || null,
       };
     };
     // Source-pool rung: cut the next non-overlapping window from a
@@ -3956,6 +3964,20 @@ async function resolveDocumentaryMedia({
           entry.nextStartSec += clipDur + 2;
           continue;
         }
+        // Visual verification (Dec 29): pool windows were the
+        // worst wrong-entity source (honey-badger windows for
+        // lion shots). Reject = advance window, next candidate.
+        const poolVision = await clipVision.verifyLandedClipVision({
+          clipFile, clipQuery: clipOpts.clipQuery, query, title: entry.title,
+          source: entry.source, windowStartSec: startSec,
+          stockOk: Boolean(shot.stockOk), matchTier: tier, ctx, rung: 'source-pool',
+        });
+        ctx.visionCounts[poolVision.decision] = (ctx.visionCounts[poolVision.decision] || 0) + 1;
+        if (poolVision.decision === 'reject') {
+          recordAttempt('source-pool', entry.source, `vision-rejected window@${startSec.toFixed(0)}s: ${poolVision.reason}`.slice(0, 160));
+          entry.nextStartSec += clipDur + 2;
+          continue;
+        }
         entry.nextStartSec += clipDur + 2;
         entry.windowsUsed += 1;
         ctx.poolWindowsLanded = (ctx.poolWindowsLanded || 0) + 1;
@@ -3966,7 +3988,7 @@ async function resolveDocumentaryMedia({
           assetType: 'video', assetPath: `footage/shot-${i + 1}.mp4`,
           source: entry.source, videoId: '', hasAudio: false,
           licence: '', provider: 'source-pool', title: entry.title,
-          matchTier: tier,
+          matchTier: tier, vision: poolVision,
         };
       }
       return null;
@@ -3995,13 +4017,59 @@ async function resolveDocumentaryMedia({
       }
     };
 
+    // Per-clip visual verification (Dec 29): a landed clip is
+    // LOOKED at (3-frame contact sheet, one vision call) before
+    // acceptance. Reject-only-clear-mismatch; uncertain and
+    // vision-unavailable accept disclosed (fail-open, never
+    // stalls). Rejection-avoidance ladder: alternate window from
+    // the same source first (re-trim + re-verify, max 2 windows),
+    // then ONE more candidate from the same rung (the fetchers
+    // skip used URLs/IDs, so a re-call lands the next candidate),
+    // then fall through the ladder as before.
+    const verifyFetched = async (rung, fetched) => {
+      let current = fetched;
+      for (let windowTry = 0; windowTry < 2; windowTry += 1) {
+        const vision = await clipVision.verifyLandedClipVision({
+          clipFile, clipQuery: clipOpts.clipQuery, query,
+          title: current.title || '', source: current.source || '',
+          windowStartSec: current.windowStartSec || 0,
+          stockOk: Boolean(shot.stockOk), matchTier: current.matchTier || '',
+          soundbite: Boolean(shot.soundbite), ctx, rung,
+        });
+        ctx.visionCounts[vision.decision] = (ctx.visionCounts[vision.decision] || 0) + 1;
+        if (vision.decision !== 'reject') return { ...current, vision };
+        recordAttempt(rung, current.source, `vision-rejected: ${vision.reason}`.slice(0, 160));
+        log.info(`[documentary] Shot ${i + 1}: ${rung} clip vision-REJECTED (${current.title || current.source}) — ${vision.reason}`);
+        const altStart = (Number(current.windowStartSec) || 0) + clipDur + 2;
+        const canAlt = windowTry === 0 && current.rawPath
+          && Number(current.sourceDurationSec) >= altStart + clipDur;
+        if (!canAlt) return null;
+        const ok = await trimDownloadedClip(current.rawPath, clipFile, clipDur,
+          ctx.renderWidth, ctx.renderHeight,
+          { signal: ctx.signal, label: ` ${rung} vision-alt-window`, startSec: altStart, keepAudio: Boolean(shot.soundbite) });
+        if (!ok || !(await clipFrameGateAccepts(clipFile, ctx, ` ${rung} vision-alt-window`))) return null;
+        log.info(`[documentary] Shot ${i + 1}: ${rung} vision alternate window @${altStart.toFixed(0)}s — re-verifying`);
+        current = { ...current, windowStartSec: altStart };
+      }
+      return null;
+    };
+    const attemptRung = async (rung, fn) => {
+      for (let candidateTry = 0; candidateTry < 2; candidateTry += 1) {
+        const fetched = await runClipRung(rung, fn);
+        if (!fetched) return null;
+        const verified = await verifyFetched(rung, fetched);
+        if (verified) return verified;
+      }
+      return null;
+    };
+
     // Rung 1 — Wikimedia Commons FIRST, exact tier (stockOk
     // generic-acceptable shots may also take the generic tier
     // here; exact candidates rank first inside the pool).
     if (shot.kind !== 'image' && !isPdfSourcePaused(stoppedUntil, 'wikimedia')) {
       try {
         const commonsFn = overrides.commonsClipFn || fetchCommonsClipPdf;
-        const fetched = await runClipRung('commons', () => commonsFn(query, clipFile, rawStem, clipDur, ctx, { ...clipOpts, allowGeneric: Boolean(shot.stockOk) }));
+        const fetched = await attemptRung('commons', () => commonsFn(query, clipFile, rawStem, clipDur, ctx, { ...clipOpts, allowGeneric: Boolean(shot.stockOk) }));
         if (fetched) {
           recordAttempt('commons', fetched.source, 'landed');
           return videoAsset(fetched);
@@ -4027,7 +4095,7 @@ async function resolveDocumentaryMedia({
     if (shot.kind === 'video' && shot.stockOk && !shot.soundbite) {
       try {
         const stockFn = overrides.stockVideoFn || fetchStockVideoPdf;
-        const fetched = await runClipRung('stock-video', () => stockFn(clipOpts.clipQuery || query, clipFile, rawStem, clipDur, ctx, clipOpts));
+        const fetched = await attemptRung('stock-video', () => stockFn(clipOpts.clipQuery || query, clipFile, rawStem, clipDur, ctx, clipOpts));
         if (fetched) {
           recordAttempt('stock-video', fetched.source, 'landed');
           return videoAsset(fetched);
@@ -4066,7 +4134,7 @@ async function resolveDocumentaryMedia({
         if (planUrls.length) {
           try {
             const ytFn = overrides.youtubeClipFn || fetchYoutubeDirectClipPdf;
-            const fetched = await runClipRung('youtube', () => ytFn(planUrls, clipFile, rawStem, clipDur, ctx, clipOpts));
+            const fetched = await attemptRung('youtube', () => ytFn(planUrls, clipFile, rawStem, clipDur, ctx, clipOpts));
             if (fetched) {
               recordAttempt('youtube', fetched.source, 'landed');
               return videoAsset(fetched);
@@ -4097,7 +4165,7 @@ async function resolveDocumentaryMedia({
       if (!isPdfSourcePaused(stoppedUntil, 'wikimedia') && !shot.soundbite) {
         try {
           const commonsFn = overrides.commonsClipFn || fetchCommonsClipPdf;
-          const fetched = await runClipRung('commons-generic', () => commonsFn(query, clipFile, rawStem, clipDur, ctx, { ...clipOpts, allowGeneric: true }));
+          const fetched = await attemptRung('commons-generic', () => commonsFn(query, clipFile, rawStem, clipDur, ctx, { ...clipOpts, allowGeneric: true }));
           if (fetched) {
             recordAttempt('commons-generic', fetched.source, `landed ${fetched.matchTier || ''}`.trim());
             return videoAsset(fetched);
@@ -4127,7 +4195,7 @@ async function resolveDocumentaryMedia({
         if (planUrls.length) {
           try {
             const ytFn = overrides.youtubeClipFn || fetchYoutubeDirectClipPdf;
-            const fetched = await runClipRung('youtube-resource', () => ytFn(planUrls, clipFile, rawStem, clipDur, ctx, clipOpts));
+            const fetched = await attemptRung('youtube-resource', () => ytFn(planUrls, clipFile, rawStem, clipDur, ctx, clipOpts));
             if (fetched) {
               recordAttempt('youtube-resource', fetched.source, 'landed');
               return videoAsset(fetched);
@@ -4196,7 +4264,7 @@ async function resolveDocumentaryMedia({
     try {
       if (usedAssetPaths.has(cachedShot.assetPath) || fs.statSync(diskPath).size < 1024) return null;
     } catch { return null; }
-    const candidate = { assetType: cachedShot.assetType, assetPath: cachedShot.assetPath, source: cachedShot.source || 'checkpoint', videoId: cachedShot.videoId || '', hasAudio: Boolean(cachedShot.hasAudio), title: cachedShot.title || '', provider: cachedShot.provider || '', licence: cachedShot.licence || '', matchTier: cachedShot.matchTier || '' };
+    const candidate = { assetType: cachedShot.assetType, assetPath: cachedShot.assetPath, source: cachedShot.source || 'checkpoint', videoId: cachedShot.videoId || '', hasAudio: Boolean(cachedShot.hasAudio), title: cachedShot.title || '', provider: cachedShot.provider || '', licence: cachedShot.licence || '', matchTier: cachedShot.matchTier || '', vision: cachedShot.vision || null };
     if (candidate.assetType === 'image') {
       // Dec 11 deep fix: a checkpoint asset was ALREADY accepted by
       // every gate when it was fetched. Re-running the relatedness
@@ -4334,7 +4402,7 @@ async function resolveDocumentaryMedia({
     landedByTier[r.matchTier || '?'] = (landedByTier[r.matchTier || '?'] || 0) + 1;
     if (r.source) uniqueSources.add(r.source);
   }
-  log.info(`[documentary] Clip yield: planned-video ${plannedVideo}/${shots.length} (${shots.length ? Math.round((plannedVideo / shots.length) * 100) : 0}% attempted), landed ${videoShotCount} (${shots.length ? Math.round((videoShotCount / shots.length) * 100) : 0}% of shots), unique-sources ${uniqueSources.size}, by-zone ${JSON.stringify(landedByZone)}, by-provider ${JSON.stringify(landedByProvider)}, by-tier ${JSON.stringify(landedByTier)}, attempts ${JSON.stringify(rungCounts)}`);
+  log.info(`[documentary] Clip yield: planned-video ${plannedVideo}/${shots.length} (${shots.length ? Math.round((plannedVideo / shots.length) * 100) : 0}% attempted), landed ${videoShotCount} (${shots.length ? Math.round((videoShotCount / shots.length) * 100) : 0}% of shots), unique-sources ${uniqueSources.size}, by-zone ${JSON.stringify(landedByZone)}, by-provider ${JSON.stringify(landedByProvider)}, by-tier ${JSON.stringify(landedByTier)}, attempts ${JSON.stringify(rungCounts)}, vision ${JSON.stringify(ctx.visionCounts)}`);
   return {
     resolvedShots,
     videoShotCount,
@@ -5832,6 +5900,7 @@ module.exports = {
   verifyClipFile,
   fetchCommonsClipPdf,
   fetchYoutubeDirectClipPdf,
+  clipVision,
   searchStillsPdf,
   fetchStillPdf,
   searchStockStillsPdf,
