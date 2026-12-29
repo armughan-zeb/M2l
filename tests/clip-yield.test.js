@@ -72,6 +72,9 @@ test('searchCommonsVideos: busy error payload retries, never returns empty', asy
         json: async () => ({ error: { code: 'cirrussearch-too-busy-error', info: 'too busy' } }),
       };
     }
+    if (calls === 3) {
+      return { ok: true, json: async () => ({ query: { search: [{ title: 'File:Hindenburg Explodes.webm' }] } }) };
+    }
     return {
       ok: true,
       json: async () => ({
@@ -95,7 +98,7 @@ test('searchCommonsVideos: busy error payload retries, never returns empty', asy
   const videos = await documentary.searchCommonsVideos('Hindenburg', {
     fetchFn, sleepFn: async () => {},
   });
-  assert.equal(calls, 3);
+  assert.equal(calls, 4); // 2 busy + light search + videoinfo
   assert.equal(videos.length, 1);
   assert.deepEqual(videos[0].categories, ['Hindenburg disaster']);
 });
@@ -145,4 +148,40 @@ test('researchMediaPlan: validates URLs, writes media-plan.json, fail-open shape
     inferFn: async () => { throw new Error('must not be called'); },
   });
   assert.ok(again.skipped);
+});
+
+test('commonsGateTier: movie/trampoline/wrong-animal rejected, exact+generic pass', () => {
+  const tier = (v, clipQuery, query) => documentary.commonsGateTier(v, { clipQuery, query });
+  // SW007 wrong-topic lands must now reject at both tiers.
+  assert.equal(tier({ title: 'The Wolverine – Extended Train Fight Scene.webm', categories: ['Wolverine'] }, 'wolverine forest', 'wolverine forest snow'), '');
+  assert.equal(tier({ title: 'Clearing a snowy trampoline.webm', categories: ['Snow'] }, 'railway snow clearing', 'railway snow clearing'), '');
+  assert.equal(tier({ title: 'Savanna elephants at waterhole.webm', categories: ['Savanna', 'Wildlife'] }, 'lion face', 'lion face savanna'), '');
+  assert.equal(tier({ title: 'Mvula with Honey Badger.webm', categories: ['Honey badgers'] }, 'honey badger', 'honey badger savanna'), 'exact');
+  // Generic scene-class clip for a generic shot passes.
+  assert.ok(tier({ title: 'Elephants at savanna waterhole.webm', categories: ['Savanna', 'Wildlife of Africa'] }, 'savanna wildlife', 'savanna wildlife waterhole'));
+  assert.ok(tier({ title: 'Railway snow clearing in winter.webm', categories: ['Railway', 'Snow'] }, 'rotary snowplow', 'rotary snowplow mountain railway'));
+});
+
+test('clusterVideoShots: anchor words do not mega-merge distinct subjects', () => {
+  const subjects = ['honey badger den', 'lion pride hunt', 'elephant herd', 'zebra migration'];
+  const shots = Array.from({ length: 80 }, (_, i) => ({
+    kind: 'video', clipQuery: subjects[i % 4], query: `honey badger savanna scene ${i}`,
+  }));
+  const clusters = documentary.clusterVideoShots(shots);
+  assert.equal(clusters.length, 4);
+  for (const c of clusters) assert.ok(c.shotIndices.length <= 24, `${c.clipQuery} ${c.shotIndices.length}`);
+});
+
+test('normalizeCommonsQuery: only short general queries reach Commons', () => {
+  assert.equal(documentary.normalizeCommonsQuery('honey badger grassland wide'), 'honey badger');
+  assert.equal(documentary.normalizeCommonsQuery('rotary snowplow mountain railway'), 'rotary snowplow');
+  assert.equal(documentary.normalizeCommonsQuery('savanna'), 'savanna');
+  assert.equal(documentary.normalizeCommonsQuery('intitle:honey intitle:badger extra'), 'intitle:honey intitle:badger');
+  assert.equal(documentary.normalizeCommonsQuery('snowplow OR snowplough'), 'snowplow snowplough');
+});
+
+test('commonsGateTier: scene words alone never make exact (Dec 29 leaks)', () => {
+  const tier = (v, clipQuery, query) => documentary.commonsGateTier(v, { clipQuery, query });
+  assert.equal(tier({ title: 'Savanna Elephant big bull.webm', categories: ['Savanna elephants'] }, 'savanna honey badger', 'honey badger scent gland savanna grassland'), '');
+  assert.equal(tier({ title: 'Burning grassland.webm', categories: ['Grassland fires'] }, 'jackal pair', 'black-backed jackal pair grassland'), '');
 });

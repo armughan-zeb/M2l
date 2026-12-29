@@ -250,7 +250,7 @@ test('fetchYoutubeDirectClipPdf: the global fallback list is tried after the per
   }
 });
 
-test('fetchCommonsClipPdf: closest duration first, simplified query retried when the first finds nothing', async () => {
+test('fetchCommonsClipPdf: closest duration first, short ladder retried when the first finds nothing', async () => {
   const dir = tmp();
   try {
     const projectDir = makeWork(dir);
@@ -278,8 +278,8 @@ test('fetchCommonsClipPdf: closest duration first, simplified query retried when
     const dest = path.join(projectDir, 'public', 'footage', 'shot-1.mp4');
     const got = await documentary.fetchCommonsClipPdf('two people arguing street night city', dest, path.join(projectDir, 'footage-raw', 'shot-1'), 7, ctx);
     assert.ok(got, 'a clip lands');
-    assert.equal(searched.length, 2, 'simplified query retried after the first found nothing');
-    assert.equal(searched[1], 'two people arguing street night', 'stopwords dropped, significant words kept');
+    assert.ok(searched.length >= 2, 'short ladder retried after the first found nothing');
+    assert.ok(searched.every((q) => q.replace(/intitle:/g, '').split(/\s+/).length <= 2), `only short general queries sent: ${searched}`);
     // The FILE PAGE is downloaded, not the transcoded derivative URL:
     // the generic extractor reports unknown height for a derivative,
     // so best[height<=720] matches nothing (Dec 11 2026 proof).
@@ -504,7 +504,7 @@ test('fetchYoutubeDirectClipPdf: already-used IDs are dropped before the cap, so
   }
 });
 
-test('fetchCommonsClipPdf: single most-distinctive word tried when full and simplified queries find nothing', async () => {
+test('fetchCommonsClipPdf: single most-distinctive word tried when short phrases find nothing', async () => {
   const dir = tmp();
   try {
     const projectDir = makeWork(dir);
@@ -520,7 +520,7 @@ test('fetchCommonsClipPdf: single most-distinctive word tried when full and simp
       overrides: {
         searchCommonsFn: async (q) => {
           searched.push(q);
-          if (q === 'everglades') {
+          if (q.toLowerCase() === 'everglades') {
             return [
               { url: 'https://upload.wikimedia.org/airboat.webm', title: 'Airboating in the Everglades', duration: 6, source: 'https://commons.wikimedia.org/wiki/File:Airboating.webm' },
               { url: 'https://upload.wikimedia.org/alligator.ogv', title: 'Alligator in the Florida Everglades', duration: 11, source: 'https://commons.wikimedia.org/wiki/File:Alligator.webm' },
@@ -534,7 +534,8 @@ test('fetchCommonsClipPdf: single most-distinctive word tried when full and simp
     const dest = path.join(projectDir, 'public', 'footage', 'shot-1.mp4');
     const got = await documentary.fetchCommonsClipPdf('Florida Everglades wetlands', dest, path.join(projectDir, 'footage-raw', 'shot-1'), 7, ctx);
     assert.ok(got, 'the single-word retry lands a clip');
-    assert.deepEqual(searched, ['Florida Everglades wetlands', 'everglades'], 'full query, then the longest significant word');
+    assert.ok(searched.every((q) => q.replace(/intitle:/g, '').split(/\s+/).length <= 2), `only short general queries sent: ${searched}`);
+    assert.ok(searched.some((q) => q.toLowerCase() === 'everglades'), 'distinctive single word tried');
     assert.deepEqual(downloaded, ['https://commons.wikimedia.org/wiki/File:Alligator.webm'], 'the 6s clip is too short for a 7s shot, so the 11s one is tried via its file page');
     assert.ok(fs.existsSync(dest), 'trimmed cut written');
   } finally {

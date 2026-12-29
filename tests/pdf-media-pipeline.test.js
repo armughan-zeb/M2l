@@ -176,7 +176,9 @@ test('searchCommonsVideos: 429 stops the source, 500 is a miss, success picks vi
     (err) => err.pdfSourceStopped === 'wikimedia',
   );
 
-  const fetchOk = async () => ({
+  const fetchOk = async (url) => String(url).includes('list=search')
+    ? { ok: true, json: async () => ({ query: { search: [{ title: 'File:Test.webm' }] } }) }
+    : ({
     ok: true,
     json: async () => ({
       query: { pages: { 1: {
@@ -785,14 +787,14 @@ test('fetchYoutubeDirectClipPdf: 7 consecutive candidate failures do not stop Yo
     const ctx = candidate403Ctx(dir, raw, downloads, new Set(ids));
     const dest = path.join(projectDir, 'public', 'footage', 'shot-1.mp4');
     const rawStem = path.join(projectDir, 'footage-raw', 'shot-1');
-    // Pool cap 4 per call: first call tries 4, returns null, no stop.
+    // Pool cap 5 per call (Dec 29): first call tries 5, returns null, no stop.
     assert.equal(await documentary.fetchYoutubeDirectClipPdf(mk(ids.slice(0, 6)), dest, rawStem, 8, ctx), null);
-    assert.equal(downloads.length, 4, 'pool attempt cap is 4 per call');
-    assert.equal(ctx.pdfFailureStreak.get('youtube'), 4);
-    // Second call: failures 5-7 do not stop, 8th circuit-breaks;
+    assert.equal(downloads.length, 5, 'pool attempt cap is 5 per call');
+    assert.equal(ctx.pdfFailureStreak.get('youtube'), 5);
+    // Second call: failures 6-7 do not stop, 8th circuit-breaks;
     // the 9th candidate is never attempted.
     await assert.rejects(
-      () => documentary.fetchYoutubeDirectClipPdf(mk(ids.slice(4)), dest, rawStem, 8, ctx),
+      () => documentary.fetchYoutubeDirectClipPdf(mk(ids.slice(5)), dest, rawStem, 8, ctx),
       (err) => err.pdfSourceStopped === 'youtube',
     );
     assert.equal(downloads.length, 8);
@@ -1283,7 +1285,7 @@ test('buildShotsPlanMessages: every query must name the niche, video shots carry
   assert.match(msgs, /NICHE ANCHOR IN EVERY QUERY/);
   assert.match(msgs, /niche anchor for this video is "GTA VI"/);
   assert.match(msgs, /NEVER write a scene-only query/);
-  assert.match(msgs, /VIDEO SHOTS CARRY A SHORT CLIP QUERY \(`clipQuery`\)/);
+  assert.match(msgs, /EVERY SHOT CARRIES A SHORT CLIP QUERY \(`clipQuery`\)/);
   assert.match(msgs, /Do NOT invent YouTube URLs/);
   // A non-niche video gets the generic rule, not a GTA anchor.
   const panama = documentary.buildShotsPlanMessages({
