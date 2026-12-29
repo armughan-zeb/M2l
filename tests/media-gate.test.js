@@ -370,7 +370,7 @@ test('stop-on-429: one 429 stops Commons for the build (PDF §6) — no re-open 
     // to disclosed stills.
     assert.equal(calls.commons, 1, 'Commons tried once, then stopped for the build');
     assert.equal(commonsCalls, 1);
-    assert.equal(calls.youtube, 5, 'YouTube is rung 2: shots 1-2 try rung + re-source, shot 3 lands');
+    assert.equal(calls.youtube, 9, 'YouTube rung+re-source shots 1-2, shot 3 lands, deferred clip-retry pass re-tries shots 1-2 (Commons stays stopped)');
     assert.equal(calls.still, 2, 'stills only for the two shots whose clip ladder missed');
     assert.equal(result.videoShotCount, 1, 'shot 3 lands a clip');
     assert.equal(result.imageShotCount, 2, 'shots 1-2 fall back to stills');

@@ -120,7 +120,7 @@ test('PDF pipeline: source forbids impersonation, ytsearch, engine walks, egress
 
 test('mediaBudgets: PDF timeouts only — no egress slots, no clip share', () => {
   const b = documentary.mediaBudgets();
-  assert.equal(b.ytDownloadTimeoutMs, 150000);
+  assert.equal(b.ytDownloadTimeoutMs, 300000); // Dec 29 landfix: extraction sleeps + 100MiB at ~2.3MiB/s blew 150s
   assert.equal(b.ytSocketTimeoutSec, 15);
   assert.ok(b.stillSearchTimeoutMs > 0);
   assert.ok(b.commonsSearchTimeoutMs > 0);
@@ -230,7 +230,7 @@ test('downloadClipDirect: YouTube muted full download, video-only, JS runtime, n
     assert.ok(!args.includes('--limit-rate'), 'no limit-rate folklore');
     assert.ok(args[args.indexOf('--js-runtimes') + 1].startsWith('node:'), 'Node JS runtime for EJS');
     assert.equal(args[args.indexOf('--extractor-args') + 1], 'youtube:skip=translated_subs;lang=en');
-    assert.deepEqual(args.slice(args.indexOf('--sleep-requests'), args.indexOf('--sleep-requests') + 2), ['--sleep-requests', '0.75']);
+    assert.deepEqual(args.slice(args.indexOf('--sleep-requests'), args.indexOf('--sleep-requests') + 2), ['--sleep-requests', '0.5']);
     // Duration pre-check: a long YouTube video is skipped from its
     // metadata, never fully downloaded for an 8s cut (TC039 paid
     // for three 30-43 min downloads, then rejected each).

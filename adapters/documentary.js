@@ -100,7 +100,7 @@ function mediaBudgets(env = process.env) {
     // longer stalls, stacked per query variant per shot (field
     // report: ~2.5 min/shot, 240 shots = 9-10 hours).
     commonsSearchTimeoutMs: envInt('MUSE_PDF_COMMONS_SEARCH_TIMEOUT_MS', 12000, env),
-    ytDownloadTimeoutMs: envInt('MUSE_DOCUMENTARY_YT_DOWNLOAD_TIMEOUT_MS', 150000, env),
+    ytDownloadTimeoutMs: envInt('MUSE_DOCUMENTARY_YT_DOWNLOAD_TIMEOUT_MS', 300000, env),
     ytSocketTimeoutSec: envInt('MUSE_DOCUMENTARY_YT_SOCKET_TIMEOUT_S', 15, env),
     ytTrimTimeoutMs: envInt('MUSE_DOCUMENTARY_YT_TRIM_TIMEOUT_MS', 60000, env),
     // Min interval between YouTube extraction starts (evidence
@@ -2199,7 +2199,7 @@ async function searchCommonsVideosOnce(query, { signal, timeoutMs, fetchFn } = {
   const shortQuery = normalizeCommonsQuery(query);
   const searchApi = 'https://commons.wikimedia.org/w/api.php?action=query&format=json&list=search'
     + `&srsearch=${encodeURIComponent(`filetype:video ${shortQuery}`)}`
-    + '&srnamespace=6&srlimit=20&srprop=&maxlag=10';
+    + '&srnamespace=6&srlimit=20&srprop=&maxlag=30';
   const searchData = await fetchJson(searchApi, 'search');
   if (!searchData) return [];
   const titles = (searchData?.query?.search || [])
@@ -2210,7 +2210,7 @@ async function searchCommonsVideosOnce(query, { signal, timeoutMs, fetchFn } = {
   }
   const infoApi = 'https://commons.wikimedia.org/w/api.php?action=query&format=json'
     + `&titles=${encodeURIComponent(titles.join('|'))}`
-    + '&prop=videoinfo%7Ccategories&viprop=url%7Csize%7Cmime%7Cderivatives&viurlwidth=1280&cllimit=10&clshow=!hidden&maxlag=10';
+    + '&prop=videoinfo%7Ccategories&viprop=url%7Csize%7Cmime%7Cderivatives&viurlwidth=1280&cllimit=10&clshow=!hidden&maxlag=30';
   const infoData = await fetchJson(infoApi, 'videoinfo');
   if (!infoData) return [];
   const pages = Object.values(infoData?.query?.pages || {});
@@ -2334,7 +2334,7 @@ async function downloadClipDirect(url, rawStem, { signal, timeoutMs, pythonBin, 
     // Legitimate extractor-args only: one subtitle language,
     // never auto-translated tracks (rate-limited hardest).
     args.push('--extractor-args', 'youtube:skip=translated_subs;lang=en');
-    args.push('--sleep-requests', '0.75');
+    args.push('--sleep-requests', '0.5');
     if (soundbite) {
       // Speech needs audio: best <=720p video + best audio merged.
       args.push('-f', 'bv[height<=720]+ba/b[height<=720]/b', '-S', 'res:720,proto,vcodec:h264,acodec:aac', '--merge-output-format', 'mp4');
@@ -2930,8 +2930,8 @@ async function fetchCommonsClipPdf(query, destPath, rawStem, clipDur, ctx, opts 
     } catch (error) {
       if (error?.pdfSourceStopped) throw error;
       if (error?.commonsSearchBusy) {
-        ctx.commonsBusyUntil = Date.now() + 45000;
-        log.info('[documentary] Commons search backend busy — pausing Commons rung 45s; shots fall through to pool/YouTube/stills');
+        ctx.commonsBusyUntil = Date.now() + 20000;
+        log.info('[documentary] Commons search backend busy — pausing Commons rung 20s; shots fall through to pool/YouTube/stills');
         return { videos: [], timedOut: true, busy: true };
       }
       if (error?.commonsSearchTimeout) {
@@ -2973,6 +2973,11 @@ async function fetchCommonsClipPdf(query, destPath, rawStem, clipDur, ctx, opts 
     const entityWords = (CLIP_SCENE_CLASS_TOKENS.has(words[0]?.toLowerCase()) && words.length >= 3)
       ? words.slice(1) : words;
     if (entityWords.length >= 2) pushLadder(entityWords.slice(0, 2).join(' '));
+    // Entity word alone second (Dec 29 landfix): the longest-word
+    // "distinctive" rung was usually a verb (sprinting/tripping)
+    // with near-zero exact corpus, while "cheetah" alone returns
+    // the entity's whole Commons video set.
+    if (entityWords.length) pushLadder(entityWords[0]);
     const distinctive = words.filter((w) => w.length >= 5 && !CLIP_QUERY_DROP_WORDS.has(w.toLowerCase()))
       .sort((a, b) => b.length - a.length)[0];
     pushLadder(distinctive);
@@ -2983,12 +2988,13 @@ async function fetchCommonsClipPdf(query, destPath, rawStem, clipDur, ctx, opts 
     const classWords = [...clipGateTokens(`${clipQuery} ${query}`)]
       .filter((w) => CLIP_SCENE_CLASS_TOKENS.has(w)).slice(0, 2);
     for (const w of classWords) pushLadder(w);
+    if (entityWords.length && classWords.length) pushLadder(`${entityWords[0]} ${classWords[0]}`);
     if (allowGeneric && classWords.length >= 2) pushLadder(classWords.slice(0, 2).join(' '));
   }
   const pool = new Map();
   let searches = 0;
   for (const rungQuery of ladder) {
-    if (pool.size >= 8 || searches >= 4) break;
+    if (pool.size >= 8 || searches >= 5) break;
     searches += 1;
     const { videos, timedOut } = await searchRaw(rungQuery);
     let added = 0;
@@ -3670,6 +3676,39 @@ function ensureVideoPlannedStillsMove(shots, mediaResults) {
 //   mediaReport, heroIndices (= clip indices), clipIndices }.
 // mediaReport is the per-shot provenance the manifest carries: one
 // entry per shot (asset or honest miss, reuse disclosed).
+// Pool-window tier (Dec 29 landfix). The old gate excluded anchor
+// tokens (>40% of shots — usually the ENTITY, e.g. "cheetah") and
+// then demanded >=2 remaining tokens in the source title, so the
+// pool never fired on entity-anchored films: cheetah retry landed
+// 5 long sources (234-465s) and reused zero windows while 12 video
+// shots starved. Evidence now = source title/categories PLUS the
+// verified subject (the landing shot's clipQuery — that window was
+// vision-checked, so the source's subject is proven, not assumed;
+// the Dec 29 self-fulfilling bug was using it WITHOUT vision and
+// matching on anchor words alone for a DIFFERENT entity).
+//  - exact: shot entity token hits evidence AND (overlap>=2 OR
+//    entity is in the verified subject/title). A lion shot against
+//    a honey-badger source: entity misses -> never exact.
+//  - generic: >=1 subject overlap + scene-class corroboration.
+// Every window still passes frame gate + per-clip vision.
+function poolWindowTier(entry, clipQuery, query, { generic = false } = {}) {
+  const want = [...clipGateTokens(clipQuery)].filter((w) => !GENERIC_CLIP_TOKENS.has(w));
+  if (!want.length) return '';
+  if (clipTitleHasNegativeSignal(entry.title || '', `${clipQuery} ${query}`)) return '';
+  const evidence = entry.subjectTokens instanceof Set ? entry.subjectTokens
+    : clipGateTokens(`${entry.title || ''} ${(entry.categories || []).join(' ')} ${entry.verifiedSubject || ''}`);
+  const overlap = want.filter((w) => clipTokenHits(w, evidence));
+  const entity = want.find((w) => !CLIP_SCENE_CLASS_TOKENS.has(w)) || '';
+  const entityHit = entity && clipTokenHits(entity, evidence);
+  if (entityHit && (overlap.length >= 2 || clipTokenHits(entity, clipGateTokens(`${entry.title || ''} ${entry.verifiedSubject || ''}`)))) return 'exact';
+  if (generic && overlap.length >= 1) {
+    const signalClass = [...evidence].filter((t) => CLIP_SCENE_CLASS_TOKENS.has(t));
+    const wantClass = want.filter((w) => CLIP_SCENE_CLASS_TOKENS.has(w));
+    if (signalClass.length >= 2 || wantClass.some((w) => clipTokenHits(w, evidence))) return 'generic';
+  }
+  return '';
+}
+
 async function resolveDocumentaryMedia({
   shots, projectDir, workDir, job, topicTag, signal, pythonBin,
   renderWidth, renderHeight, onProgress, mediaCheckpoints: savedCheckpoints,
@@ -3780,7 +3819,7 @@ async function resolveDocumentaryMedia({
   // 60s of film (was 4 — at 65% attempts the old cap starved
   // long films). Extraction pacing/breaker discipline unchanged.
   const totalFilmSec = shots.reduce((acc, s) => acc + (Number(s.dur) || 0), 0) / FPS;
-  const ytClipBudget = Math.max(6, Math.ceil(totalFilmSec / 60) * 6);
+  const ytClipBudget = Math.max(9, Math.ceil(totalFilmSec / 60) * 9);
   // Per-shot clip-attempt provenance (PDF §8): every clip rung
   // attempt and its outcome, so a rejected clip is on the record
   // instead of invisible like Leonida's 25 audio-only downloads.
@@ -3872,7 +3911,7 @@ async function resolveDocumentaryMedia({
     writeMediaCheckpoint();
   };
 
-  const resolveShotMedia = async (i, pass) => {
+  const resolveShotMedia = async (i, pass, { clipOnly = false } = {}) => {
     const shot = shots[i];
     const clipDur = Math.max(2, Math.min(30, Math.ceil(shot.dur / FPS)));
     const clipFile = path.join(projectDir, 'public', 'footage', `shot-${i + 1}.mp4`);
@@ -3896,7 +3935,7 @@ async function resolveDocumentaryMedia({
     const videoAsset = (fetched) => {
       // Register long sources for later same-subject windows.
       const srcDur = Number(fetched.sourceDurationSec) || 0;
-      if (!shot.soundbite && fetched.rawPath && srcDur >= clipDur * 3
+      if (!shot.soundbite && fetched.rawPath && srcDur >= clipDur * 2
         && !ctx.clipSourcePool.some((e) => e.source === fetched.source)) {
         ctx.clipSourcePool.push({
           source: fetched.source, title: fetched.title || '',
@@ -3909,7 +3948,8 @@ async function resolveDocumentaryMedia({
           // categories only — the originating shot's clipQuery
           // made the pool gate self-fulfilling (lion shots got
           // honey-badger windows on anchor words).
-          subjectTokens: new Set([...clipGateTokens(`${fetched.title || ''} ${(fetched.categories || []).join(' ')}`)]
+          verifiedSubject: clipOpts.clipQuery || '',
+          subjectTokens: new Set([...clipGateTokens(`${fetched.title || ''} ${(fetched.categories || []).join(' ')} ${clipOpts.clipQuery || ''}`)]
             .filter((w) => !GENERIC_CLIP_TOKENS.has(w))),
         });
       }
@@ -3934,34 +3974,30 @@ async function resolveDocumentaryMedia({
     // shots film-wide. Best-overlap entry wins, not first entry.
     const trySourcePoolWindow = async ({ generic = false } = {}) => {
       if (shot.soundbite || shot.kind !== 'video') return null;
-      const poolCap = Math.max(3, Math.ceil((ctx.plannedVideoCount || 0) / 3));
+      const poolCap = Math.max(4, Math.ceil((ctx.plannedVideoCount || 0) / 2));
       if ((ctx.poolWindowsLanded || 0) >= poolCap) return null;
-      const clipWant = [...clipGateTokens(clipOpts.clipQuery)]
-        .filter((w) => !GENERIC_CLIP_TOKENS.has(w) && !ctx.anchorTokens?.has(w));
-      if (!clipWant.length) return null;
       const candidates = [];
       for (const entry of ctx.clipSourcePool) {
-        if (entry.windowsUsed >= 3) continue;
+        if (entry.windowsUsed >= 5) continue;
         if (entry.nextStartSec + clipDur > entry.durationSec - 1) continue;
-        if (clipTitleHasNegativeSignal(entry.title, `${clipOpts.clipQuery} ${query}`)) continue;
-        const clipOverlap = clipWant.filter((w) => clipTokenHits(w, entry.subjectTokens)).length;
-        const classHits = [...entry.subjectTokens]
-          .filter((w) => CLIP_SCENE_CLASS_TOKENS.has(w)).length;
-        const tier = clipOverlap >= Math.min(2, clipWant.length) ? 'exact'
-          : (generic && clipOverlap >= 1 && classHits >= 2 ? 'generic' : '');
+        const tier = poolWindowTier(entry, clipOpts.clipQuery, query, { generic });
         if (!tier) continue;
+        const clipOverlap = [...clipGateTokens(clipOpts.clipQuery)]
+          .filter((w) => clipTokenHits(w, entry.subjectTokens)).length;
         candidates.push({ entry, clipOverlap, tier });
       }
       candidates.sort((a, b) => (b.clipOverlap - a.clipOverlap)
         || (a.entry.windowsUsed - b.entry.windowsUsed));
-      for (const { entry, tier } of candidates) {
+      for (const { entry, tier } of candidates.slice(0, 3)) {
+       for (let windowTry = 0; windowTry < 3 && entry.windowsUsed < 5; windowTry += 1) {
         const startSec = entry.nextStartSec;
+        if (startSec + clipDur > entry.durationSec - 1) break;
         const ok = await trimDownloadedClip(entry.rawPath, clipFile, clipDur,
           ctx.renderWidth, ctx.renderHeight,
           { signal: ctx.signal, label: ` source-pool "${entry.title}"`, startSec, keepAudio: false });
-        if (!ok) continue;
+        if (!ok) break;
         if (!(await clipFrameGateAccepts(clipFile, ctx, ` source-pool "${entry.title}"`))) {
-          entry.nextStartSec += clipDur + 2;
+          entry.nextStartSec += Math.max(clipDur + 8, Math.floor(entry.durationSec / 10));
           continue;
         }
         // Visual verification (Dec 29): pool windows were the
@@ -3975,21 +4011,22 @@ async function resolveDocumentaryMedia({
         ctx.visionCounts[poolVision.decision] = (ctx.visionCounts[poolVision.decision] || 0) + 1;
         if (poolVision.decision === 'reject') {
           recordAttempt('source-pool', entry.source, `vision-rejected window@${startSec.toFixed(0)}s: ${poolVision.reason}`.slice(0, 160));
-          entry.nextStartSec += clipDur + 2;
+          entry.nextStartSec += Math.max(clipDur + 8, Math.floor(entry.durationSec / 10));
           continue;
         }
-        entry.nextStartSec += clipDur + 2;
+        entry.nextStartSec += Math.max(clipDur + 8, Math.floor(entry.durationSec / 10));
         entry.windowsUsed += 1;
         ctx.poolWindowsLanded = (ctx.poolWindowsLanded || 0) + 1;
         if (entry.provider === 'youtube') ctx.ytClipsAccepted = (ctx.ytClipsAccepted || 0) + 1;
         recordAttempt('source-pool', entry.source, `landed ${tier} window@${startSec.toFixed(0)}s`);
-        log.info(`[documentary] Shot ${i + 1}: source-pool ${tier} window @${startSec.toFixed(0)}s from "${entry.title}" (window ${entry.windowsUsed}/3, pool ${ctx.poolWindowsLanded}/${poolCap})`);
+        log.info(`[documentary] Shot ${i + 1}: source-pool ${tier} window @${startSec.toFixed(0)}s from "${entry.title}" (window ${entry.windowsUsed}/5, pool ${ctx.poolWindowsLanded}/${poolCap})`);
         return {
           assetType: 'video', assetPath: `footage/shot-${i + 1}.mp4`,
           source: entry.source, videoId: '', hasAudio: false,
           licence: '', provider: 'source-pool', title: entry.title,
           matchTier: tier, vision: poolVision,
         };
+       }
       }
       return null;
     };
@@ -4028,7 +4065,7 @@ async function resolveDocumentaryMedia({
     // then fall through the ladder as before.
     const verifyFetched = async (rung, fetched) => {
       let current = fetched;
-      for (let windowTry = 0; windowTry < 2; windowTry += 1) {
+      for (let windowTry = 0; windowTry < 4; windowTry += 1) {
         const vision = await clipVision.verifyLandedClipVision({
           clipFile, clipQuery: clipOpts.clipQuery, query,
           title: current.title || '', source: current.source || '',
@@ -4040,8 +4077,10 @@ async function resolveDocumentaryMedia({
         if (vision.decision !== 'reject') return { ...current, vision };
         recordAttempt(rung, current.source, `vision-rejected: ${vision.reason}`.slice(0, 160));
         log.info(`[documentary] Shot ${i + 1}: ${rung} clip vision-REJECTED (${current.title || current.source}) — ${vision.reason}`);
-        const altStart = (Number(current.windowStartSec) || 0) + clipDur + 2;
-        const canAlt = windowTry === 0 && current.rawPath
+        const altStart = windowTry === 1 && Number(current.sourceDurationSec) > clipDur * 6
+          ? Math.floor(Number(current.sourceDurationSec) * 0.5)
+          : (Number(current.windowStartSec) || 0) + clipDur + 8;
+        const canAlt = windowTry < 3 && current.rawPath
           && Number(current.sourceDurationSec) >= altStart + clipDur;
         if (!canAlt) return null;
         const ok = await trimDownloadedClip(current.rawPath, clipFile, clipDur,
@@ -4122,7 +4161,7 @@ async function resolveDocumentaryMedia({
     // use Commons/stills only.
     if (shot.kind !== 'image' && !isPdfSourcePaused(stoppedUntil, 'youtube')) {
       if ((ctx.ytClipsAccepted || 0) >= ctx.ytClipBudget) {
-        log.info(`[documentary] Shot ${i + 1}: YouTube clip budget reached (${ctx.ytClipsAccepted}/${ctx.ytClipBudget} — 6 per 60s) — skipping the YouTube rung`);
+        log.info(`[documentary] Shot ${i + 1}: YouTube clip budget reached (${ctx.ytClipsAccepted}/${ctx.ytClipBudget} — 9 per 60s) — skipping the YouTube rung`);
         recordAttempt('youtube', '', 'skipped: clip budget reached');
       } else {
         const planUrls = [
@@ -4217,7 +4256,10 @@ async function resolveDocumentaryMedia({
       // recorded in the manifest by acceptAsset. Never silent.
       log.info(`[documentary] Shot ${i + 1}/${shots.length}: video planned but the clip ladder is exhausted after re-source (${attempts.map((a) => `${a.rung}:${a.outcome}`).join(', ')}) — falling back to a still (DISCLOSED)`);
     }
-    // Rung 3 — image-search still (curl + file check).
+    // Rung 3 — image-search still (curl + file check). clipOnly
+    // (deferred clip-retry pass) returns null instead: the shot
+    // already holds a still, only a landed clip replaces it.
+    if (clipOnly) return null;
     try {
       const stillFn = overrides.stillFn || fetchStillPdf;
       const imgStem = path.join(projectDir, 'public', 'images', `shot-${i + 1}-pass${pass}`);
@@ -4315,6 +4357,84 @@ async function resolveDocumentaryMedia({
         assetType: '', assetPath: '', source: '',
         reused: false, reusedFromShot: null, missed: true, cause: 'ladder missed (YouTube plan, Commons, still)',
       });
+    }
+  }
+
+  // Deferred clip-retry pass (Dec 29 landfix): video-planned
+  // shots that fell back to stills in pass 1 get ONE clip-only
+  // retry now that the source pool is richer, Commons busy
+  // pauses have expired, and search caches are warm. Cheetah
+  // retry: shots during a 45s Commons pause + zero YT supply
+  // fell to stills permanently while 5 long landed sources sat
+  // unreused. A landed clip replaces the still; a miss keeps it.
+  {
+    const stillForClip = [];
+    for (let i = 0; i < shots.length; i += 1) {
+      if (shots[i].kind === 'video' && !shots[i].soundbite && mediaResults[i]?.assetType === 'image') stillForClip.push(i);
+    }
+    if (stillForClip.length && !signal?.aborted) {
+      const pauseLeft = Math.max(0, (ctx.commonsBusyUntil || 0) - Date.now());
+      if (pauseLeft > 0 && pauseLeft <= 30000) {
+        log.info(`[documentary] Clip-retry pass: waiting ${Math.ceil(pauseLeft / 1000)}s for Commons busy pause to expire`);
+        await new Promise((r) => setTimeout(r, pauseLeft + 500));
+      }
+      // Seed pool from checkpoint-landed clips: on a resumed job
+      // pass 1 is checkpoint reuse, so the live pool is empty
+      // even though long raw sources sit in footage-raw/.
+      if (!ctx.clipSourcePool.length) {
+        for (let i = 0; i < shots.length; i += 1) {
+          const asset = mediaResults[i];
+          if (!asset || asset.assetType !== 'video' || !asset.source) continue;
+          let rawFiles = [];
+          try {
+            rawFiles = fs.readdirSync(rawDir)
+              .filter((f) => f.startsWith(`shot-${i + 1}-pass`) && /\.(mp4|webm|mkv|mov|m4v)$/i.test(f))
+              .map((f) => path.join(rawDir, f))
+              .filter((f) => { try { return fs.statSync(f).size > 1024 * 1024; } catch { return false; } });
+          } catch { /* no raw dir */ }
+          for (const rawPath of rawFiles.slice(0, 2)) {
+            const check = await verifyClipFile(rawPath, 1);
+            if (!check.ok || check.duration < 15) continue;
+            if (ctx.clipSourcePool.some((e) => e.rawPath === rawPath)) continue;
+            ctx.clipSourcePool.push({
+              source: asset.source, title: asset.title || '', categories: [],
+              rawPath, durationSec: check.duration,
+              nextStartSec: Math.min(20, Math.floor(check.duration * 0.1)),
+              windowsUsed: 1, provider: asset.provider || '',
+              verifiedSubject: shots[i].clipQuery || '',
+              subjectTokens: new Set([...clipGateTokens(`${asset.title || ''} ${shots[i].clipQuery || ''}`)]
+                .filter((w) => !GENERIC_CLIP_TOKENS.has(w))),
+            });
+          }
+        }
+        if (ctx.clipSourcePool.length) log.info(`[documentary] Clip-retry pass: seeded source pool with ${ctx.clipSourcePool.length} checkpoint source(s)`);
+      }
+      log.info(`[documentary] Clip-retry pass: ${stillForClip.length} video-planned shot(s) on stills get one clip-only retry (pool ${ctx.clipSourcePool.length} source(s))`);
+      let upgraded = 0;
+      for (const idx of stillForClip) {
+        if (signal?.aborted) break;
+        const asset = await resolveShotMedia(idx, 3, { clipOnly: true });
+        if (asset && asset.assetType === 'video') {
+          const full = { ...asset, reused: false, reusedFromShot: null, originShot: idx + 1 };
+          mediaResults[idx] = full;
+          mediaCheckpoints[String(idx)] = { query: shots[idx].query, beat: shots[idx].beat, ...full, clipAttempts: clipAttemptsByShot.get(idx) || [] };
+          usedAssetPaths.add(full.assetPath);
+          verifiedFallbacks.push(full);
+          mediaSources.push(full.source);
+          imageShotCount -= 1;
+          videoShotCount += 1;
+          if (!clipIndices.includes(idx)) clipIndices.push(idx);
+          reportUpsert({
+            shot: idx + 1, assetType: 'video', assetPath: full.assetPath, source: full.source,
+            provider: full.provider || '', title: full.title || '', matchTier: full.matchTier || '',
+            vision: full.vision || null, cause: 'clip landed on deferred retry pass',
+            clipAttempts: clipAttemptsByShot.get(idx) || [],
+          });
+          writeMediaCheckpoint();
+          upgraded += 1;
+        }
+      }
+      log.info(`[documentary] Clip-retry pass done: ${upgraded}/${stillForClip.length} still(s) upgraded to clips`);
     }
   }
 
@@ -5058,6 +5178,16 @@ function clusterVideoShots(shots, maxClusters = 24) {
   return clusters;
 }
 
+// URLs wanted per cluster (Dec 29 landfix): a 14-shot cluster
+// wanted 6 and got 3 — supply exhausted by shot 5. Distinct
+// sources must scale with shots sharing the cluster; pool windows
+// stretch each landed source, but timeouts/vision rejects burn
+// whole URLs, so want ~1 URL per 2 shots, cap 12.
+function researchUrlsWanted(cluster) {
+  const n = Array.isArray(cluster?.shotIndices) ? cluster.shotIndices.length : Number(cluster) || 0;
+  return Math.max(4, Math.min(12, 3 + Math.ceil(n / 2)));
+}
+
 async function researchMediaPlan({ job, shots, workDir, signal, inferFn, onProgress }) {
   const planPath = path.join(workDir, 'media-plan.json');
   if (fs.existsSync(planPath)) {
@@ -5071,11 +5201,11 @@ async function researchMediaPlan({ job, shots, workDir, signal, inferFn, onProgr
   const clusters = clusterVideoShots(shots, Math.max(12, Math.min(24, Math.ceil(shots.filter((sh) => sh.kind === 'video').length / 6))));
   const videoShots = clusters.reduce((n, c) => n + c.shotIndices.length, 0);
   if (videoShots < 6 || !clusters.length) return { skipped: `only ${videoShots} video shots` };
-  const urlsWanted = (c) => Math.max(3, Math.min(8, 2 + Math.ceil(c.shotIndices.length / 4)));
+  const urlsWanted = researchUrlsWanted;
   const clusterLines = clusters.map((c, i) =>
     `${i}. Subject: "${c.clipQuery}" (${c.shotIndices.length} shot(s), want ${urlsWanted(c)} URLs, e.g. "${String(shots[c.shotIndices[0]]?.query || '').slice(0, 100)}")`);
   const instructions = [
-    'You are the media researcher for a documentary build. Use your web search tool (browser.search) — one search per subject cluster below — to find real YouTube videos of that subject. Use SHORT GENERAL search queries only: subject + "footage" or "documentary" (e.g. "honey badger footage", "rotary snowplow documentary", "savanna wildlife footage") — never long scene sentences. Return the exact query you used per cluster in the "query" field so it is auditable.',
+    'You are the media researcher for a documentary build. Use your web search tool (browser.search) — TWO searches per subject cluster below with different short angles (e.g. "cheetah sprinting footage" then "cheetah hunt documentary") — to find real YouTube videos of that subject. Use SHORT GENERAL search queries only: subject + "footage" or "documentary" — never long scene sentences. Return the first exact query you used per cluster in the "query" field so it is auditable. Fill the requested URL count per cluster with DISTINCT videos; under-supply starves the build.',
     'Return ONLY direct YouTube watch URLs copied verbatim from search results, with the exact video title and channel name from the result. NEVER invent, guess, or reconstruct a video ID or URL from memory — a fabricated URL is worse than none. An empty urls list for a cluster is a valid, honest answer.',
     'Prefer official, archive, news, Creative Commons, or free-stock footage of the actual subject, ideally under 10 minutes long (shorter downloads faster). No Shorts, no playlists, no channel pages, no reaction/commentary videos.',
     'Reply with ONLY schema-valid JSON. Never call OpenRouter.',
@@ -5110,37 +5240,84 @@ async function researchMediaPlan({ job, shots, workDir, signal, inferFn, onProgr
   });
   const youtube = {};
   const seenIds = new Set();
+  const clusterUrls = clusters.map(() => []);
   let supplied = 0;
   let returned = 0;
   let dropped = 0;
-  for (const entry of reply.data?.clusters || []) {
-    const cluster = clusters[Number(entry?.cluster)];
-    if (!cluster) continue;
-    const urls = [];
-    for (const item of Array.isArray(entry.urls) ? entry.urls : []) {
-      returned += 1;
-      const url = String(item?.url || '').trim();
-      const id = normalizeYoutubeVideoId(url);
-      if (!id || seenIds.has(id) || /\/shorts\//.test(url)) { dropped += 1; continue; }
-      const title = String(item?.title || '').trim();
-      // Title must corroborate the cluster subject (Dec 29:
-      // empty titles no longer pass, negative-lexicon titles
-      // dropped, >=1 distinctive token or >=2 subject tokens).
-      if (!title || clipTitleHasNegativeSignal(title, cluster.clipQuery)) { dropped += 1; continue; }
-      const titleTokens = clipGateTokens(title);
-      const subjectTokens = [...clipGateTokens(cluster.clipQuery)]
-        .filter((w) => !GENERIC_CLIP_TOKENS.has(w));
-      const hits = subjectTokens.filter((w) => clipTokenHits(w, titleTokens));
-      if (!hits.length) { dropped += 1; continue; }
-      seenIds.add(id);
-      urls.push({ url: `https://www.youtube.com/watch?v=${id}`, title, channel: String(item?.channel || '') });
-      if (urls.length >= urlsWanted(cluster)) break;
+  const absorb = (data, passLabel) => {
+    for (const entry of data?.clusters || []) {
+      const cluster = clusters[Number(entry?.cluster)];
+      if (!cluster) continue;
+      const urls = clusterUrls[Number(entry.cluster)];
+      let added = 0;
+      for (const item of Array.isArray(entry.urls) ? entry.urls : []) {
+        returned += 1;
+        const url = String(item?.url || '').trim();
+        const id = normalizeYoutubeVideoId(url);
+        if (!id || seenIds.has(id) || /\/shorts\//.test(url)) { dropped += 1; continue; }
+        const title = String(item?.title || '').trim();
+        if (!title || clipTitleHasNegativeSignal(title, cluster.clipQuery)) { dropped += 1; continue; }
+        const titleTokens = clipGateTokens(title);
+        const subjectTokens = [...clipGateTokens(cluster.clipQuery)]
+          .filter((w) => !GENERIC_CLIP_TOKENS.has(w));
+        const hits = subjectTokens.filter((w) => clipTokenHits(w, titleTokens));
+        if (!hits.length) { dropped += 1; continue; }
+        seenIds.add(id);
+        urls.push({ url: `https://www.youtube.com/watch?v=${id}`, title, channel: String(item?.channel || '') });
+        added += 1;
+        if (urls.length >= urlsWanted(cluster)) break;
+      }
+      log.info(`[documentary] Media research${passLabel} cluster ${entry.cluster} query "${String(entry.query || '(not returned)').slice(0, 80)}" -> +${added} URL(s), cluster total ${urls.length}/${urlsWanted(cluster)}: ${urls.map((u) => u.title.slice(0, 60)).join(' | ')}`);
     }
-    log.info(`[documentary] Media research cluster ${entry.cluster} query "${String(entry.query || '(not returned)').slice(0, 80)}" -> ${urls.length} URL(s): ${urls.map((u) => u.title.slice(0, 60)).join(' | ')}`);
-    if (!urls.length) continue;
-    supplied += urls.length;
-    for (const shotIndex of cluster.shotIndices) youtube[String(shotIndex)] = urls;
+  };
+  absorb(reply.data, '');
+  supplied = clusterUrls.reduce((n, u) => n + u.length, 0);
+  // Second pass (Dec 29 landfix): under-supply is the norm, not
+  // the exception (cheetah: 5 URLs for 17 shots). One more
+  // research call for under-filled clusters only, different
+  // query angles, fail-open — supply shortfall must not fail
+  // or stall the job, but it must not be accepted silently.
+  const underFilled = clusters.map((c, i) => ({ c, i })).filter(({ c, i }) => clusterUrls[i].length < urlsWanted(c));
+  if (underFilled.length && supplied < Math.ceil(videoShots * 0.6)) {
+    try {
+      const retryLines = underFilled.map(({ c, i }) =>
+        `${i}. Subject: "${c.clipQuery}" (${c.shotIndices.length} shot(s), want ${urlsWanted(c) - clusterUrls[i].length} MORE URLs, e.g. "${String(shots[c.shotIndices[0]]?.query || '').slice(0, 100)}")`);
+      log.info(`[documentary] Media research second pass: ${supplied} URL(s) for ${videoShots} video shot(s) is under-supply — re-asking ${underFilled.length} cluster(s) with fresh query angles`);
+      const retry = await inferWithMuse({
+        operation: 'documentary_media_research',
+        kind: 'text',
+        messages: [
+          { role: 'system', content: `${instructions} This is a SECOND pass: use DIFFERENT short queries than a first pass would (synonyms, broader subject class, "wildlife footage" style), and do not repeat videos already supplied.` },
+          {
+            role: 'user',
+            content: [
+              `DOCUMENTARY TITLE: ${job.title || 'Documentary'}`,
+              'Find MORE real YouTube footage URLs per subject cluster below (distinct videos, distinct channels where possible):',
+              ...retryLines,
+            ].join('\n'),
+          },
+        ],
+        responseFormat: MEDIA_RESEARCH_SCHEMA,
+        instructions,
+        jobId: job.jobId,
+        timeoutMs: Number(process.env.MUSE_DOCUMENTARY_RESEARCH_TIMEOUT_MS) || 10 * 60 * 1000,
+        signal,
+        workDir,
+        inferFn,
+        maxAttempts: 2,
+        validate: (data) => (Array.isArray(data?.clusters) ? true
+          : 'Media research JSON must contain a "clusters" array.'),
+      });
+      absorb(retry.data, ' pass2');
+      supplied = clusterUrls.reduce((n, u) => n + u.length, 0);
+    } catch (error) {
+      log.info(`[documentary] Media research second pass failed (${error.message}) — continuing with ${supplied} URL(s), job not failed`);
+    }
   }
+  clusters.forEach((cluster, i) => {
+    if (!clusterUrls[i].length) return;
+    for (const shotIndex of cluster.shotIndices) youtube[String(shotIndex)] = clusterUrls[i];
+  });
   // Global pool = every supplied URL; the download rung's
   // subject gate makes it safe to offer beyond its cluster.
   const youtubeUrls = [...new Map(Object.values(youtube).flat()
@@ -5858,6 +6035,8 @@ module.exports = {
   isRelatedClipCandidate,
   commonsTitleMatchesQuery,
   commonsGateTier,
+  poolWindowTier,
+  researchUrlsWanted,
   normalizeCommonsQuery,
   clipTitleHasNegativeSignal,
   speakerNamedInTitle,
