@@ -928,7 +928,7 @@ async function normalizeVoiceoverLoudness(voicePath, signal) {
 async function applySfxMix(audioPath, cues, signal) {
   if (!audioPath || !Array.isArray(cues) || !cues.length) return 0;
   const marker = `${audioPath}.sfx.json`;
-  const hash = crypto.createHash('sha256').update(JSON.stringify(cues.map((c) => [c.sfxId, c.atSec, c.volume]))).digest('hex');
+  const hash = crypto.createHash('sha256').update(JSON.stringify(cues.map((c) => [c.sfxId, c.atSec, c.transientOffsetSec || 0, c.volume]))).digest('hex');
   try {
     const saved = JSON.parse(fs.readFileSync(marker, 'utf8'));
     if (saved.hash === hash) return cues.length;
@@ -942,8 +942,12 @@ async function applySfxMix(audioPath, cues, signal) {
     const filters = ['[0:a]aresample=48000,aformat=sample_fmts=fltp:channel_layouts=stereo[voice]'];
     const labels = ['[voice]'];
     cues.forEach((cue, i) => {
-      const delayMs = Math.max(0, Math.round(cue.atSec * 1000));
-      filters.push(`[${i + 1}:a]aresample=48000,aformat=sample_fmts=fltp:channel_layouts=stereo,volume=${cue.volume},adelay=${delayMs}|${delayMs}[sfx${i}]`);
+      const onsetOffset = Math.max(0, Number(cue.transientOffsetSec) || 0);
+      const startSec = cue.atSec - onsetOffset;
+      const trimPart = startSec < 0 ? `atrim=start=${(-startSec).toFixed(4)},asetpts=PTS-STARTPTS,` : '';
+      const delayMs = startSec > 0 ? Math.round(startSec * 1000) : 0;
+      const delayPart = delayMs > 0 ? `,adelay=${delayMs}|${delayMs}` : '';
+      filters.push(`[${i + 1}:a]${trimPart}aresample=48000,aformat=sample_fmts=fltp:channel_layouts=stereo,volume=${cue.volume}${delayPart}[sfx${i}]`);
       labels.push(`[sfx${i}]`);
     });
     filters.push(`${labels.join('')}amix=inputs=${labels.length}:duration=first:normalize=0,loudnorm=I=-16:TP=-1.5:LRA=11[out]`);
@@ -5987,7 +5991,8 @@ async function render(job, scriptText, workDir, options = {}) {
       job,
       preserveExplicitLayouts: true,
       directorScenes,
-      fontFaceCss: directorState.concept ? directedStudio.installFonts(projectDir, directorState.concept) : '',
+      fontFaceRules: directorState.concept ? directedStudio.installFontRules(projectDir, directorState.concept) : [],
+      fontFaceCss: '',
     });
     fs.writeFileSync(compositionPath, compositionTsx, 'utf8');
     fs.writeFileSync(rootPath, rootTsx, 'utf8');

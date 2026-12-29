@@ -102,3 +102,69 @@ test('directed budget and selection spread', () => {
   assert.equal(picks[0], 0);
   assert.equal(picks[picks.length - 1], 99);
 });
+
+test('editHistory hashes camelCase directed fields and catches buried 3-shot window repeats', () => {
+  const history = require('../lib/editHistory');
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'directed-win-'));
+  const historyPath = path.join(dir, 'edit-history.json');
+  const a = {
+    surfaceMode: 'light',
+    shots: [
+      { visualGrammar: 'g_a', focalZone: 'upper_left', maskMode: 'iris', cameraMotion: 'push', transitionIn: 'cut' },
+      { visualGrammar: 'g_b', focalZone: 'mid_right', maskMode: 'rect_frame', cameraMotion: 'pan', transitionIn: 'wipe' },
+      { visualGrammar: 'g_c', focalZone: 'center', maskMode: 'none', cameraMotion: 'hold', transitionIn: 'cut' },
+      { visualGrammar: 'g_d', focalZone: 'lower_left', maskMode: 'none', cameraMotion: 'drift', transitionIn: 'cut' },
+    ],
+  };
+  const b = {
+    surfaceMode: 'dark',
+    shots: [
+      { visualGrammar: 'g_a', focalZone: 'upper_left', maskMode: 'iris', cameraMotion: 'push', transitionIn: 'cut' },
+      { visualGrammar: 'g_b', focalZone: 'mid_right', maskMode: 'rect_frame', cameraMotion: 'pan', transitionIn: 'wipe' },
+      { visualGrammar: 'g_c', focalZone: 'center', maskMode: 'none', cameraMotion: 'hold', transitionIn: 'cut' },
+      { visualGrammar: 'g_d', focalZone: 'lower_left', maskMode: 'none', cameraMotion: 'drift', transitionIn: 'cut' },
+    ],
+  };
+  assert.notEqual(history.structuralSignature(a).hash, history.structuralSignature(b).hash);
+
+  // Reserve film with a 3-shot window [g_b, g_c, g_d]
+  assert.equal(history.checkAndReserve({ jobId: 'win-1', historyPath, blueprint: a }).ok, true);
+  // Different opening, SAME 3-shot window buried at positions 1..3 -> MUST collide!
+  const buried = {
+    surfaceMode: 'light',
+    shots: [
+      { visualGrammar: 'fresh_open', focalZone: 'upper_right', maskMode: 'none', cameraMotion: 'pull', transitionIn: 'cut' },
+      ...a.shots.slice(1),
+    ],
+  };
+  const res = history.checkAndReserve({ jobId: 'win-2', historyPath, blueprint: buried });
+  assert.equal(res.ok, false);
+  assert.ok(['window', 'similarity'].includes(res.collision.type));
+});
+
+test('installFontRules includes Lora italic and emits staticFile-safe descriptors', () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'directed-fonts-'));
+  const concept = directed.normalizeConcept(conceptRaw(), { directedIndices: [0, 1, 2], genreStyle: wildlife, fonts: DISPLAY_FONTS });
+  concept.typography.body = DISPLAY_FONTS.find((f) => f.id === 'lora');
+  const rules = directed.installFontRules(dir, concept);
+  assert.ok(rules.some((r) => r.family === 'Lora' && r.style === 'italic' && r.file === 'Lora-400-italic.ttf'));
+  assert.ok(fs.existsSync(path.join(dir, 'public', 'fonts', 'Lora-400-italic.ttf')));
+
+  const { generateEditorialCompositionTsx } = require('../lib/documentaryEditor');
+  const tsx = generateEditorialCompositionTsx({
+    topicTag: 'TEST', headerText: 'Test',
+    shots: [{ from: 0, dur: 90, assetPath: 'media/a.jpg', assetType: 'image', layout: 'media_hold', title: 'T', sub: '' }],
+    fontFaceRules: rules,
+  });
+  assert.ok(tsx.includes('staticFile(`fonts/${r.file}`)'));
+});
+
+test('sfxCatalog preserves transientOffsetSec for onset-aligned mixing', () => {
+  const { planSfxCues } = require('../lib/sfxCatalog');
+  const cues = planSfxCues({
+    genreId: 'tech',
+    shots: [{ shotIndex: 0, role: 'stat', startSec: 1.0 }, { shotIndex: 1, role: 'reveal', startSec: 12.0 }],
+  });
+  assert.ok(cues.length >= 1);
+  assert.equal(typeof cues[0].transientOffsetSec, 'number');
+});

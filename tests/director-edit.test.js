@@ -127,6 +127,39 @@ test('codegen: parallel, retry with error feedback, fallback disclosed', async (
   }));
   const shots = Array.from({ length: 10 }, () => ({ assetType: 'image', title: 't', sub: 's', dur: 192 }));
   let calls = 0;
+  const ALT_GOOD_CODE = `import React from "react";
+import { AbsoluteFill, OffthreadVideo, interpolate, staticFile, useCurrentFrame } from "remotion";
+export const HeroScene: React.FC<any> = (props) => {
+  const frame = useCurrentFrame();
+  const scale = interpolate(frame, [0, props.durationInFrames], [1.0, 1.08]);
+  const barW = interpolate(frame, [6, 40], [0, 88], { extrapolateRight: "clamp" });
+  const op = interpolate(frame, [0, 16], [0, 1], { extrapolateRight: "clamp" });
+  return (
+    <AbsoluteFill style={{ background: "#0D1117", overflow: "hidden" }}>
+      <OffthreadVideo
+        src={staticFile(props.assetPath)}
+        muted
+        style={{
+          width: "100%",
+          height: "100%",
+          objectFit: "cover",
+          transform: \`scale(\${scale})\`,
+          filter: "contrast(1.1)",
+        }}
+      />
+      <div style={{ position: "absolute", bottom: "12%", left: "6%", width: 720, opacity: op, borderLeft: "4px solid #d4a017", padding: 24 }}>
+        <div style={{ color: "#d4a017", fontFamily: props.fonts?.mono, fontSize: 14, letterSpacing: 3 }}>DISPATCH LOG</div>
+        <div style={{ color: "#ffffff", fontFamily: props.fonts?.display, fontSize: 72 }}>{props.title}</div>
+        <div style={{ color: "#e8e2d4", fontFamily: props.fonts?.body, fontSize: 22 }}>{Math.round(barW)}% COMPLETE</div>
+        <div style={{ marginTop: 12, height: 8, width: \`\${barW}%\`, background: "#d4a017" }} />
+      </div>
+      <div style={{ position: "absolute", bottom: "6%", right: "6%", color: "#e8e2d4", fontFamily: props.fonts?.mono, fontSize: 13 }}>END PLATE</div>
+      <div style={{ position: "absolute", top: "6%", left: "6%", width: 120, height: 2, background: "#d4a017" }} />
+      <div style={{ position: "absolute", top: "6%", right: "6%", width: 2, height: 80, background: "#d4a017" }} />
+    </AbsoluteFill>
+  );
+};
+`;
   const infer = async ({ messages }) => {
     calls += 1;
     const user = messages[1].content;
@@ -134,7 +167,7 @@ test('codegen: parallel, retry with error feedback, fallback disclosed', async (
       return { data: 'not code at all' };
     }
     if (user.includes('idea 8')) throw new Error('pool timeout');
-    return { data: GOOD_CODE };
+    return { data: user.includes('idea 4') ? ALT_GOOD_CODE : GOOD_CODE };
   };
   const { heroes: out } = await director.generateHeroComponents({
     heroes, shots, visualDNA: {}, width: 1920, height: 1080,
