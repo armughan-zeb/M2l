@@ -49,7 +49,7 @@ function resp(status, { json = null, text = '', headers = {} } = {}) {
 // Fake Google Drive resumable-upload server. `killOnPut` counts chunk
 // PUTs; when the count is reached the request throws a non-transient
 // error, the way a killed process simply never completes its request.
-function makeFakeGoogle({ killOnPut = 0 } = {}) {
+function makeFakeGoogle({ killOnPut = 0, statusQuery411Sessions = new Set() } = {}) {
   const state = {
     sessions: new Map(),
     files: new Map(),
@@ -87,6 +87,7 @@ function makeFakeGoogle({ killOnPut = 0 } = {}) {
       const headers = new Headers(options.headers || {});
       const range = headers.get('Content-Range') || '';
       if (range.startsWith('bytes */')) {
+        if (statusQuery411Sessions.has(u)) return resp(411, { text: 'Length Required' });
         if (s.received === 0) return resp(308, { headers: {} });
         return resp(308, { headers: { range: `bytes=0-${s.received - 1}` } });
       }
@@ -184,5 +185,35 @@ test('uninterrupted Drive upload completes and clears its session', async () => 
   assert.equal(uploaded.id, 'file-resumed-1');
   assert.equal(state.putRanges.length, 2);
   assert.equal(fs.existsSync(sessionFile), false);
+  fs.rmSync(dir, { recursive: true, force: true });
+});
+
+test('411 on the saved-session status query re-initialises fresh instead of parking forever', async () => {
+  // SW007, Dec 29 2026: 604/682 MB uploaded, daemon restarted, then
+  // every recovery retry died on the saved session's zero-body
+  // status query with 411 (egress proxy strips Content-Length: 0)
+  // and parked 30 min — the fresh-session path was never reached,
+  // so a finished master could never deliver. A 411 status query
+  // must be treated like an expired session: clear it, init fresh,
+  // upload the master, verify the receipt.
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'muse-upload-411-job-'));
+  const totalBytes = CHUNK + 1024;
+  const filePath = makeMaster(dir, totalBytes);
+  const sessionFile = path.join(dir, 'drive-upload-session.json');
+  const staleUri = 'https://upload.example/session-stale';
+  const { state, fetchImpl } = makeFakeGoogle({ statusQuery411Sessions: new Set([staleUri]) });
+  state.sessions.set(staleUri, { received: CHUNK, totalBytes });
+  fs.writeFileSync(sessionFile, JSON.stringify({
+    uploadUri: staleUri, parentId: 'vid-1', name: 'Test - VE016.mp4',
+    totalBytes, uploadedBytes: CHUNK, updatedAt: new Date().toISOString(),
+  }));
+  const drive = createDriveClient({ accessToken: 'fake-token', fetchImpl });
+  const uploaded = await drive.uploadFileResumable({ parentId: 'vid-1', name: 'Test - VE016.mp4', filePath, sessionFile });
+  assert.equal(uploaded.id, 'file-resumed-1');
+  assert.equal(Number(uploaded.size), totalBytes);
+  assert.equal(state.initCount, 1, 'a fresh resumable session was initialised after the 411');
+  assert.deepEqual(state.putRanges, [[0, CHUNK - 1], [CHUNK, totalBytes - 1]],
+    'the fresh session uploaded the whole master');
+  assert.equal(fs.existsSync(sessionFile), false, 'session file cleared on completion');
   fs.rmSync(dir, { recursive: true, force: true });
 });
