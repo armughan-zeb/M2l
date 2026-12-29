@@ -879,7 +879,7 @@ async function buildSoundbiteAudioTrack({ voicePath, voiceDurationSec, soundbite
 // Single-owner loudness (Dec 29 directed system): narration is
 // normalized to -16 LUFS once, in place, marker-guarded so resume
 // never double-normalizes. Soundbite mix loudnorms its concat too.
-// No music/SFX track exists in documentary path (ducking N/A).
+// SFX cues (zip catalog) mix in later via applySfxMix, same owner.
 async function normalizeVoiceoverLoudness(voicePath, signal) {
   const marker = `${voicePath}.loudnorm.json`;
   try {
@@ -919,6 +919,42 @@ async function normalizeVoiceoverLoudness(voicePath, signal) {
   } catch (error) {
     log.warn(`[documentary] voiceover loudnorm failed (${String(error?.message || error).slice(0, 160)}); continuing with original voice level`);
     return false;
+  }
+}
+
+// Single-owner SFX mix (Dec 29 zip): canonical cleared cues mixed
+// once into the narration track, volume-capped, then loudnormed to
+// -16 LUFS. Marker-guarded by cue hash so resume never double-mixes.
+async function applySfxMix(audioPath, cues, signal) {
+  if (!audioPath || !Array.isArray(cues) || !cues.length) return 0;
+  const marker = `${audioPath}.sfx.json`;
+  const hash = crypto.createHash('sha256').update(JSON.stringify(cues.map((c) => [c.sfxId, c.atSec, c.volume]))).digest('hex');
+  try {
+    const saved = JSON.parse(fs.readFileSync(marker, 'utf8'));
+    if (saved.hash === hash) return cues.length;
+  } catch { /* mix below */ }
+  try {
+    const ffmpegBin = await ffmpeg.resolveBinary('ffmpeg');
+    if (!ffmpegBin) return 0;
+    const tmp = `${audioPath}.sfxmix.mp3`;
+    const args = ['-y', '-i', audioPath];
+    for (const cue of cues) args.push('-i', cue.file);
+    const filters = ['[0:a]aresample=48000,aformat=sample_fmts=fltp:channel_layouts=stereo[voice]'];
+    const labels = ['[voice]'];
+    cues.forEach((cue, i) => {
+      const delayMs = Math.max(0, Math.round(cue.atSec * 1000));
+      filters.push(`[${i + 1}:a]aresample=48000,aformat=sample_fmts=fltp:channel_layouts=stereo,volume=${cue.volume},adelay=${delayMs}|${delayMs}[sfx${i}]`);
+      labels.push(`[sfx${i}]`);
+    });
+    filters.push(`${labels.join('')}amix=inputs=${labels.length}:duration=first:normalize=0,loudnorm=I=-16:TP=-1.5:LRA=11[out]`);
+    args.push('-filter_complex', filters.join(';'), '-map', '[out]', '-ar', '48000', '-c:a', 'libmp3lame', '-b:a', '192k', tmp);
+    await runProcess(ffmpegBin, args, { timeoutMs: 10 * 60 * 1000, signal, label: 'ffmpeg sfx single-owner mix -16 LUFS' });
+    fs.renameSync(tmp, audioPath);
+    fs.writeFileSync(marker, JSON.stringify({ hash, cues: cues.map((c) => c.sfxId), at: new Date().toISOString() }));
+    return cues.length;
+  } catch (error) {
+    log.warn(`[documentary] sfx mix failed (${String(error?.message || error).slice(0, 160)}); continuing narration-only`);
+    return 0;
   }
 }
 
@@ -5701,6 +5737,7 @@ async function render(job, scriptText, workDir, options = {}) {
       fontId: c.typography.display.id,
       surfaceMode: c.surfaceMode,
       conceptName: c.conceptName,
+      graphicSystem: c.graphicSystem || null,
     };
     log.info(`[documentary] Job ${job.jobId}: visual world from directed concept (theme=${visualDNA.themeId}, surface=${c.surfaceMode}) — random grammar pools not primary`);
   }
@@ -5709,8 +5746,18 @@ async function render(job, scriptText, workDir, options = {}) {
   // collapsed soundbites can shift the timeline, so remap by the
   // shot's original index before codegen.
   if (directorState.heroes.length) {
+    const c = directorState.concept || {};
     directorState.heroes = directorState.heroes
-      .map((hero) => ({ ...hero, shotIndex: editorialShots.findIndex((s) => s.index === hero.shotIndex) }))
+      .map((hero, i, arr) => ({
+        ...hero,
+        shotIndex: editorialShots.findIndex((s) => s.index === hero.shotIndex),
+        conceptName: c.conceptName || '',
+        motionPersonality: c.motionPersonality || '',
+        transitionLanguage: c.transitionLanguage || '',
+        surfaceMode: c.surfaceMode || '',
+        graphicSystem: c.graphicSystem || null,
+        neighbourGrammar: arr[i - 1]?.visualGrammar || arr[i + 1]?.visualGrammar || '',
+      }))
       .filter((hero) => hero.shotIndex >= 0);
   }
   const finalAudioPath = soundbites.length
@@ -5783,6 +5830,7 @@ async function render(job, scriptText, workDir, options = {}) {
           projectDir,
           concurrency: Math.max(1, Math.min(6, Number(process.env.MUSE_DOCUMENTARY_DIRECTOR_CONCURRENCY) || 3)),
           timeoutMs: Number(process.env.MUSE_DOCUMENTARY_DIRECTOR_COMPONENT_TIMEOUT_MS) || 3 * 60 * 1000,
+          scriptText: narration,
           compileCheck: async (code) => {
             const r = await directedStudio.compileDirectedShot({ code, projectDir });
             return r.ok ? { ok: true } : { ok: false, error: (r.problems || []).join('; ') };
@@ -5865,6 +5913,24 @@ async function render(job, scriptText, workDir, options = {}) {
       directorState.cleanHolds = cleanHolds;
       log.info(`[documentary] Job ${job.jobId}: directed primary path — ${validatedHeroes.length} directed, ${cleanHolds} clean media holds, ${directedFailed.size} disclosed layout fallback(s)`);
 
+      // SFX: sparse genre-texture cues at validated directed shots,
+      // single-owner mix into narration, -16 LUFS. Never over soundbites.
+      try {
+        const { planSfxCues } = require('../lib/sfxCatalog');
+        const cues = planSfxCues({
+          genreId: genreStyle.id,
+          shots: validatedHeroes.map((h) => ({
+            shotIndex: h.shotIndex,
+            role: h.role || 'evidence',
+            startSec: (editorialShots[h.shotIndex]?.from || 0) / FPS,
+          })),
+        });
+        const mixed = await applySfxMix(renderAudioPath, cues, signal);
+        if (mixed) log.info(`[documentary] Job ${job.jobId}: sfx mix — ${mixed} canonical cue(s) (${cues.map((c) => c.sfxId).join(', ')}) at <=0.18 volume into -16 LUFS narration`);
+        directorState.sfxCues = cues.map((c) => ({ sfxId: c.sfxId, atSec: c.atSec, volume: c.volume }));
+      } catch (error) {
+        log.warn(`[documentary] Job ${job.jobId}: sfx planning failed (${String(error?.message || error).slice(0, 140)}); narration-only`);
+      }
       for (const hero of heroResults.filter((h) => h.status !== 'validated')) {
         log.warn(`[documentary] Job ${job.jobId}: director hero shot ${hero.shotIndex} fell back to fixed layout (${hero.reason || 'unknown'})`);
       }
@@ -6044,6 +6110,8 @@ async function render(job, scriptText, workDir, options = {}) {
       } : null,
       motion_personality: directorState.concept?.motionPersonality || '',
       transition_language: directorState.concept?.transitionLanguage || '',
+      graphic_system: directorState.concept?.graphicSystem || null,
+      sfx_cues: directorState.sfxCues || [],
       originality_signature: directorState.signature || '',
       replans: directorState.replans || 0,
       clean_media_holds: directorState.cleanHolds || 0,
@@ -6056,6 +6124,9 @@ async function render(job, scriptText, workDir, options = {}) {
       heroes: directorState.heroes.map((h) => ({
         shot_index: h.shotIndex,
         intent: h.intent,
+        role: h.role || '',
+        visual_grammar: h.visualGrammar || '',
+        focal_zone: h.focalZone || '',
         visual_idea: h.visualIdea,
         status: h.status || 'planned',
         reason: h.reason || '',

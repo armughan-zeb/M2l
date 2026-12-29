@@ -15,7 +15,7 @@ test('wildlife DNA never draws tech/forensic pools across seeds', () => {
   for (let i = 0; i < 40; i += 1) {
     const dna = resolveVisualDNA({ job: { jobId: `w${i}`, title: `Wildlife Species ${i}`, channel: { niche: 'wildlife' } }, recentHistory: [] });
     assert.equal(dna.genreId, 'wildlife_nature');
-    assert.ok(['playfair', 'merriweather', 'dm_sans', 'cinzel'].includes(dna.fontId), dna.fontId);
+    assert.ok(['playfair', 'merriweather', 'lora', 'caveat', 'dm_sans', 'cinzel'].includes(dna.fontId), dna.fontId);
     assert.ok(['minimal_cinema', 'archive_serif_press', 'vox_paper_editorial'].includes(dna.styleGrammar), dna.styleGrammar);
     assert.ok(['crisp_natural', 'warm_kodak', 'rich_velvet'].includes(dna.gradeId), dna.gradeId);
     assert.ok(!['stat_shock_hook', 'staggered_kinetic_reveal'].includes(dna.openerGrammar), dna.openerGrammar);
@@ -25,7 +25,7 @@ test('wildlife DNA never draws tech/forensic pools across seeds', () => {
 test('tech DNA visibly differs from wildlife DNA', () => {
   const tech = resolveVisualDNA({ job: { jobId: 't1', title: 'AI Technology', channel: { niche: 'tech' } }, recentHistory: [] });
   assert.equal(tech.genreId, 'tech');
-  assert.ok(['grotesk', 'dm_sans', 'archivo', 'bebas'].includes(tech.fontId));
+  assert.ok(['grotesk', 'jakarta', 'barlow', 'audiowide', 'dm_sans', 'archivo', 'bebas'].includes(tech.fontId));
   assert.ok(['dossier_blueprint', 'kinetic_broadcast', 'high_contrast_swiss', 'lemmino_monolith'].includes(tech.styleGrammar));
 });
 

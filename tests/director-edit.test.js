@@ -82,18 +82,32 @@ export const HeroScene: React.FC<any> = (props) => {
   const frame = useCurrentFrame();
   const scale = interpolate(frame, [0, props.durationInFrames], [1.1, 1]);
   const opacity = interpolate(frame, [0, 18], [0, 1], { extrapolateRight: "clamp" });
+  const lineW = interpolate(frame, [4, 28], [0, 100], { extrapolateRight: "clamp" });
+  const count = Math.round(interpolate(frame, [16, 70], [0, 1964], { extrapolateRight: "clamp" }));
+  const rise = interpolate(frame, [10, 40], [32, 0], { extrapolateRight: "clamp" });
   return (
     <AbsoluteFill style={{ background: "#101418", overflow: "hidden" }}>
-      <Img src={staticFile(props.assetPath)} style={{ width: "100%", height: "100%", objectFit: "cover", transform: \`scale(\${scale})\` }} />
-      <div style={{ position: "absolute", left: 96, top: 96, opacity, color: "#fff", fontFamily: props.fonts?.display, fontSize: 84, fontWeight: 800, maxWidth: 1100 }}>
-        {props.title}
-        <div style={{ height: 6, width: 220, background: props.palette?.accent || "#d4a017", marginTop: 24 }} />
+      <Img src={staticFile(props.assetPath)} style={{ width: "100%", height: "100%", objectFit: "cover", transform: \`scale(\${scale})\`, filter: "saturate(0.7) contrast(1.12) brightness(0.72)" }} />
+      <AbsoluteFill style={{ background: "linear-gradient(120deg, rgba(16,20,24,0.82), rgba(16,20,24,0.18))" }} />
+      <div style={{ position: "absolute", inset: 36, border: "1.5px solid rgba(255,255,255,0.35)" }} />
+      <div style={{ position: "absolute", top: 52, left: 64, opacity, color: "#d4a017", fontFamily: props.fonts?.mono, fontSize: 15, letterSpacing: 4 }}>ARCHIVE PLATE</div>
+      <div style={{ position: "absolute", left: 96, top: "30%", opacity, transform: \`translateY(\${rise}px)\`, maxWidth: 1050 }}>
+        <div style={{ color: "#ffffff", fontFamily: props.fonts?.display, fontSize: 92, fontWeight: 800, lineHeight: 0.95 }}>{props.title}</div>
+        <div style={{ height: 5, width: \`\${lineW}%\`, maxWidth: 620, background: "#d4a017", marginTop: 24 }} />
+        <div style={{ color: "#e8e2d4", fontFamily: props.fonts?.body, fontSize: 29, marginTop: 18 }}>Year {count.toLocaleString("en-US")}</div>
+        <div style={{ marginTop: 16, height: 9, width: "55%", background: "rgba(255,255,255,0.14)" }}>
+          <div style={{ height: "100%", width: \`\${(count / 1964) * 100}%\`, background: "#d4a017" }} />
+        </div>
       </div>
+      <svg style={{ position: "absolute", right: 84, bottom: 76 }} width="240" height="130">
+        <path d="M0 118 L70 44 L138 84 L240 12" stroke="#d4a017" fill="none" strokeWidth="3" />
+        <circle cx="240" cy="12" r="6" fill="#d4a017" />
+      </svg>
+      <div style={{ position: "absolute", right: 64, top: 52, color: "#e8e2d4", fontFamily: props.fonts?.mono, fontSize: 14, letterSpacing: 3 }}>PLATE ONE</div>
     </AbsoluteFill>
   );
 };
 `;
-
 test('static scan accepts clean component, rejects dangerous code', () => {
   assert.equal(director.staticScanComponent(GOOD_CODE).ok, true);
   for (const bad of [
@@ -107,7 +121,7 @@ test('static scan accepts clean component, rejects dangerous code', () => {
   }
 });
 
-test('codegen: parallel, one retry with error feedback, fallback disclosed', async () => {
+test('codegen: parallel, retry with error feedback, fallback disclosed', async () => {
   const heroes = [0, 4, 8].map((shotIndex) => ({
     shotIndex, intent: 'hook', visualIdea: `idea ${shotIndex}`, onScreenText: 'T', data: {}, zone: 'center',
   }));

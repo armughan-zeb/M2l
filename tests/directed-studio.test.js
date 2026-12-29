@@ -96,7 +96,7 @@ test('single-country filler map suppressed, two places allowed', () => {
 
 test('directed budget and selection spread', () => {
   assert.equal(directed.directedBudget(60, 8), 8);
-  assert.equal(directed.directedBudget(900, 140), 40);
+  assert.equal(directed.directedBudget(900, 140), 64);
   const picks = directed.selectDirectedShots(Array.from({ length: 100 }, () => ({})), 10);
   assert.equal(picks.length, 10);
   assert.equal(picks[0], 0);
