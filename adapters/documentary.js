@@ -26,6 +26,7 @@ const remotionStream = require('../lib/remotionStream');
 const { cleanGeneratedCode, runProcess, adaptiveRemotionConcurrency, inferWithMuse, createFrameProgressReporter, readStageCheckpoint, writeStageCheckpoint } = require('../lib/museBridgeInfer');
 const memoryJanitor = require('../lib/memoryJanitor');
 const directorEdit = require('../lib/directorEdit');
+const directedStudio = require('../lib/directedStudio');
 const { resolveGenreStyle } = require('../lib/genreStyle');
 const clipVision = require('../lib/clipVision');
 const {
@@ -41,6 +42,7 @@ const {
   recordDesignSignature,
   planEditorialShots,
   generateEditorialCompositionTsx,
+  DISPLAY_FONTS,
 } = require('../lib/documentaryEditor');
 
 const FPS = 24;
@@ -859,7 +861,7 @@ async function buildSoundbiteAudioTrack({ voicePath, voiceDurationSec, soundbite
     labels.push(`[b${i}]`);
   });
   voiceSegment(voiceFrom, voiceDur);
-  filters.push(`${labels.join('')}concat=n=${labels.length}:v=0:a=1[out]`);
+  filters.push(`${labels.join('')}concat=n=${labels.length}:v=0:a=1,loudnorm=I=-16:TP=-1.5:LRA=11[out]`);
   await runProcess(ffmpegBin, [
     '-y', ...inputs,
     '-filter_complex', filters.join(';'),
@@ -871,6 +873,53 @@ async function buildSoundbiteAudioTrack({ voicePath, voiceDurationSec, soundbite
     throw new Error(`soundbite audio mix failed verification (duration=${info.duration || 0}s, voiceover=${voiceDur}s)`);
   }
   return outPath;
+}
+
+
+// Single-owner loudness (Dec 29 directed system): narration is
+// normalized to -16 LUFS once, in place, marker-guarded so resume
+// never double-normalizes. Soundbite mix loudnorms its concat too.
+// No music/SFX track exists in documentary path (ducking N/A).
+async function normalizeVoiceoverLoudness(voicePath, signal) {
+  const marker = `${voicePath}.loudnorm.json`;
+  try {
+    const stat = fs.statSync(voicePath);
+    try {
+      const saved = JSON.parse(fs.readFileSync(marker, 'utf8'));
+      if (saved.size === stat.size) return false;
+    } catch { /* normalize below */ }
+    const ffmpegBin = await ffmpeg.resolveBinary('ffmpeg');
+    if (!ffmpegBin) return false;
+    const tmp = `${voicePath}.loudnorm.mp3`;
+    // Two-pass measured loudnorm: single-pass dynamic lands ~1.4 LU
+    // off target; measured linear mode hits -16 LUFS closely.
+    let filter = 'loudnorm=I=-16:TP=-1.5:LRA=11';
+    try {
+      const { execFile } = require('node:child_process');
+      const measured = await new Promise((resolve) => {
+        execFile(ffmpegBin, ['-i', voicePath, '-vn', '-af', 'loudnorm=I=-16:TP=-1.5:LRA=11:print_format=json', '-f', 'null', '-'],
+          { timeout: 5 * 60 * 1000 }, (err, stdout, stderr) => {
+            const m = String(stderr || '').match(/\{[^{}]*"input_i"[^{}]*\}/);
+            resolve(m ? JSON.parse(m[0]) : null);
+          });
+      });
+      if (measured?.input_i) {
+        filter = `loudnorm=I=-16:TP=-1.5:LRA=11:measured_I=${measured.input_i}:measured_TP=${measured.input_tp}:measured_LRA=${measured.input_lra}:measured_thresh=${measured.input_thresh}:offset=${measured.target_offset}:linear=true`;
+      }
+    } catch { /* single-pass fallback */ }
+    await runProcess(ffmpegBin, [
+      '-y', '-i', voicePath,
+      '-af', filter,
+      '-ar', '48000', '-c:a', 'libmp3lame', '-b:a', '192k', tmp,
+    ], { timeoutMs: 10 * 60 * 1000, signal, label: 'ffmpeg voiceover loudnorm -16 LUFS' });
+    fs.renameSync(tmp, voicePath);
+    const after = fs.statSync(voicePath);
+    fs.writeFileSync(marker, JSON.stringify({ size: after.size, targetLufs: -16, at: new Date().toISOString() }));
+    return true;
+  } catch (error) {
+    log.warn(`[documentary] voiceover loudnorm failed (${String(error?.message || error).slice(0, 160)}); continuing with original voice level`);
+    return false;
+  }
 }
 
 // NOTE: the generated Shot template deliberately puts NO `loop` prop on
@@ -5416,6 +5465,10 @@ async function render(job, scriptText, workDir, options = {}) {
   } else {
     log.info(`[documentary] Job ${job.jobId}: reusing voiceover checkpoint (${voiceDurationSec.toFixed(2)}s)`);
   }
+  if (await normalizeVoiceoverLoudness(voicePath, signal)) {
+    log.info(`[documentary] Job ${job.jobId}: voiceover normalized to -16 LUFS (single-owner mix)`);
+    try { voiceDurationSec = (await ffmpeg.probeVideo(voicePath)).duration || voiceDurationSec; } catch { /* keep */ }
+  }
   writeStageCheckpoint(checkpointPath, inputDigest, { tts: { durationSec: voiceDurationSec, voice } });
 
   const voiceFrames = Math.max(300, Math.ceil(voiceDurationSec * FPS));
@@ -5467,13 +5520,14 @@ async function render(job, scriptText, workDir, options = {}) {
   const genreStyle = resolveGenreStyle(job, { topicTag: plan.topicTag || '', scriptText: narration });
   log.info(`[documentary] Job ${job.jobId}: genre style ${genreStyle.id} (${genreStyle.label}) — editing constrained to subject world`);
 
-  // Director edit (Dec 27, balanced): ONE blueprint call after shots
-  // planning, before media, so hero scenes drive their media query.
-  // Checkpointed by input digest; any failure = no heroes, disclosed,
-  // production continues on the fixed-layout engine. Kill-switch
-  // MUSE_DOCUMENTARY_DIRECTOR=0.
+  // Directed studio (Dec 29, anti-templated replacement): art
+  // director invents this film's visual world via Muse inference
+  // (genre-constrained), originality gate reserves its structural
+  // signature (replan x2 on collision), per-shot treatments authored
+  // fresh later. Fixed layouts are emergency fallback only.
+  // Kill-switch MUSE_DOCUMENTARY_DIRECTED=0 / MUSE_DOCUMENTARY_DIRECTOR=0.
   const directorState = {
-    enabled: directorEdit.directorEnabled(),
+    enabled: directorEdit.directorEnabled() && directedStudio.directedEnabled(),
     budget: 0,
     heroes: [],
     dropped: [],
@@ -5481,85 +5535,76 @@ async function render(job, scriptText, workDir, options = {}) {
     codegenMs: 0,
     validationMs: 0,
     error: '',
+    concept: null,
+    signature: '',
+    replans: 0,
   };
   if (directorState.enabled) {
-    const blueprintPath = path.join(projectDir, 'director-blueprint.json');
-    directorState.budget = directorEdit.heroBudget(voiceDurationSec, normalizedShots.length);
+    const blueprintPath = path.join(projectDir, 'directed-blueprint.json');
+    directorState.budget = directedStudio.directedBudget(voiceDurationSec, normalizedShots.length);
     let savedBlueprint = null;
     try {
       const parsed = JSON.parse(fs.readFileSync(blueprintPath, 'utf8'));
-      if (parsed?.digest === inputDigest && Array.isArray(parsed.heroes) && parsed.genreId === genreStyle.id) savedBlueprint = parsed;
+      if (parsed?.digest === inputDigest && parsed.concept && parsed.genreId === genreStyle.id) savedBlueprint = parsed;
     } catch { /* ignore */ }
     if (savedBlueprint) {
-      directorState.heroes = savedBlueprint.heroes;
-      directorState.dropped = savedBlueprint.dropped || [];
-      log.info(`[documentary] Job ${job.jobId}: reusing director blueprint checkpoint (${directorState.heroes.length} hero scene(s))`);
+      directorState.concept = savedBlueprint.concept;
+      directorState.heroes = savedBlueprint.concept.shots || [];
+      directorState.signature = savedBlueprint.signature || '';
+      log.info(`[documentary] Job ${job.jobId}: reusing directed blueprint checkpoint ("${directorState.concept.conceptName}", ${directorState.heroes.length} directed shot(s))`);
     } else {
       const blueprintStart = Date.now();
       try {
-        onProgress(22, '[documentary] Director blueprint: planning bespoke hero scenes via Muse', true);
+        onProgress(22, '[documentary] Art direction: inventing this film visual world via Muse', true);
         const channelName = job.channel?.name || plan.topicTag || '';
         const historyDir = process.env.MUSE_DIRECTOR_HISTORY_DIR
           || path.join(os.homedir(), 'workspace', 'vidnets-runtime', 'director-history');
-        const historyPath = directorEdit.directorHistoryPath(channelName, historyDir);
-        const recentIdeas = directorEdit.readDirectorHistory(historyPath);
-        const candidateIndices = directorEdit.selectHeroCandidates(normalizedShots, directorState.budget);
-        const reply = await inferWithMuse({
-          operation: 'documentary_director_blueprint',
-          kind: 'text',
-          messages: directorEdit.buildBlueprintMessages({
-            title: job.title || 'Documentary',
-            scriptText: narration,
-            shots: normalizedShots,
-            candidateIndices,
-            budget: directorState.budget,
-            recentIdeas,
-            channelName,
-            genreStyle,
-          }),
-          responseFormat: directorEdit.BLUEPRINT_SCHEMA,
+        const directedIndices = directedStudio.selectDirectedShots(normalizedShots, directorState.budget);
+        const planned = await directedStudio.planDirectedFilm({
+          infer: async ({ operation, messages, json, timeoutMs }) => {
+            const reply = await inferWithMuse({
+              operation, kind: 'text', messages,
+              responseFormat: json, jobId: job.jobId, timeoutMs,
+              signal, workDir, inferFn: options.inferFn, maxAttempts: 2,
+            });
+            inferRequests.push({ id: reply.id, operation });
+            return reply;
+          },
+          title: job.title || 'Documentary',
+          channelName,
+          scriptText: narration,
+          shots: normalizedShots,
+          directedIndices,
+          genreStyle,
+          fonts: DISPLAY_FONTS,
+          historyPath: path.join(historyDir, 'edit-history.json'),
           jobId: job.jobId,
           timeoutMs: Number(process.env.MUSE_DOCUMENTARY_DIRECTOR_TIMEOUT_MS) || 4 * 60 * 1000,
-          signal,
-          workDir,
-          inferFn: options.inferFn,
-          // Optional enhancement with a disclosed fixed-layout
-          // fallback: bounded retries, never blocks production long.
-          maxAttempts: 2,
         });
-        inferRequests.push({ id: reply.id, operation: 'documentary_director_blueprint' });
-        const normalized = directorEdit.normalizeBlueprint(reply.data, {
-          candidateIndices,
-          budget: directorState.budget,
-          recentIdeas,
-          genreStyle,
-        });
-        directorState.heroes = normalized.heroes;
-        directorState.dropped = normalized.dropped;
+        directorState.concept = planned.concept;
+        directorState.heroes = planned.concept.shots.map((h) => ({
+          ...h,
+          conceptName: planned.concept.conceptName,
+          motionPersonality: planned.concept.motionPersonality,
+          transitionLanguage: planned.concept.transitionLanguage,
+          surfaceMode: planned.concept.surfaceMode,
+        }));
+        directorState.signature = planned.signature;
+        directorState.replans = planned.replans;
+        directorState.error = planned.error || '';
         writeJsonAtomic(blueprintPath, {
-          digest: inputDigest,
-          genreId: genreStyle.id,
-          budget: directorState.budget,
-          heroes: directorState.heroes,
-          dropped: directorState.dropped,
-          historyPath,
+          digest: inputDigest, genreId: genreStyle.id, budget: directorState.budget,
+          concept: planned.concept, signature: planned.signature,
+          replans: planned.replans, error: planned.error || '',
           createdAt: new Date().toISOString(),
         });
-        log.info(`[documentary] Job ${job.jobId}: director blueprint — ${directorState.heroes.length} hero scene(s) planned (budget ${directorState.budget}, dropped ${directorState.dropped.length})`);
+        log.info(`[documentary] Job ${job.jobId}: directed concept "${planned.concept.conceptName}" (${planned.concept.surfaceMode}, ${directorState.heroes.length} directed shot(s), replans ${planned.replans}${planned.concept.fallback ? ', FALLBACK concept disclosed' : ''})`);
       } catch (error) {
         directorState.error = String(error?.message || error).slice(0, 300);
         directorState.heroes = [];
-        log.warn(`[documentary] Job ${job.jobId}: director blueprint failed (${directorState.error}); continuing with fixed-layout edit`);
+        log.warn(`[documentary] Job ${job.jobId}: directed planning failed (${directorState.error}); continuing disclosed fallback`);
       }
       directorState.blueprintMs = Date.now() - blueprintStart;
-    }
-    // Hero media need drives the shot query (edit intent first).
-    for (const hero of directorState.heroes) {
-      const shot = normalizedShots[hero.shotIndex];
-      if (shot && hero.mediaNeed) {
-        shot.directorOriginalQuery = shot.query;
-        shot.query = hero.mediaNeed;
-      }
     }
   }
   let savedMediaCheckpoint = null;
@@ -5632,7 +5677,7 @@ async function render(job, scriptText, workDir, options = {}) {
   writeStageCheckpoint(checkpointPath, inputDigest, { mediaReady: { totalShots: resolvedShots.length, videoShotCount, imageShotCount, graphicShotCount } });
 
   const templateConfig = loadTemplateConfig(template.dir);
-  const visualDNA = resolveVisualDNA({
+  let visualDNA = resolveVisualDNA({
     templateId: template.id,
     templateConfig,
     job,
@@ -5642,6 +5687,23 @@ async function render(job, scriptText, workDir, options = {}) {
     creativeDirection: plan.creativeDirection || null,
     genreStyle,
   });
+  if (directorState.concept) {
+    const c = directorState.concept;
+    visualDNA = {
+      ...visualDNA,
+      themeId: `directed_${c.conceptName.toLowerCase().replace(/[^a-z0-9]+/g, '_').slice(0, 48)}`,
+      palette: c.palette,
+      fonts: {
+        display: c.typography.display.display,
+        body: c.typography.body.body || c.typography.display.body,
+        mono: c.typography.mono.mono || c.typography.display.mono,
+      },
+      fontId: c.typography.display.id,
+      surfaceMode: c.surfaceMode,
+      conceptName: c.conceptName,
+    };
+    log.info(`[documentary] Job ${job.jobId}: visual world from directed concept (theme=${visualDNA.themeId}, surface=${c.surfaceMode}) — random grammar pools not primary`);
+  }
   const editorialShots = planEditorialShots(resolvedShots, visualDNA);
   // Director heroes were planned against normalizedShots indices;
   // collapsed soundbites can shift the timeline, so remap by the
@@ -5691,6 +5753,7 @@ async function render(job, scriptText, workDir, options = {}) {
     try {
       onProgress(62, `[documentary] Director edit: generating ${directorState.heroes.length} bespoke hero scene(s)`, true);
       await ensureNodeModules(template.dir, projectDir, signal);
+      directedStudio.installPrimitives(projectDir);
       const componentsPath = path.join(projectDir, 'director-components.json');
       let cached = null;
       try {
@@ -5720,6 +5783,10 @@ async function render(job, scriptText, workDir, options = {}) {
           projectDir,
           concurrency: Math.max(1, Math.min(6, Number(process.env.MUSE_DOCUMENTARY_DIRECTOR_CONCURRENCY) || 3)),
           timeoutMs: Number(process.env.MUSE_DOCUMENTARY_DIRECTOR_COMPONENT_TIMEOUT_MS) || 3 * 60 * 1000,
+          compileCheck: async (code) => {
+            const r = await directedStudio.compileDirectedShot({ code, projectDir });
+            return r.ok ? { ok: true } : { ok: false, error: (r.problems || []).join('; ') };
+          },
           infer: ({ operation, messages, json, timeoutMs }) => inferWithMuse({
             operation,
             kind: 'text',
@@ -5782,6 +5849,22 @@ async function render(job, scriptText, workDir, options = {}) {
         } catch { /* history is best-effort */ }
       }
       log.info(`[documentary] Job ${job.jobId}: director edit — ${validatedHeroes.length}/${heroResults.length} hero scene(s) validated, ${heroResults.length - validatedHeroes.length} fallback (codegen ${Math.round(directorState.codegenMs / 1000)}s, validation ${Math.round(directorState.validationMs / 1000)}s)`);
+      // Anti-templated primary path: shots without a validated
+      // directed component render as clean media holds, not fixed
+      // layout cards. Per-shot authoring failures keep their layout
+      // as disclosed emergency fallback (counted in manifest).
+      const directedOk = new Set(validatedHeroes.map((h) => h.shotIndex));
+      const directedFailed = new Set(heroResults.filter((h) => h.status !== 'validated').map((h) => h.shotIndex));
+      let cleanHolds = 0;
+      editorialShots.forEach((shot, idx) => {
+        if (!directedOk.has(idx) && !directedFailed.has(idx) && !shot.soundbite) {
+          shot.layout = 'media_hold';
+          cleanHolds += 1;
+        }
+      });
+      directorState.cleanHolds = cleanHolds;
+      log.info(`[documentary] Job ${job.jobId}: directed primary path — ${validatedHeroes.length} directed, ${cleanHolds} clean media holds, ${directedFailed.size} disclosed layout fallback(s)`);
+
       for (const hero of heroResults.filter((h) => h.status !== 'validated')) {
         log.warn(`[documentary] Job ${job.jobId}: director hero shot ${hero.shotIndex} fell back to fixed layout (${hero.reason || 'unknown'})`);
       }
@@ -5838,6 +5921,7 @@ async function render(job, scriptText, workDir, options = {}) {
       job,
       preserveExplicitLayouts: true,
       directorScenes,
+      fontFaceCss: directorState.concept ? directedStudio.installFonts(projectDir, directorState.concept) : '',
     });
     fs.writeFileSync(compositionPath, compositionTsx, 'utf8');
     fs.writeFileSync(rootPath, rootTsx, 'utf8');
@@ -5949,6 +6033,20 @@ async function render(job, scriptText, workDir, options = {}) {
     width: renderWidth,
     height: renderHeight,
     director: directorState.enabled ? {
+      engine: 'directed',
+      concept_name: directorState.concept?.conceptName || '',
+      surface_mode: directorState.concept?.surfaceMode || '',
+      palette: directorState.concept?.palette || null,
+      typography: directorState.concept ? {
+        display: directorState.concept.typography.display.id,
+        body: directorState.concept.typography.body.id,
+        mono: directorState.concept.typography.mono.id,
+      } : null,
+      motion_personality: directorState.concept?.motionPersonality || '',
+      transition_language: directorState.concept?.transitionLanguage || '',
+      originality_signature: directorState.signature || '',
+      replans: directorState.replans || 0,
+      clean_media_holds: directorState.cleanHolds || 0,
       budget: directorState.budget,
       blueprint_ms: directorState.blueprintMs,
       codegen_ms: directorState.codegenMs,
@@ -6021,6 +6119,7 @@ module.exports = {
   researchMediaPlan,
   finalizeSoundbiteTimeline,
   buildSoundbiteAudioTrack,
+  normalizeVoiceoverLoudness,
   generateCompositionTsx,
   generateRemotionRootTsx,
   renderDocumentaryWithCheckpoints,
