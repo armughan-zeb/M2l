@@ -4993,6 +4993,7 @@ const MEDIA_RESEARCH_SCHEMA = {
             required: ['cluster', 'query', 'urls'],
             properties: {
               cluster: { type: 'number' },
+              query: { type: 'string' },
               urls: {
                 type: 'array',
                 items: {
