@@ -68,3 +68,59 @@ test('deferred clip-retry pass upgrades video-still when clip lands on retry', a
   assert.ok(result.videoShotCount >= 1, `video=${result.videoShotCount} image=${result.imageShotCount}`);
   assert.ok(result.mediaReport.some((r) => /deferred retry/.test(r.cause || '')), JSON.stringify(result.mediaReport.map((r) => r.cause)));
 });
+
+test('searchCommonsVideos sticks to api.wikimedia.org gateway after primary DNS failure', async () => {
+  const calls = [];
+  const ctx = {};
+  const fetchFn = async (url) => {
+    calls.push(String(url));
+    if (String(url).includes('commons.wikimedia.org/w/api.php')) {
+      throw new Error('getaddrinfo ENOTFOUND commons.wikimedia.org');
+    }
+    if (String(url).includes('api.wikimedia.org/core/v1/commons/search/page')) {
+      return {
+        ok: true,
+        status: 200,
+        json: async () => ({ pages: [{ key: 'File:Cheetah_running.webm', title: 'File:Cheetah running.webm' }] }),
+      };
+    }
+    if (String(url).includes('api.wikimedia.org/core/v1/commons/file/')) {
+      return {
+        ok: true,
+        status: 200,
+        json: async () => ({
+          original: { mediatype: 'VIDEO', url: 'https://upload.wikimedia.org/wikipedia/commons/a/ab/Cheetah_running.webm', duration: 18, width: 1280, height: 720 },
+        }),
+      };
+    }
+    throw new Error(`unexpected url: ${url}`);
+  };
+  const v1 = await documentary.searchCommonsVideos('cheetah running', { fetchFn, timeoutMs: 5000, ctx });
+  assert.equal(v1.length, 1);
+  assert.equal(v1[0].viaGateway, true);
+  assert.equal(ctx.commonsPrimaryFailed, true);
+  const primaryCallsBefore = calls.filter((u) => u.includes('commons.wikimedia.org/w/api.php')).length;
+  const v2 = await documentary.searchCommonsVideos('lion walking', { fetchFn, timeoutMs: 5000, ctx });
+  assert.equal(v2.length, 1);
+  const primaryCallsAfter = calls.filter((u) => u.includes('commons.wikimedia.org/w/api.php')).length;
+  assert.equal(primaryCallsAfter, primaryCallsBefore, 'subsequent searches must skip broken primary DNS');
+});
+
+test('parseVisionVerdict keeps low-confidence badContent on accept verdict as uncertain', () => {
+  const clipVision = require('../lib/clipVision');
+  const low = clipVision.parseVisionVerdict({
+    verdict: 'accept', subjectVisible: true, wrongEntity: false,
+    sceneMatches: true, badContent: true, confidence: 0.4, reason: 'possible title card edge',
+  }, 'exact');
+  assert.equal(low.decision, 'uncertain');
+  const corner = clipVision.parseVisionVerdict({
+    verdict: 'accept', subjectVisible: true, wrongEntity: false,
+    sceneMatches: true, badContent: true, confidence: 0.9, reason: 'minor corner watermark',
+  }, 'exact');
+  assert.equal(corner.decision, 'accept');
+  const high = clipVision.parseVisionVerdict({
+    verdict: 'accept', subjectVisible: true, wrongEntity: false,
+    sceneMatches: true, badContent: true, confidence: 0.9, reason: 'presenter talking to camera',
+  }, 'exact');
+  assert.equal(high.decision, 'reject');
+});

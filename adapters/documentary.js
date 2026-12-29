@@ -2210,7 +2210,7 @@ function normalizeCommonsQuery(query) {
   return plain.slice(0, 2).join(' ') || 'wildlife';
 }
 
-async function searchCommonsVideos(query, { signal, timeoutMs, fetchFn, sleepFn } = {}) {
+async function searchCommonsVideos(query, { signal, timeoutMs, fetchFn, sleepFn, ctx = null } = {}) {
   const fetchImpl = fetchFn || fetch;
   // CirrusSearch intermittently answers HTTP 200 with an error
   // payload ("cirrussearch-too-busy-error") instead of results.
@@ -2222,7 +2222,7 @@ async function searchCommonsVideos(query, { signal, timeoutMs, fetchFn, sleepFn 
   // throw a typed transient so the caller never caches it.
   for (let attempt = 0; attempt < 3; attempt += 1) {
     try {
-      return await searchCommonsVideosOnce(query, { signal, timeoutMs, fetchFn });
+      return await searchCommonsVideosOnce(query, { signal, timeoutMs, fetchFn, ctx });
     } catch (error) {
       if (!error?.commonsSearchBusy || attempt >= 2) throw error;
       const delayMs = 2000 * (attempt + 1) + Math.floor(Math.random() * 1000);
@@ -2233,7 +2233,63 @@ async function searchCommonsVideos(query, { signal, timeoutMs, fetchFn, sleepFn 
   return [];
 }
 
-async function searchCommonsVideosOnce(query, { signal, timeoutMs, fetchFn } = {}) {
+const COMMONS_GATEWAY_BASE = 'https://api.wikimedia.org/core/v1/commons';
+
+async function searchCommonsGatewayVideos(shortQuery, { headers, signal, timeoutMs, fetchImpl, startedAt, query }) {
+  const searchUrl = `${COMMONS_GATEWAY_BASE}/search/page?q=${encodeURIComponent(`filetype:video ${shortQuery}`)}&limit=12`;
+  let res;
+  try {
+    res = await fetchImpl(searchUrl, { headers, signal: pdfTimeoutSignal(signal, Math.min(12000, timeoutMs || 12000)) });
+  } catch (error) {
+    if (signal?.aborted) throw error;
+    const err = new Error(`Commons gateway failed for "${query}": ${error.message}`);
+    err.commonsSearchFailed = true;
+    throw err;
+  }
+  if (!res.ok) {
+    try { await res.body?.cancel(); } catch { /* ignore */ }
+    if (res.status === 429 || res.status === 403) throw pdfSourceStoppedError('wikimedia', `gateway HTTP ${res.status}`);
+    const err = new Error(`Commons gateway HTTP ${res.status} for "${query}"`);
+    err.commonsSearchFailed = true;
+    throw err;
+  }
+  let data;
+  try { data = await res.json(); } catch { return []; }
+  const titles = (Array.isArray(data?.pages) ? data.pages : [])
+    .map((row) => String(row?.key || row?.title || '').trim())
+    .filter((t) => t.startsWith('File:'))
+    .slice(0, 8);
+  const videos = [];
+  for (const title of titles) {
+    try {
+      const fileUrl = `${COMMONS_GATEWAY_BASE}/file/${encodeURIComponent(title)}`;
+      const fileRes = await fetchImpl(fileUrl, { headers, signal: pdfTimeoutSignal(signal, 8000) });
+      if (!fileRes.ok) { try { await fileRes.body?.cancel(); } catch { /* ignore */ } continue; }
+      const payload = await fileRes.json();
+      const orig = payload?.original || {};
+      const duration = Number(orig.duration) || 0;
+      const url = String(orig.url || '').trim();
+      if (orig.mediatype !== 'VIDEO' || !/^https?:\/\//i.test(url)) continue;
+      if (duration > 0 && duration < 3) continue;
+      if (duration > MAX_COMMONS_CLIP_DURATION_SEC) continue;
+      videos.push({
+        url,
+        title: title.replace(/^File:/, '').replace(/_/g, ' '),
+        duration,
+        width: Number(orig.width) || 0,
+        height: Number(orig.height) || 0,
+        mime: String(orig.mediatype || 'video/webm'),
+        source: `https://commons.wikimedia.org/wiki/${encodeURIComponent(title.replace(/\s+/g, '_')).replace(/%3A/gi, ':')}`,
+        viaGateway: true,
+        categories: [],
+      });
+    } catch { /* try next file */ }
+  }
+  log.info(`[documentary] Commons gateway fallback for "${query}": ${videos.length} video(s) in ${Date.now() - startedAt}ms`);
+  return videos;
+}
+
+async function searchCommonsVideosOnce(query, { signal, timeoutMs, fetchFn, ctx = null } = {}) {
   const fetchImpl = fetchFn || fetch;
   const startedAt = Date.now();
   // Dec 29 (Commons docs / API etiquette): the old request was
@@ -2242,14 +2298,18 @@ async function searchCommonsVideosOnce(query, { signal, timeoutMs, fetchFn } = {
   // (~4.3s each, cirrussearch-too-busy). Now: light list=search
   // first (srnamespace=6 File:, srlimit=20, documented
   // filetype:video), then ONE videoinfo+categories call for the
-  // top titles only. gzip accepted, descriptive UA, maxlag so a
-  // lagged replica answers busy instead of serving stale heavy
-  // work. Results are cached per query per build by the caller.
+  // top titles only. Falls back to api.wikimedia.org/core/v1/commons
+  // when commons.wikimedia.org hits DNS/connection/timeout/502/504,
+  // and sticks to the gateway for the rest of the build (zero wasted timeout).
   const headers = {
     'User-Agent': WIKIMEDIA_USER_AGENT,
     'Accept-Encoding': 'gzip',
     Connection: 'close',
   };
+  const shortQuery = normalizeCommonsQuery(query);
+  if (ctx?.commonsPrimaryFailed) {
+    return await searchCommonsGatewayVideos(shortQuery, { headers, signal, timeoutMs, fetchImpl, startedAt, query });
+  }
   const fetchJson = async (api, label) => {
     let res;
     try {
@@ -2264,12 +2324,19 @@ async function searchCommonsVideosOnce(query, { signal, timeoutMs, fetchFn } = {
         throw timeoutError;
       }
       log.info(`[documentary] Commons video search failed for "${query}" after ${elapsedMs}ms: ${error.message}`);
-      return null;
+      const netErr = new Error(`Commons ${label} network failure for "${query}": ${error.message}`);
+      netErr.commonsSearchFailed = true;
+      throw netErr;
     }
     if (!res.ok) {
       try { await res.body?.cancel(); } catch { /* ignore */ }
       if (res.status === 429 || res.status === 403) throw pdfSourceStoppedError('wikimedia', `HTTP ${res.status}`);
       log.info(`[documentary] Commons ${label} for "${query}" returned HTTP ${res.status} after ${Date.now() - startedAt}ms — moving on`);
+      if (res.status === 502 || res.status === 503 || res.status === 504) {
+        const gwErr = new Error(`Commons ${label} HTTP ${res.status} for "${query}"`);
+        gwErr.commonsSearchFailed = true;
+        throw gwErr;
+      }
       return null;
     }
     let data;
@@ -2281,15 +2348,20 @@ async function searchCommonsVideosOnce(query, { signal, timeoutMs, fetchFn } = {
     }
     return data;
   };
-  // Armughan Dec 29: ONLY short general queries to Commons
-  // (1-2 words, subject class). Enforced here so no caller can
-  // send a long phrase: keep intitle: terms (max 2) or the
-  // first 2 plain words, drop operators/scene filler.
-  const shortQuery = normalizeCommonsQuery(query);
-  const searchApi = 'https://commons.wikimedia.org/w/api.php?action=query&format=json&list=search'
-    + `&srsearch=${encodeURIComponent(`filetype:video ${shortQuery}`)}`
-    + '&srnamespace=6&srlimit=20&srprop=&maxlag=30';
-  const searchData = await fetchJson(searchApi, 'search');
+  let searchData;
+  try {
+    const searchApi = 'https://commons.wikimedia.org/w/api.php?action=query&format=json&list=search'
+      + `&srsearch=${encodeURIComponent(`filetype:video ${shortQuery}`)}`
+      + '&srnamespace=6&srlimit=20&srprop=&maxlag=30';
+    searchData = await fetchJson(searchApi, 'search');
+  } catch (error) {
+    if (error?.pdfSourceStopped || error?.commonsSearchBusy) throw error;
+    if (error?.commonsSearchFailed || error?.commonsSearchTimeout) {
+      if (ctx) ctx.commonsPrimaryFailed = true;
+      return await searchCommonsGatewayVideos(shortQuery, { headers, signal, timeoutMs, fetchImpl, startedAt, query });
+    }
+    throw error;
+  }
   if (!searchData) return [];
   const titles = (searchData?.query?.search || [])
     .map((r) => String(r?.title || '').trim()).filter(Boolean).slice(0, 20);
@@ -2297,10 +2369,20 @@ async function searchCommonsVideosOnce(query, { signal, timeoutMs, fetchFn } = {
     log.info(`[documentary] Commons video search for "${query}": 0 video(s) in ${Date.now() - startedAt}ms`);
     return [];
   }
-  const infoApi = 'https://commons.wikimedia.org/w/api.php?action=query&format=json'
-    + `&titles=${encodeURIComponent(titles.join('|'))}`
-    + '&prop=videoinfo%7Ccategories&viprop=url%7Csize%7Cmime%7Cderivatives&viurlwidth=1280&cllimit=10&clshow=!hidden&maxlag=30';
-  const infoData = await fetchJson(infoApi, 'videoinfo');
+  let infoData;
+  try {
+    const infoApi = 'https://commons.wikimedia.org/w/api.php?action=query&format=json'
+      + `&titles=${encodeURIComponent(titles.join('|'))}`
+      + '&prop=videoinfo%7Ccategories&viprop=url%7Csize%7Cmime%7Cderivatives&viurlwidth=1280&cllimit=10&clshow=!hidden&maxlag=30';
+    infoData = await fetchJson(infoApi, 'videoinfo');
+  } catch (error) {
+    if (error?.pdfSourceStopped || error?.commonsSearchBusy) throw error;
+    if (error?.commonsSearchFailed || error?.commonsSearchTimeout) {
+      if (ctx) ctx.commonsPrimaryFailed = true;
+      return await searchCommonsGatewayVideos(shortQuery, { headers, signal, timeoutMs, fetchImpl, startedAt, query });
+    }
+    throw error;
+  }
   if (!infoData) return [];
   const pages = Object.values(infoData?.query?.pages || {});
   // Preserve search relevance order (pages object is unordered).
@@ -2458,6 +2540,10 @@ async function downloadClipDirect(url, rawStem, { signal, timeoutMs, pythonBin, 
         args.push('--write-subs', '--write-auto-subs', '--sub-langs', 'en', '--sub-format', 'vtt', '--sleep-subtitles', '5', '--ignore-errors');
       }
     }
+  } else if (isWikimedia && !/^https:\/\/commons\.wikimedia\.org\/wiki\/File:/i.test(String(url || ''))) {
+    // Direct upload.wikimedia.org file URL (used when commons.wikimedia.org DNS failed):
+    // generic extractor often lacks height metadata, so allow /best fallback.
+    args.push('-f', 'best[height<=720]/best');
   } else {
     args.push('-f', 'best[height<=720]');
   }
@@ -3012,7 +3098,7 @@ async function fetchCommonsClipPdf(query, destPath, rawStem, clipDur, ctx, opts 
       return { videos: [], timedOut: true, paused: true };
     }
     try {
-      const videos = await (ctx.overrides?.searchCommonsFn || searchCommonsVideos)(q, { signal, timeoutMs: ctx.budgets.commonsSearchTimeoutMs });
+      const videos = await (ctx.overrides?.searchCommonsFn || searchCommonsVideos)(q, { signal, timeoutMs: ctx.budgets.commonsSearchTimeoutMs, ctx });
       ctx.commonsSearchTimeoutStreak = 0;
       cache.set(cacheKey, videos);
       return { videos, timedOut: false };
@@ -3120,7 +3206,10 @@ async function fetchCommonsClipPdf(query, destPath, rawStem, clipDur, ctx, opts 
     // height, best[height<=720] matches nothing; wikimedia
     // extractor lists real heights). Descriptive UA is set in
     // downloadClipDirect for Wikimedia hosts.
-    const downloadUrl = /^https:\/\/commons\.wikimedia\.org\/wiki\/File:/i.test(String(video.source || ''))
+    // When commons.wikimedia.org failed DNS (gateway fallback active), download
+    // directly from upload.wikimedia.org (video.url) so yt-dlp skips broken DNS.
+    const useDirectUrl = Boolean(video.viaGateway || ctx.commonsPrimaryFailed);
+    const downloadUrl = (!useDirectUrl && /^https:\/\/commons\.wikimedia\.org\/wiki\/File:/i.test(String(video.source || '')))
       ? video.source
       : video.url;
     let rawPath = null;
@@ -3321,10 +3410,11 @@ async function fetchYoutubeDirectClipPdf(urls, destPath, rawStem, clipDur, ctx, 
       continue;
     }
     // Info-title re-gate (Dec 29): the extracted real title must
-    // match the shot subject too — a researched/planner URL whose
-    // actual title is another subject never lands.
+    // match the shot subject too — markDead so youtube-resource
+    // never re-downloads the same rejected video.
     const infoTitle = String(clipMeta?.info?.title || clipMeta?.title || '');
     if (infoTitle && !titleMatchesSubject(infoTitle)) {
+      markDead();
       log.info(`[documentary] YouTube candidate rejected after extraction: real title "${infoTitle.slice(0, 80)}" does not match shot subject "${opts.clipQuery || ''}" — trying the next URL`);
       continue;
     }
@@ -3351,16 +3441,19 @@ async function fetchYoutubeDirectClipPdf(urls, destPath, rawStem, clipDur, ctx, 
       const aligned = await findSpeechPhraseStart(rawPath, clipDur, startSec, ctx.signal);
       if (aligned !== null) startSec = aligned;
     }
+    // Clamp late default startSec on valid shorter clips instead of discarding them.
     if (startSec > 0 && check.duration < startSec + clipDur - 0.5) {
-      markDead();
-      continue;
+      if (opts.soundbite) { markDead(); continue; }
+      startSec = Math.max(0, check.duration - clipDur);
     }
     // Frame gate rejects a WINDOW (black/frozen), not the source:
-    // try ONE alternate window from the same raw file before
-    // moving on (audit: rejects were re-downloaded by re-source).
+    // try up to 3 spaced windows from the same raw file before
+    // marking dead (prevents re-downloading in youtube-resource).
     let accepted = false;
-    for (const tryStart of [startSec, startSec + clipDur + 2]) {
-      if (tryStart + clipDur > check.duration + 0.5) break;
+    const midStart = check.duration > clipDur * 2.5 ? Math.floor(check.duration * 0.45) : -1;
+    const windowTries = [...new Set([startSec, startSec + clipDur + 2, midStart].filter((t) => t >= 0))];
+    for (const tryStart of windowTries) {
+      if (tryStart + clipDur > check.duration + 0.5) continue;
       const ok = await trimDownloadedClip(rawPath, destPath, clipDur, ctx.renderWidth, ctx.renderHeight, { signal: ctx.signal, label: ` YouTube ${id || url}`, startSec: tryStart, keepAudio: Boolean(opts.soundbite) });
       if (!ok) break;
       if (await clipFrameGateAccepts(destPath, ctx, ` YouTube ${id || url}`)) {
@@ -3370,7 +3463,10 @@ async function fetchYoutubeDirectClipPdf(urls, destPath, rawStem, clipDur, ctx, 
       }
       if (opts.soundbite) break;
     }
-    if (!accepted) continue;
+    if (!accepted) {
+      markDead();
+      continue;
+    }
     if (opts.soundbite) {
       const meanDb = await probeAudioMeanDb(destPath, ctx.signal);
       if (meanDb === null || meanDb < SOUNDBITE_MIN_MEAN_DB) {
@@ -3541,17 +3637,32 @@ async function searchStockVideosPdf(query, { signal, timeoutMs, env = process.en
 
 async function fetchStockVideoPdf(query, destPath, rawStem, clipDur, ctx, opts = {}) {
   const budgets = ctx.budgets || mediaBudgets();
-  let candidates;
-  try {
-    candidates = await (ctx.overrides?.searchStockVideosFn || searchStockVideosPdf)(query, {
-      signal: ctx.signal,
-      timeoutMs: budgets.stockSearchTimeoutMs,
-      env: ctx.env || process.env,
-      fetchFn: ctx.overrides?.stockFetchFn,
-    });
-  } catch (error) {
-    log.info(`[documentary] Stock video search failed for "${query}": ${error.message} — falling through`);
-    return null;
+  const searchFn = ctx.overrides?.searchStockVideosFn || searchStockVideosPdf;
+  let candidates = [];
+  const tryQueries = [String(query || '').trim()];
+  const classWords = [...clipGateTokens(query || '')].filter((w) => CLIP_SCENE_CLASS_TOKENS.has(w));
+  if (classWords.length) tryQueries.push(classWords.slice(0, 2).join(' '));
+  const shortWords = String(query || '').trim().split(/\s+/).filter((w) => w.length >= 3);
+  if (shortWords.length > 2) tryQueries.push(shortWords.slice(0, 2).join(' '));
+  const seenQ = new Set();
+  for (const sq of tryQueries) {
+    const key = sq.toLowerCase();
+    if (!sq || seenQ.has(key)) continue;
+    seenQ.add(key);
+    try {
+      const found = await searchFn(sq, {
+        signal: ctx.signal,
+        timeoutMs: budgets.stockSearchTimeoutMs,
+        env: ctx.env || process.env,
+        fetchFn: ctx.overrides?.stockFetchFn,
+      });
+      if (Array.isArray(found) && found.length) {
+        candidates = found;
+        break;
+      }
+    } catch (error) {
+      log.info(`[documentary] Stock video search failed for "${sq}": ${error.message} — falling through`);
+    }
   }
   for (let k = 0; k < Math.min(3, (candidates || []).length); k += 1) {
     const cand = candidates[k];
@@ -4106,7 +4217,9 @@ async function resolveDocumentaryMedia({
         entry.nextStartSec += Math.max(clipDur + 8, Math.floor(entry.durationSec / 10));
         entry.windowsUsed += 1;
         ctx.poolWindowsLanded = (ctx.poolWindowsLanded || 0) + 1;
-        if (entry.provider === 'youtube') ctx.ytClipsAccepted = (ctx.ytClipsAccepted || 0) + 1;
+        // NOTE: Do NOT increment ctx.ytClipsAccepted here — pool reuse spends
+        // zero new YouTube extraction requests. Counting it locked out fresh
+        // YouTube downloads in SW007 (4 YT + 12 pool hit the YT budget).
         recordAttempt('source-pool', entry.source, `landed ${tier} window@${startSec.toFixed(0)}s`);
         log.info(`[documentary] Shot ${i + 1}: source-pool ${tier} window @${startSec.toFixed(0)}s from "${entry.title}" (window ${entry.windowsUsed}/5, pool ${ctx.poolWindowsLanded}/${poolCap})`);
         return {
@@ -4153,6 +4266,11 @@ async function resolveDocumentaryMedia({
     // skip used URLs/IDs, so a re-call lands the next candidate),
     // then fall through the ladder as before.
     const verifyFetched = async (rung, fetched) => {
+      // Stock videos (Pexels/Pixabay) are pre-vetted generic B-roll;
+      // skip vision verification to protect latency and avoid false rejects.
+      if (rung === 'stock-video') {
+        return { ...fetched, vision: { decision: 'unverified', reason: 'stock-video — vision skipped', tier: 'generic', framesChecked: 0, cached: false, ms: 0 } };
+      }
       let current = fetched;
       for (let windowTry = 0; windowTry < 4; windowTry += 1) {
         const vision = await clipVision.verifyLandedClipVision({
