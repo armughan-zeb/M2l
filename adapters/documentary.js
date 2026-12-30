@@ -120,6 +120,11 @@ function mediaBudgets(env = process.env) {
     // job. 10 min is well above a healthy shot (searches ~12s,
     // downloads capped 150s, pacing 10s); 0 disables.
     shotMediaBudgetMs: envIntOrZero('MUSE_DOCUMENTARY_SHOT_MEDIA_BUDGET_MS', 600000, env),
+    // Deferred clip-retry bounds (Dec 30 CZ078 loop): retry is an
+    // upgrade pass over shots that already hold stills — it must
+    // never burn hours. Per-shot 3 min, whole pass 15 min default.
+    clipRetryShotBudgetMs: envIntOrZero('MUSE_DOCUMENTARY_CLIP_RETRY_SHOT_BUDGET_MS', 180000, env),
+    clipRetryTotalBudgetMs: envIntOrZero('MUSE_DOCUMENTARY_CLIP_RETRY_TOTAL_BUDGET_MS', 900000, env),
     stockSearchTimeoutMs: envInt('MUSE_DOCUMENTARY_STOCK_SEARCH_TIMEOUT_MS', 15000, env),
     stockDownloadTimeoutMs: envInt('MUSE_DOCUMENTARY_STOCK_DOWNLOAD_TIMEOUT_MS', 120000, env),
     frameGateTimeoutMs: envInt('MUSE_DOCUMENTARY_FRAME_GATE_TIMEOUT_MS', 20000, env),
@@ -3910,6 +3915,35 @@ function poolWindowTier(entry, clipQuery, query, { generic = false } = {}) {
   return '';
 }
 
+// Rejected candidate-window identity (Dec 30 CZ078 loop): a clip
+// window vision already rejected for a shot query must never be
+// re-visioned or re-trimmed on a later pass/restart. Keyed by
+// source + window + query so the same source can still serve a
+// different shot/window it actually fits.
+function rejectedClipWindowKey({ source = '', windowStartSec = 0, windowEndSec = 0, query = '' } = {}) {
+  const start = Math.round(Number(windowStartSec) || 0);
+  const end = Math.round(Number(windowEndSec) || 0);
+  return `${String(source || '').trim()}|${start}-${end}|${String(query || '').trim().toLowerCase()}`;
+}
+// Resume rule (Dec 30): once media is complete AND rendering has
+// started (render chunks/checkpoint on disk), a restart resumes
+// rendering — the deferred clip-retry upgrade pass is skipped
+// entirely. Retry only runs before first render or when media
+// was incomplete.
+function shouldSkipClipRetry({ renderStarted = false, mediaCheckpointComplete = false } = {}) {
+  return Boolean(renderStarted && mediaCheckpointComplete);
+}
+function detectRenderStarted(projectDir) {
+  try {
+    const rc = JSON.parse(fs.readFileSync(path.join(projectDir, 'render-checkpoint.json'), 'utf8'));
+    if (rc && rc.completed && Object.keys(rc.completed).length) return true;
+  } catch { /* no render checkpoint yet */ }
+  try {
+    return fs.readdirSync(path.join(projectDir, 'render-chunks'))
+      .some((f) => /\.mp4$/i.test(f));
+  } catch { return false; }
+}
+
 async function resolveDocumentaryMedia({
   shots, projectDir, workDir, job, topicTag, signal, pythonBin,
   renderWidth, renderHeight, onProgress, mediaCheckpoints: savedCheckpoints,
@@ -3919,6 +3953,17 @@ async function resolveDocumentaryMedia({
   const budgets = mediaBudgets();
   const mediaStartedAtMs = Date.now();
   let mediaCheckpoints = savedCheckpoints ? { ...savedCheckpoints } : {};
+  // Persisted rejected candidate-windows per shot (Dec 30): loaded
+  // from the media checkpoint so a restart never re-vision/re-trim
+  // a window already rejected for that shot query.
+  const rejectedWindowsByShot = new Map();
+  for (const [idx, entry] of Object.entries(mediaCheckpoints)) {
+    const list = Array.isArray(entry?.rejectedClipWindows) ? entry.rejectedClipWindows : [];
+    if (list.length) rejectedWindowsByShot.set(Number(idx), list.filter((r) => r && r.source));
+  }
+  const renderStartedAtMediaStart = detectRenderStarted(projectDir);
+  const mediaCheckpointCompleteAtStart = shots.length > 0
+    && shots.every((_, idx) => Boolean(mediaCheckpoints[String(idx)]?.assetPath));
   const mediaPlan = loadMediaPlan(workDir, overrides);
   // Niche for the whole media stage (Dec 3 strict rule): derived
   // once from the job + the plan's own queries — a GTA VI video
@@ -4009,6 +4054,37 @@ async function resolveDocumentaryMedia({
     });
   };
   const pct = () => 28 + Math.round((mediaResolvedCount / Math.max(1, shots.length)) * 32);
+  const isRejectedClipWindow = (i, source, windowStartSec, windowEndSec, query) => {
+    // Overlap match, not exact-end: clip duration can differ
+    // between passes, the rejected footage is the same.
+    const start = Number(windowStartSec) || 0;
+    const end = Number(windowEndSec) || start;
+    return (rejectedWindowsByShot.get(i) || []).some((r) => {
+      if (String(r.source || '').trim() !== String(source || '').trim()) return false;
+      if (String(r.query || '').trim().toLowerCase() !== String(query || '').trim().toLowerCase()) return false;
+      const rStart = Number(r.windowStartSec) || 0;
+      const rEnd = Number(r.windowEndSec) || rStart;
+      return rEnd > rStart ? (start < rEnd && end > rStart) : start === rStart;
+    });
+  };
+  const recordRejectedClipWindow = (i, { source, windowStartSec = 0, windowEndSec = 0, query = '', rung = '', reason = '' }) => {
+    if (!source) return;
+    const entry = {
+      source: String(source), windowStartSec: Math.round(Number(windowStartSec) || 0),
+      windowEndSec: Math.round(Number(windowEndSec) || 0),
+      query: String(query || ''), rung, reason: String(reason || '').slice(0, 160),
+      rejectedAt: new Date().toISOString(),
+    };
+    const list = rejectedWindowsByShot.get(i) || [];
+    if (list.some((r) => rejectedClipWindowKey(r) === rejectedClipWindowKey(entry))) return;
+    list.push(entry);
+    rejectedWindowsByShot.set(i, list.slice(-80));
+    // Persist immediately: a restart mid-pass must not lose the
+    // rejection and re-burn vision/trim on the same window.
+    const prior = mediaCheckpoints[String(i)] || {};
+    mediaCheckpoints[String(i)] = { ...prior, rejectedClipWindows: rejectedWindowsByShot.get(i) };
+    try { writeMediaCheckpoint(); } catch { /* checkpoint write retried on accept */ }
+  };
   const reportUpsert = (entry) => {
     const existing = mediaReport.find((r) => r.shot === entry.shot);
     if (existing) Object.assign(existing, entry);
@@ -4074,6 +4150,8 @@ async function resolveDocumentaryMedia({
     const full = { ...asset, reused, reusedFromShot, originShot: i + 1 };
     mediaResults[i] = full;
     const priorCheckpointAttempts = mediaCheckpoints[String(i)]?.clipAttempts;
+    const priorRejectedWindows = mediaCheckpoints[String(i)]?.rejectedClipWindows
+      || rejectedWindowsByShot.get(i) || [];
     mediaCheckpoints[String(i)] = { query: shot.query, beat: shot.beat, ...full };
     usedAssetPaths.add(full.assetPath);
     fallbackUsage.set(full.assetPath, (fallbackUsage.get(full.assetPath) || 0) + 1);
@@ -4093,6 +4171,7 @@ async function resolveDocumentaryMedia({
     const attempts = clipAttemptsByShot.get(i)
       || full.clipAttempts || priorCheckpointAttempts || [];
     if (attempts.length) mediaCheckpoints[String(i)].clipAttempts = attempts;
+    if (priorRejectedWindows.length) mediaCheckpoints[String(i)].rejectedClipWindows = priorRejectedWindows;
     const stillForPlannedClip = !reused && full.assetType === 'image' && shot.kind === 'video' && attempts.length > 0;
     reportUpsert({
       shot: i + 1, beat: shot.beat, query: shot.query,
@@ -4193,6 +4272,11 @@ async function resolveDocumentaryMedia({
        for (let windowTry = 0; windowTry < 3 && entry.windowsUsed < 5; windowTry += 1) {
         const startSec = entry.nextStartSec;
         if (startSec + clipDur > entry.durationSec - 1) break;
+        if (isRejectedClipWindow(i, entry.source, startSec, startSec + clipDur, query)) {
+          recordAttempt('source-pool', entry.source, `skipped rejected window@${startSec.toFixed(0)}s (persisted)`);
+          entry.nextStartSec += Math.max(clipDur + 8, Math.floor(entry.durationSec / 10));
+          continue;
+        }
         const ok = await trimDownloadedClip(entry.rawPath, clipFile, clipDur,
           ctx.renderWidth, ctx.renderHeight,
           { signal: ctx.signal, label: ` source-pool "${entry.title}"`, startSec, keepAudio: false });
@@ -4211,6 +4295,7 @@ async function resolveDocumentaryMedia({
         });
         ctx.visionCounts[poolVision.decision] = (ctx.visionCounts[poolVision.decision] || 0) + 1;
         if (poolVision.decision === 'reject') {
+          recordRejectedClipWindow(i, { source: entry.source, windowStartSec: startSec, windowEndSec: startSec + clipDur, query, rung: 'source-pool', reason: poolVision.reason });
           recordAttempt('source-pool', entry.source, `vision-rejected window@${startSec.toFixed(0)}s: ${poolVision.reason}`.slice(0, 160));
           entry.nextStartSec += Math.max(clipDur + 8, Math.floor(entry.durationSec / 10));
           continue;
@@ -4236,7 +4321,10 @@ async function resolveDocumentaryMedia({
     // Per-shot clip-rung budget (Phase 2 no-stuck): Commons +
     // stock + YouTube + re-source share one deadline; expiry
     // falls through to the still rung, disclosed in attempts.
-    const shotDeadlineAt = budgets.shotMediaBudgetMs > 0 ? Date.now() + budgets.shotMediaBudgetMs : 0;
+    const shotBudgetMs = clipOnly && budgets.clipRetryShotBudgetMs > 0
+      ? Math.min(budgets.shotMediaBudgetMs || budgets.clipRetryShotBudgetMs, budgets.clipRetryShotBudgetMs)
+      : budgets.shotMediaBudgetMs;
+    const shotDeadlineAt = shotBudgetMs > 0 ? Date.now() + shotBudgetMs : 0;
     const runClipRung = async (rung, fn) => {
       if (!shotDeadlineAt) return fn();
       const remaining = shotDeadlineAt - Date.now();
@@ -4274,6 +4362,12 @@ async function resolveDocumentaryMedia({
       }
       let current = fetched;
       for (let windowTry = 0; windowTry < 4; windowTry += 1) {
+        if (isRejectedClipWindow(i, current.source, current.windowStartSec || 0,
+          (Number(current.windowStartSec) || 0) + clipDur, query)) {
+          recordAttempt(rung, current.source, `skipped rejected window@${(Number(current.windowStartSec) || 0).toFixed(0)}s (persisted, no re-vision)`);
+          log.info(`[documentary] Shot ${i + 1}: ${rung} candidate window already vision-rejected for this query — skipping without re-vision (${current.title || current.source})`);
+          return null;
+        }
         const vision = await clipVision.verifyLandedClipVision({
           clipFile, clipQuery: clipOpts.clipQuery, query,
           title: current.title || '', source: current.source || '',
@@ -4283,13 +4377,24 @@ async function resolveDocumentaryMedia({
         });
         ctx.visionCounts[vision.decision] = (ctx.visionCounts[vision.decision] || 0) + 1;
         if (vision.decision !== 'reject') return { ...current, vision };
+        recordRejectedClipWindow(i, {
+          source: current.source, windowStartSec: current.windowStartSec || 0,
+          windowEndSec: (Number(current.windowStartSec) || 0) + clipDur,
+          query, rung, reason: vision.reason,
+        });
         recordAttempt(rung, current.source, `vision-rejected: ${vision.reason}`.slice(0, 160));
         log.info(`[documentary] Shot ${i + 1}: ${rung} clip vision-REJECTED (${current.title || current.source}) — ${vision.reason}`);
-        const altStart = windowTry === 1 && Number(current.sourceDurationSec) > clipDur * 6
+        let altStart = windowTry === 1 && Number(current.sourceDurationSec) > clipDur * 6
           ? Math.floor(Number(current.sourceDurationSec) * 0.5)
           : (Number(current.windowStartSec) || 0) + clipDur + 8;
+        // Never re-trim a persisted rejected alternate window.
+        while (isRejectedClipWindow(i, current.source, altStart, altStart + clipDur, query)
+          && Number(current.sourceDurationSec) >= altStart + clipDur + clipDur + 8) {
+          altStart += clipDur + 8;
+        }
         const canAlt = windowTry < 3 && current.rawPath
-          && Number(current.sourceDurationSec) >= altStart + clipDur;
+          && Number(current.sourceDurationSec) >= altStart + clipDur
+          && !isRejectedClipWindow(i, current.source, altStart, altStart + clipDur, query);
         if (!canAlt) return null;
         const ok = await trimDownloadedClip(current.rawPath, clipFile, clipDur,
           ctx.renderWidth, ctx.renderHeight,
@@ -4580,7 +4685,14 @@ async function resolveDocumentaryMedia({
     for (let i = 0; i < shots.length; i += 1) {
       if (shots[i].kind === 'video' && !shots[i].soundbite && mediaResults[i]?.assetType === 'image') stillForClip.push(i);
     }
-    if (stillForClip.length && !signal?.aborted) {
+    if (stillForClip.length && !signal?.aborted
+      && shouldSkipClipRetry({ renderStarted: renderStartedAtMediaStart, mediaCheckpointComplete: mediaCheckpointCompleteAtStart })) {
+      // Dec 30 CZ078: restart during rendering re-ran this upgrade
+      // pass over 27 stills for ~20 min instead of resuming render
+      // chunks. Media was already complete and rendering had
+      // started — resume rendering, stills stay disclosed.
+      log.info(`[documentary] Clip-retry pass SKIPPED on resume: media checkpoint complete (${shots.length} shots) and rendering already started — resuming from render checkpoint, ${stillForClip.length} still(s) stay disclosed`);
+    } else if (stillForClip.length && !signal?.aborted) {
       const pauseLeft = Math.max(0, (ctx.commonsBusyUntil || 0) - Date.now());
       if (pauseLeft > 0 && pauseLeft <= 30000) {
         log.info(`[documentary] Clip-retry pass: waiting ${Math.ceil(pauseLeft / 1000)}s for Commons busy pause to expire`);
@@ -4619,13 +4731,19 @@ async function resolveDocumentaryMedia({
       }
       log.info(`[documentary] Clip-retry pass: ${stillForClip.length} video-planned shot(s) on stills get one clip-only retry (pool ${ctx.clipSourcePool.length} source(s))`);
       let upgraded = 0;
+      const clipRetryDeadlineAt = budgets.clipRetryTotalBudgetMs > 0
+        ? Date.now() + budgets.clipRetryTotalBudgetMs : 0;
       for (const idx of stillForClip) {
         if (signal?.aborted) break;
+        if (clipRetryDeadlineAt && Date.now() >= clipRetryDeadlineAt) {
+          log.info(`[documentary] Clip-retry pass budget exhausted (${Math.round(budgets.clipRetryTotalBudgetMs / 1000)}s) — remaining stills stay disclosed, proceeding to render`);
+          break;
+        }
         const asset = await resolveShotMedia(idx, 3, { clipOnly: true });
         if (asset && asset.assetType === 'video') {
           const full = { ...asset, reused: false, reusedFromShot: null, originShot: idx + 1 };
           mediaResults[idx] = full;
-          mediaCheckpoints[String(idx)] = { query: shots[idx].query, beat: shots[idx].beat, ...full, clipAttempts: clipAttemptsByShot.get(idx) || [] };
+          mediaCheckpoints[String(idx)] = { query: shots[idx].query, beat: shots[idx].beat, ...full, clipAttempts: clipAttemptsByShot.get(idx) || [], rejectedClipWindows: rejectedWindowsByShot.get(idx) || [] };
           usedAssetPaths.add(full.assetPath);
           verifiedFallbacks.push(full);
           mediaSources.push(full.source);
@@ -4640,6 +4758,18 @@ async function resolveDocumentaryMedia({
           });
           writeMediaCheckpoint();
           upgraded += 1;
+        } else {
+          // Persist retry attempts/rejections on a miss too, so a
+          // restart sees why the still stayed and never re-burns
+          // the same candidate windows.
+          const prior = mediaCheckpoints[String(idx)] || {};
+          mediaCheckpoints[String(idx)] = {
+            ...prior,
+            clipAttempts: clipAttemptsByShot.get(idx) || prior.clipAttempts || [],
+            rejectedClipWindows: rejectedWindowsByShot.get(idx) || prior.rejectedClipWindows || [],
+          };
+          reportUpsert({ shot: idx + 1, clipAttempts: clipAttemptsByShot.get(idx) || [] });
+          writeMediaCheckpoint();
         }
       }
       log.info(`[documentary] Clip-retry pass done: ${upgraded}/${stillForClip.length} still(s) upgraded to clips`);
@@ -6401,6 +6531,9 @@ module.exports = {
   resolveDocumentaryTemplate,
   checkTemplateDir,
   resolveDocumentaryMedia,
+  rejectedClipWindowKey,
+  shouldSkipClipRetry,
+  detectRenderStarted,
   probeClipFrames,
   trimDownloadedClip,
   trimPlan,
