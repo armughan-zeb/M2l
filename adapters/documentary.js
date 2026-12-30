@@ -27,6 +27,7 @@ const { cleanGeneratedCode, runProcess, adaptiveRemotionConcurrency, inferWithMu
 const memoryJanitor = require('../lib/memoryJanitor');
 const directorEdit = require('../lib/directorEdit');
 const directedStudio = require('../lib/directedStudio');
+const graphicIntensity = require('../lib/graphicIntensity');
 const { resolveGenreStyle } = require('../lib/genreStyle');
 const clipVision = require('../lib/clipVision');
 const {
@@ -5696,10 +5697,18 @@ async function render(job, scriptText, workDir, options = {}) {
     concept: null,
     signature: '',
     replans: 0,
+    intensityPlan: null,
+    restScenes: 0,
   };
   if (directorState.enabled) {
     const blueprintPath = path.join(projectDir, 'directed-blueprint.json');
     directorState.budget = directedStudio.directedBudget(voiceDurationSec, normalizedShots.length);
+    // Visual rest (Dec 30): graphics only where earned. Intensity
+    // per shot (graphic/light/rest) is code-enforced downstream.
+    directorState.intensityPlan = graphicIntensity.planGraphicIntensity(normalizedShots, {
+      genreId: genreStyle.id, durationSec: voiceDurationSec, mode: videoMode.mode,
+    });
+    log.info(`[documentary] Job ${job.jobId}: graphic intensity — ${directorState.intensityPlan.counts.graphic} graphic, ${directorState.intensityPlan.counts.light} light-label, ${directorState.intensityPlan.counts.rest} rest (clean, no graphics) of ${normalizedShots.length} shots, genre target ${Math.round(directorState.intensityPlan.targetGraphicShare * 100)}% graphic, max ${directorState.intensityPlan.maxConsecutiveGraphic} graphic in a row`);
     let savedBlueprint = null;
     try {
       const parsed = JSON.parse(fs.readFileSync(blueprintPath, 'utf8'));
@@ -5707,7 +5716,7 @@ async function render(job, scriptText, workDir, options = {}) {
     } catch { /* ignore */ }
     if (savedBlueprint) {
       directorState.concept = savedBlueprint.concept;
-      directorState.heroes = savedBlueprint.concept.shots || [];
+      directorState.heroes = graphicIntensity.enforceIntensity(savedBlueprint.concept.shots || [], directorState.intensityPlan);
       directorState.signature = savedBlueprint.signature || '';
       log.info(`[documentary] Job ${job.jobId}: reusing directed blueprint checkpoint ("${directorState.concept.conceptName}", ${directorState.heroes.length} directed shot(s))`);
     } else {
@@ -5717,7 +5726,12 @@ async function render(job, scriptText, workDir, options = {}) {
         const channelName = job.channel?.name || plan.topicTag || '';
         const historyDir = process.env.MUSE_DIRECTOR_HISTORY_DIR
           || path.join(os.homedir(), 'workspace', 'vidnets-runtime', 'director-history');
-        const directedIndices = directedStudio.selectDirectedShots(normalizedShots, directorState.budget);
+        const intensityIndices = directorState.intensityPlan.intensities
+          .map((v, i) => (v === 'rest' ? -1 : i)).filter((i) => i >= 0);
+        const graphicFirst = [...intensityIndices].sort((a, b) =>
+          (directorState.intensityPlan.intensities[a] === 'graphic' ? 0 : 1)
+          - (directorState.intensityPlan.intensities[b] === 'graphic' ? 0 : 1) || a - b);
+        const directedIndices = graphicFirst.slice(0, directorState.budget).sort((a, b) => a - b);
         const planned = await directedStudio.planDirectedFilm({
           infer: async ({ operation, messages, json, timeoutMs }) => {
             const reply = await inferWithMuse({
@@ -5738,6 +5752,7 @@ async function render(job, scriptText, workDir, options = {}) {
           historyPath: path.join(historyDir, 'edit-history.json'),
           jobId: job.jobId,
           timeoutMs: Number(process.env.MUSE_DOCUMENTARY_DIRECTOR_TIMEOUT_MS) || 4 * 60 * 1000,
+          intensityPlan: directorState.intensityPlan,
         });
         directorState.concept = planned.concept;
         directorState.heroes = planned.concept.shots.map((h) => ({
@@ -5864,6 +5879,16 @@ async function render(job, scriptText, workDir, options = {}) {
     log.info(`[documentary] Job ${job.jobId}: visual world from directed concept (theme=${visualDNA.themeId}, surface=${c.surfaceMode}) — random grammar pools not primary`);
   }
   const editorialShots = planEditorialShots(resolvedShots, visualDNA);
+  // Visual rest enforcement: planned rest scenes are clean media
+  // holds with no overlay graphics, whatever layout planning chose.
+  if (directorState.intensityPlan) {
+    for (const shot of editorialShots) {
+      if (directorState.intensityPlan.intensities[shot.index] === 'rest' && !shot.soundbite) {
+        shot.layout = 'media_hold';
+        shot.graphicIntensity = 'rest';
+      }
+    }
+  }
   // Director heroes were planned against normalizedShots indices;
   // collapsed soundbites can shift the timeline, so remap by the
   // shot's original index before codegen.
@@ -6026,14 +6051,19 @@ async function render(job, scriptText, workDir, options = {}) {
       const directedOk = new Set(validatedHeroes.map((h) => h.shotIndex));
       const directedFailed = new Set(heroResults.filter((h) => h.status !== 'validated').map((h) => h.shotIndex));
       let cleanHolds = 0;
+      let restScenes = 0;
       editorialShots.forEach((shot, idx) => {
         if (!directedOk.has(idx) && !directedFailed.has(idx) && !shot.soundbite) {
           shot.layout = 'media_hold';
           cleanHolds += 1;
+          // Intentional visual rest (planned), not a fallback.
+          if (directorState.intensityPlan?.intensities?.[shot.index] === 'rest') restScenes += 1;
         }
       });
       directorState.cleanHolds = cleanHolds;
-      log.info(`[documentary] Job ${job.jobId}: directed primary path — ${validatedHeroes.length} directed, ${cleanHolds} clean media holds, ${directedFailed.size} disclosed layout fallback(s)`);
+      directorState.restScenes = restScenes;
+      const lightCount = validatedHeroes.filter((h) => h.intensity === 'light').length;
+      log.info(`[documentary] Job ${job.jobId}: directed primary path — ${validatedHeroes.length - lightCount} graphic, ${lightCount} light-label, ${restScenes} rest scenes (clean, no graphics), ${cleanHolds - restScenes} other clean holds, ${directedFailed.size} disclosed layout fallback(s)`);
 
       // SFX: sparse genre-texture cues at validated directed shots,
       // single-owner mix into narration, -16 LUFS. Never over soundbites.
@@ -6238,6 +6268,13 @@ async function render(job, scriptText, workDir, options = {}) {
       originality_signature: directorState.signature || '',
       replans: directorState.replans || 0,
       clean_media_holds: directorState.cleanHolds || 0,
+      graphic_intensity: directorState.intensityPlan ? {
+        counts: directorState.intensityPlan.counts,
+        target_graphic_share: directorState.intensityPlan.targetGraphicShare,
+        max_consecutive_graphic: directorState.intensityPlan.maxConsecutiveGraphic,
+        intensities: directorState.intensityPlan.intensities,
+        rest_scenes_rendered: directorState.restScenes || 0,
+      } : null,
       budget: directorState.budget,
       blueprint_ms: directorState.blueprintMs,
       codegen_ms: directorState.codegenMs,
@@ -6250,6 +6287,7 @@ async function render(job, scriptText, workDir, options = {}) {
         role: h.role || '',
         visual_grammar: h.visualGrammar || '',
         focal_zone: h.focalZone || '',
+        intensity: h.intensity || 'graphic',
         visual_idea: h.visualIdea,
         status: h.status || 'planned',
         reason: h.reason || '',
