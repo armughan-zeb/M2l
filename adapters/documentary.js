@@ -27,6 +27,8 @@ const { cleanGeneratedCode, runProcess, adaptiveRemotionConcurrency, inferWithMu
 const memoryJanitor = require('../lib/memoryJanitor');
 const directorEdit = require('../lib/directorEdit');
 const directedStudio = require('../lib/directedStudio');
+const directedCheckpoint = require('../lib/directedCheckpoint');
+const pruneCompletedChunks = directedCheckpoint.pruneCompletedChunks;
 const graphicIntensity = require('../lib/graphicIntensity');
 const { resolveGenreStyle } = require('../lib/genreStyle');
 const clipVision = require('../lib/clipVision');
@@ -4885,35 +4887,13 @@ function loadTemplateConfig(templateDir) {
 }
 
 /**
- * Prune a saved render checkpoint to the chunks that still match the current
- * plan — the fix for the Nov 29 VE017 reboot regression. The old code wiped
- * the whole render-chunks dir whenever the composition or plan digest changed,
- * so a VM reboot that loaded new editor code threw away a 94%-rendered video
- * and restarted it from frame 840. A chunk file is reusable only when the
- * section that owns its filename (chunk_NNNN.mp4 -> sections[NNNN]) still
- * covers exactly the same frame range with exactly the same shot assets;
- * anything else is dropped. Entries written before shots were recorded cannot
- * be verified, so they are dropped once — new entries always carry shots.
- * Pure: (completed, sections) -> { kept, dropped }.
+ * Prune a saved render checkpoint to chunks whose content still
+ * matches a current section (lib/directedCheckpoint.js): frame range
+ * + per-section content hash (assets, layouts, director component
+ * hashes), with rename rescue when a section kept its range/content
+ * under a new index. Dec 30 CZ078: hero-set changes on resume moved
+ * section boundaries and index-keyed pruning dropped 18 chunks.
  */
-function pruneCompletedChunks(completed, sections) {
-  const kept = {};
-  const dropped = [];
-  const byIndex = new Map((sections || []).map((s) => [Number(s?.index), s]));
-  for (const [name, entry] of Object.entries(completed || {})) {
-    const m = /^chunk_(\d+)\.mp4$/.exec(name);
-    const section = m ? byIndex.get(Number(m[1])) : undefined;
-    let ok = false;
-    if (section && Number(section.start) === Number(entry?.start) && Number(section.end) === Number(entry?.end)) {
-      const want = (Array.isArray(section.shots) ? section.shots : []).map((x) => x?.assetPath || '');
-      const have = Array.isArray(entry?.shots) ? entry.shots.map(String) : null;
-      if (want.length === 0) ok = have === null || have.length === 0;
-      else ok = !!have && have.length === want.length && have.every((a, i) => a === want[i]);
-    }
-    if (ok) kept[name] = entry; else dropped.push(name);
-  }
-  return { kept, dropped };
-}
 
 function buildRenderSections(totalFrames, chunkFrames) {
   const total = Math.max(1, Math.round(Number(totalFrames) || 300));
@@ -5084,7 +5064,11 @@ async function renderDocumentaryWithCheckpoints({
   // not invalidate its finished chunk — the chunk is a finished mp4 for those
   // frames either way, and the mode only decides how a MISSING chunk renders.
   const renderPlanDigest = crypto.createHash('sha256').update(JSON.stringify(
-    sections.map((s) => ({ start: s.start, end: s.end, shots: (s.shots || []).map((x) => x.assetPath) }))
+    sections.map((s) => ({
+      start: s.start, end: s.end,
+      shots: (s.shots || []).map((x) => x.assetPath),
+      contentHash: directedCheckpoint.sectionContentHash(s),
+    }))
   )).digest('hex');
   const chunksDir = path.join(projectDir, 'render-chunks');
   const renderCheckpointPath = path.join(projectDir, 'render-checkpoint.json');
@@ -5101,18 +5085,38 @@ async function renderDocumentaryWithCheckpoints({
   const planChanged = !hadPrev
     || prevChunkCkpt.digest !== compositionDigest
     || prevChunkCkpt.renderPlanDigest !== renderPlanDigest;
-  let pruned = { kept: {}, dropped: [] };
+  let pruned = { kept: {}, dropped: [], renames: [] };
   if (hadPrev) {
     pruned = pruneCompletedChunks(prevChunkCkpt.completed || {}, sections);
+    // Rename rescue first (via temp names so a target that is also a
+    // rename source cannot be clobbered), then delete dropped/orphan
+    // chunk files, then land the rescued chunks under their current
+    // section filenames.
+    const rescueTemps = [];
+    for (const { from, to } of pruned.renames || []) {
+      const src = path.join(chunksDir, from);
+      if (!fs.existsSync(src)) continue;
+      const tmpName = `${to}.keep-tmp.mp4`;
+      try {
+        fs.renameSync(src, path.join(chunksDir, tmpName));
+        rescueTemps.push({ tmpName, to });
+      } catch { /* verify step re-renders a missing chunk */ }
+    }
     for (const name of pruned.dropped) { try { fs.rmSync(path.join(chunksDir, name), { force: true }); } catch { /* ignore */ } }
     try {
       for (const entry of fs.readdirSync(chunksDir)) {
-        if (entry.endsWith('.mp4') && !entry.endsWith('.part.mp4')
+        if (entry.endsWith('.mp4') && !entry.endsWith('.part.mp4') && !entry.endsWith('.keep-tmp.mp4')
           && !Object.prototype.hasOwnProperty.call(pruned.kept, entry)) {
           fs.rmSync(path.join(chunksDir, entry), { force: true });
         }
       }
     } catch { /* ignore */ }
+    for (const { tmpName, to } of rescueTemps) {
+      try { fs.renameSync(path.join(chunksDir, tmpName), path.join(chunksDir, to)); } catch { /* ignore */ }
+    }
+    if ((pruned.renames || []).length) {
+      log.info(`[documentary] Job ${jobId}: rescued ${rescueTemps.length} render chunk(s) whose section moved index but kept frame range + content`);
+    }
     prevChunkCkpt = {
       digest: compositionDigest,
       renderPlanDigest,
@@ -5198,7 +5202,7 @@ async function renderDocumentaryWithCheckpoints({
             totalFrames,
             chunkFrames,
             updatedAt: new Date().toISOString(),
-            completed: { ...(prevChunkCkpt.completed || {}), [chunkName]: { start: section.start, end: section.end, mode: 'ffmpeg', shots: (section.shots || []).map((x) => x.assetPath) } },
+            completed: { ...(prevChunkCkpt.completed || {}), [chunkName]: { start: section.start, end: section.end, mode: 'ffmpeg', shots: (section.shots || []).map((x) => x.assetPath), contentHash: directedCheckpoint.sectionContentHash(section) } },
           };
           writeJsonAtomic(renderCheckpointPath, prevChunkCkpt);
           log.info(`[documentary] Job ${jobId}: ffmpeg section ${section.index + 1}/${sections.length} rendered in ${Math.round((ffResult.ms || 0) / 1000)}s (${section.frameCount} frames)`);
@@ -5305,7 +5309,7 @@ async function renderDocumentaryWithCheckpoints({
           totalFrames,
           chunkFrames,
           updatedAt: new Date().toISOString(),
-          completed: { ...(prevChunkCkpt.completed || {}), [chunkName]: { start: section.start, end: section.end, mode: sectionMode, shots: (section.shots || []).map((x) => x.assetPath) } },
+          completed: { ...(prevChunkCkpt.completed || {}), [chunkName]: { start: section.start, end: section.end, mode: sectionMode, shots: (section.shots || []).map((x) => x.assetPath), contentHash: directedCheckpoint.sectionContentHash(section) } },
         };
         writeJsonAtomic(renderCheckpointPath, prevChunkCkpt);
         chunkError = null;
@@ -5833,22 +5837,60 @@ async function render(job, scriptText, workDir, options = {}) {
   if (directorState.enabled) {
     const blueprintPath = path.join(projectDir, 'directed-blueprint.json');
     directorState.budget = directedStudio.directedBudget(voiceDurationSec, normalizedShots.length);
-    // Visual rest (Dec 30): graphics only where earned. Intensity
-    // per shot (graphic/light/rest) is code-enforced downstream.
-    directorState.intensityPlan = graphicIntensity.planGraphicIntensity(normalizedShots, {
-      genreId: genreStyle.id, durationSec: voiceDurationSec, mode: videoMode.mode,
-    });
-    log.info(`[documentary] Job ${job.jobId}: graphic intensity — ${directorState.intensityPlan.counts.graphic} graphic, ${directorState.intensityPlan.counts.light} light-label, ${directorState.intensityPlan.counts.rest} rest (clean, no graphics) of ${normalizedShots.length} shots, genre target ${Math.round(directorState.intensityPlan.targetGraphicShare * 100)}% graphic, max ${directorState.intensityPlan.maxConsecutiveGraphic} graphic in a row`);
+    // Blueprint identity is title+narration only: voice/captions/
+    // target-minutes changes (inputDigest) must not replan art
+    // direction or re-reserve originality on resume (Dec 30 CZ078).
+    directorState.blueprintKey = directedCheckpoint.blueprintKey({ title: job.title || '', narration });
     let savedBlueprint = null;
     try {
       const parsed = JSON.parse(fs.readFileSync(blueprintPath, 'utf8'));
-      if (parsed?.digest === inputDigest && parsed.concept && parsed.genreId === genreStyle.id) savedBlueprint = parsed;
+      if (directedCheckpoint.blueprintReusable(parsed, {
+        key: directorState.blueprintKey, inputDigest,
+        genreId: genreStyle.id, shotCount: normalizedShots.length,
+      })) savedBlueprint = parsed;
     } catch { /* ignore */ }
+    // Visual rest (Dec 30): graphics only where earned. Intensity
+    // per shot (graphic/light/rest) is code-enforced downstream. A
+    // resumed job keeps the intensity plan its blueprint was authored
+    // under — recomputing it after a code change would flip hero
+    // intensities and invalidate checkpointed components/chunks.
+    const savedIntensities = Array.isArray(savedBlueprint?.intensities)
+      && savedBlueprint.intensities.length === normalizedShots.length
+      ? savedBlueprint.intensities : null;
+    directorState.intensityPlan = savedIntensities
+      ? {
+        intensities: savedIntensities,
+        counts: graphicIntensity.countOf(savedIntensities),
+        targetGraphicShare: savedBlueprint.targetGraphicShare ?? 0,
+        maxConsecutiveGraphic: savedBlueprint.maxConsecutiveGraphic ?? 0,
+      }
+      : graphicIntensity.planGraphicIntensity(normalizedShots, {
+        genreId: genreStyle.id, durationSec: voiceDurationSec, mode: videoMode.mode,
+      });
+    log.info(`[documentary] Job ${job.jobId}: graphic intensity — ${directorState.intensityPlan.counts.graphic} graphic, ${directorState.intensityPlan.counts.light} light-label, ${directorState.intensityPlan.counts.rest} rest (clean, no graphics) of ${normalizedShots.length} shots, genre target ${Math.round(directorState.intensityPlan.targetGraphicShare * 100)}% graphic, max ${directorState.intensityPlan.maxConsecutiveGraphic} graphic in a row${savedIntensities ? ' (saved plan reused on resume)' : ''}`);
     if (savedBlueprint) {
       directorState.concept = savedBlueprint.concept;
-      directorState.heroes = graphicIntensity.enforceIntensity(savedBlueprint.concept.shots || [], directorState.intensityPlan);
+      if (Number(savedBlueprint.budget) > 0) directorState.budget = Number(savedBlueprint.budget);
+      directorState.heroes = graphicIntensity.enforceIntensity(savedBlueprint.concept.shots || [], directorState.intensityPlan)
+        .map((h) => ({ ...h, planShotIndex: h.shotIndex }));
       directorState.signature = savedBlueprint.signature || '';
-      log.info(`[documentary] Job ${job.jobId}: reusing directed blueprint checkpoint ("${directorState.concept.conceptName}", ${directorState.heroes.length} directed shot(s))`);
+      // Upgrade legacy checkpoints in place so the next resume keys
+      // on blueprintKey + saved intensities. No replan, no originality
+      // re-reservation: the stored signature stands.
+      if (!savedBlueprint.blueprintKey || !savedIntensities || !savedBlueprint.conceptHash) {
+        try {
+          writeJsonAtomic(blueprintPath, {
+            ...savedBlueprint,
+            jobId: job.jobId,
+            blueprintKey: directorState.blueprintKey,
+            conceptHash: directedCheckpoint.conceptHash(savedBlueprint.concept),
+            intensities: directorState.intensityPlan.intensities,
+            targetGraphicShare: directorState.intensityPlan.targetGraphicShare,
+            maxConsecutiveGraphic: directorState.intensityPlan.maxConsecutiveGraphic,
+          });
+        } catch { /* checkpoint upgrade is best-effort */ }
+      }
+      log.info(`[documentary] Job ${job.jobId}: reusing directed blueprint checkpoint ("${directorState.concept.conceptName}", ${directorState.heroes.length} directed shot(s)) — no replan, originality reservation stands`);
     } else {
       const blueprintStart = Date.now();
       try {
@@ -5887,6 +5929,7 @@ async function render(job, scriptText, workDir, options = {}) {
         directorState.concept = planned.concept;
         directorState.heroes = planned.concept.shots.map((h) => ({
           ...h,
+          planShotIndex: h.shotIndex,
           conceptName: planned.concept.conceptName,
           motionPersonality: planned.concept.motionPersonality,
           transitionLanguage: planned.concept.transitionLanguage,
@@ -5896,7 +5939,13 @@ async function render(job, scriptText, workDir, options = {}) {
         directorState.replans = planned.replans;
         directorState.error = planned.error || '';
         writeJsonAtomic(blueprintPath, {
+          jobId: job.jobId,
+          blueprintKey: directorState.blueprintKey,
+          conceptHash: directedCheckpoint.conceptHash(planned.concept),
           digest: inputDigest, genreId: genreStyle.id, budget: directorState.budget,
+          intensities: directorState.intensityPlan.intensities,
+          targetGraphicShare: directorState.intensityPlan.targetGraphicShare,
+          maxConsecutiveGraphic: directorState.intensityPlan.maxConsecutiveGraphic,
           concept: planned.concept, signature: planned.signature,
           replans: planned.replans, error: planned.error || '',
           createdAt: new Date().toISOString(),
@@ -6027,6 +6076,9 @@ async function render(job, scriptText, workDir, options = {}) {
     directorState.heroes = directorState.heroes
       .map((hero, i, arr) => ({
         ...hero,
+        // planShotIndex is the checkpoint identity (blueprint index);
+        // shotIndex becomes the editorial index after soundbite remap.
+        planShotIndex: Number.isFinite(Number(hero.planShotIndex)) ? Number(hero.planShotIndex) : hero.shotIndex,
         shotIndex: editorialShots.findIndex((s) => s.index === hero.shotIndex),
         conceptName: c.conceptName || '',
         motionPersonality: c.motionPersonality || '',
@@ -6079,26 +6131,78 @@ async function render(job, scriptText, workDir, options = {}) {
       await ensureNodeModules(template.dir, projectDir, signal);
       directedStudio.installPrimitives(projectDir);
       const componentsPath = path.join(projectDir, 'director-components.json');
+      // Checkpoint identity is per-hero plan+shot+component hashes
+      // (lib/directedCheckpoint.js), NOT the volatile input digest:
+      // a voice/captions change must not re-author every hero. Once a
+      // composition or render chunks exist for this job the hero set
+      // is FROZEN — validated and fallback heroes alike are reused
+      // identically with zero codegen, so hybrid section boundaries
+      // and finished chunks cannot move (Dec 30 CZ078: fallback
+      // heroes regenerated on every resume, flipped layouts, and
+      // index-keyed chunk pruning dropped 18 finished chunks).
       let cached = null;
       try {
         const parsed = JSON.parse(fs.readFileSync(componentsPath, 'utf8'));
-        if (parsed?.digest === inputDigest && Array.isArray(parsed.heroes)) cached = parsed;
+        if (Array.isArray(parsed?.heroes)) cached = parsed;
       } catch { /* ignore */ }
-      const cachedByIndex = new Map((cached?.heroes || []).map((h) => [h.shotIndex, h]));
-      const toGenerate = [];
-      const heroResults = [];
-      for (const hero of directorState.heroes) {
-        const hit = cachedByIndex.get(hero.shotIndex);
-        const componentFile = path.join(projectDir, 'src', 'director', directorEdit.heroComponentFileName(hero));
-        if (hit?.status === 'validated' && hit.code && fs.existsSync(componentFile)) {
-          heroResults.push({ ...hero, status: 'validated', code: hit.code, hash: hit.hash, attempts: hit.attempts || 1, ms: 0, cached: true });
-        } else {
-          toGenerate.push(hero);
+      let renderChunksExist = false;
+      try {
+        const rc = JSON.parse(fs.readFileSync(path.join(projectDir, 'render-checkpoint.json'), 'utf8'));
+        renderChunksExist = Boolean(rc?.completed && Object.keys(rc.completed).length);
+      } catch { /* ignore */ }
+      const heroesFrozen = Boolean(cached?.frozen)
+        || renderChunksExist
+        || Boolean(cached && fs.existsSync(path.join(projectDir, 'src', 'Composition.tsx')));
+      directorState.heroesFrozen = heroesFrozen;
+      const reusePlan = directedCheckpoint.planHeroReuse({
+        heroes: directorState.heroes,
+        cachedHeroes: cached?.heroes || [],
+        concept: directorState.concept,
+        shots: editorialShots,
+        width: renderWidth,
+        height: renderHeight,
+        frozen: heroesFrozen,
+      });
+      const heroResults = [...reusePlan.reuse];
+      // Reused validated code is rewritten from the checkpoint: the
+      // TSX file on disk is a build artifact, not the checkpoint.
+      for (const hero of heroResults) {
+        if (hero.status === 'validated' && hero.code) {
+          const dir = path.join(projectDir, 'src', 'director');
+          fs.mkdirSync(dir, { recursive: true });
+          fs.writeFileSync(path.join(dir, directorEdit.heroComponentFileName(hero)), hero.code, 'utf8');
         }
       }
-      if (toGenerate.length) {
+      // Incremental checkpoint: every authored/validated/fallback hero
+      // is persisted as it lands, not only at stage end, so a crash
+      // mid-codegen or mid-validation loses nothing already authored.
+      const checkpointEntries = new Map();
+      const recordCheckpoint = (hero) => {
+        checkpointEntries.set(
+          Number.isFinite(Number(hero.planShotIndex)) ? Number(hero.planShotIndex) : Number(hero.shotIndex),
+          directedCheckpoint.heroCheckpointEntry(hero, {
+            concept: directorState.concept,
+            shot: editorialShots[hero.shotIndex],
+            width: renderWidth,
+            height: renderHeight,
+          })
+        );
+        writeJsonAtomic(componentsPath, {
+          jobId: job.jobId,
+          blueprintKey: directorState.blueprintKey || '',
+          conceptHash: directedCheckpoint.conceptHash(directorState.concept),
+          digest: inputDigest,
+          frozen: heroesFrozen,
+          heroes: [...checkpointEntries.values()].sort((a, b) => a.planShotIndex - b.planShotIndex),
+          updatedAt: new Date().toISOString(),
+        });
+      };
+      for (const hero of heroResults) recordCheckpoint(hero);
+      log.info(`[documentary] Job ${job.jobId}: director checkpoint — ${reusePlan.reuse.length} hero(es) reused identical (${heroResults.filter((h) => h.status === 'validated').length} validated, ${heroResults.filter((h) => h.status === 'fallback').length} frozen fallback), ${reusePlan.validateOnly.length} re-validate only (zero codegen), ${reusePlan.generate.length} to author${heroesFrozen ? ' [hero set FROZEN: composition/render exists]' : ''}`);
+      const toValidate = [...reusePlan.validateOnly];
+      if (reusePlan.generate.length) {
         const generated = await directorEdit.generateHeroComponents({
-          heroes: toGenerate,
+          heroes: reusePlan.generate,
           shots: editorialShots,
           visualDNA,
           width: renderWidth,
@@ -6108,6 +6212,7 @@ async function render(job, scriptText, workDir, options = {}) {
           concurrency: Math.max(1, Math.min(6, Number(process.env.MUSE_DOCUMENTARY_DIRECTOR_CONCURRENCY) || 3)),
           timeoutMs: Number(process.env.MUSE_DOCUMENTARY_DIRECTOR_COMPONENT_TIMEOUT_MS) || 3 * 60 * 1000,
           scriptText: narration,
+          onResult: recordCheckpoint,
           compileCheck: async (code) => {
             const r = await directedStudio.compileDirectedShot({ code, projectDir });
             return r.ok ? { ok: true } : { ok: false, error: (r.problems || []).join('; ') };
@@ -6125,8 +6230,11 @@ async function render(job, scriptText, workDir, options = {}) {
           }),
         });
         directorState.codegenMs = generated.ms;
+        toValidate.push(...generated.heroes);
+      }
+      if (toValidate.length) {
         const validated = await directorEdit.validateHeroComponents({
-          heroes: generated.heroes,
+          heroes: toValidate,
           shots: editorialShots,
           visualDNA,
           width: renderWidth,
@@ -6135,26 +6243,14 @@ async function render(job, scriptText, workDir, options = {}) {
           projectDir,
           browserExec: browserExecutablePath(),
           stillDir: path.join(projectDir, 'director-stills'),
+          onResult: recordCheckpoint,
         });
         directorState.validationMs = validated.ms;
         heroResults.push(...validated.heroes);
       }
       heroResults.sort((a, b) => a.shotIndex - b.shotIndex);
       directorState.heroes = heroResults;
-      writeJsonAtomic(componentsPath, {
-        digest: inputDigest,
-        heroes: heroResults.map((h) => ({
-          shotIndex: h.shotIndex,
-          intent: h.intent,
-          visualIdea: h.visualIdea,
-          status: h.status,
-          reason: h.reason || '',
-          attempts: h.attempts || 0,
-          hash: h.hash || '',
-          code: h.status === 'validated' ? h.code : '',
-        })),
-        updatedAt: new Date().toISOString(),
-      });
+      for (const hero of heroResults) recordCheckpoint(hero);
       const validatedHeroes = heroResults.filter((h) => h.status === 'validated');
       if (validatedHeroes.length) {
         directorScenes = {};
@@ -6163,6 +6259,9 @@ async function render(job, scriptText, workDir, options = {}) {
           if (!shot) continue;
           shot.layout = 'director_hero';
           shot.animated = true;
+          // Chunk content identity: a section containing this shot is
+          // reusable only while this exact component renders it.
+          shot.directorComponentHash = hero.hash || directedCheckpoint.componentHash(hero.code);
           directorScenes[hero.shotIndex] = directorEdit.directorPropsFor(hero, shot, visualDNA, renderWidth, renderHeight);
         }
         // Anti-repeat: record used ideas only after validation success.
@@ -6243,12 +6342,24 @@ async function render(job, scriptText, workDir, options = {}) {
   const rootTsx = generateRemotionRootTsx(totalFrames, { width: renderWidth, height: renderHeight });
   const savedStage = readStageCheckpoint(checkpointPath, inputDigest);
   const savedComposition = savedStage?.stages?.compositionWritten;
+  // The exact director components this composition imports. A changed
+  // hero set (only possible before the freeze, or a validate-only hero
+  // failing under a legacy composition) regenerates the composition;
+  // chunk pruning then drops only sections whose content changed.
+  // Legacy checkpoints without the field reuse as before — the hero
+  // set is frozen from here on either way.
+  const directorHeroHashes = (directorState.heroes || [])
+    .filter((h) => h.status === 'validated')
+    .map((h) => `${h.planShotIndex ?? h.shotIndex}:${h.hash || directedCheckpoint.componentHash(h.code)}`)
+    .sort();
   let compositionTsx;
   let compositionDigest;
   if (savedComposition?.compositionDigest
     && savedComposition.width === renderWidth
     && savedComposition.height === renderHeight
     && savedComposition.totalFrames === totalFrames
+    && (!Array.isArray(savedComposition.directorHeroHashes)
+      || JSON.stringify(savedComposition.directorHeroHashes) === JSON.stringify(directorHeroHashes))
     && fs.existsSync(compositionPath) && fs.existsSync(rootPath)) {
     const savedTsx = fs.readFileSync(compositionPath, 'utf8');
     if (composeDigest(savedTsx, rootTsx) === savedComposition.compositionDigest) {
@@ -6276,9 +6387,19 @@ async function render(job, scriptText, workDir, options = {}) {
     fs.writeFileSync(rootPath, rootTsx, 'utf8');
     compositionDigest = composeDigest(compositionTsx, rootTsx);
     writeStageCheckpoint(checkpointPath, inputDigest, {
-      compositionWritten: { width: renderWidth, height: renderHeight, totalFrames, themeId: visualDNA.themeId, compositionDigest },
+      compositionWritten: { width: renderWidth, height: renderHeight, totalFrames, themeId: visualDNA.themeId, compositionDigest, directorHeroHashes },
     });
   }
+  // Freeze point: a composition now exists for this exact hero set.
+  // From here every resume reuses validated AND fallback heroes
+  // identically (zero codegen) so finished chunks stay valid.
+  try {
+    const componentsPath = path.join(projectDir, 'director-components.json');
+    const parsed = JSON.parse(fs.readFileSync(componentsPath, 'utf8'));
+    if (Array.isArray(parsed?.heroes) && !parsed.frozen) {
+      writeJsonAtomic(componentsPath, { ...parsed, frozen: true, updatedAt: new Date().toISOString() });
+    }
+  } catch { /* no directed heroes / checkpoint is best-effort */ }
 
   await ensureNodeModules(template.dir, projectDir, signal);
 
@@ -6423,7 +6544,11 @@ async function render(job, scriptText, workDir, options = {}) {
         reason: h.reason || '',
         attempts: h.attempts || 0,
         hash: h.hash || '',
+        plan_hash: h.planHash || '',
+        cached: Boolean(h.cached),
       })),
+      heroes_frozen: Boolean(directorState.heroesFrozen),
+      blueprint_key: directorState.blueprintKey || '',
     } : null,
   });
   recordDesignSignature(visualDNA);
