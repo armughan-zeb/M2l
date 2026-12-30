@@ -5,9 +5,17 @@
 # daemon died, its systemd unit was wiped (VM replacements wipe /etc),
 # and nothing reinstalled it. This script makes that impossible on any
 # agent: it installs the systemd unit, refreshes the persistent secure
-# copy the liveness check restores from, and installs the liveness
-# (every 2 min) + health-monitor (every 5 min) checks as root cron
-# entries in /etc/cron.d/muse-daemon — never in a user's crontab.
+# copy the liveness check restores from, and installs the watchdog
+# checks as systemd timers (Dec 30, 2026): daemon-liveness every
+# 2 min, pool-selfheal-local every 2 min, health-monitor every
+# 15 min. Timers, not /etc/cron.d: the cron daemon is inactive on
+# this VM image, and agent-cron runs at these cadences blew the
+# 200/day scheduled-run budget (720+720+288/day) so runs were
+# skipped. Local timers cost zero agent runs. A VM replacement
+# wipes /etc (timers included): re-run this installer, or the
+# 15-min health-monitor agent cron notices missing timers and
+# re-runs it — that cron is the bounded agent path that also
+# spawns pool workers from the scaleup signal.
 #
 #   sudo ./scripts/install-recovery.sh [--dry-run] [--root DIR]
 #
@@ -71,10 +79,10 @@ ETC="${ROOT}/etc"
 UNIT_SRC="$REPO_ROOT/systemd/muse-daemon.service"
 UNIT_DST="$ETC/systemd/system/muse-daemon.service"
 SECURE_UNIT="$RUNTIME/secure/muse-daemon.service"
-CRON_FILE="$ETC/cron.d/muse-daemon"
 LIVENESS="$REPO_ROOT/scripts/daemon-liveness.sh"
+POOL_LOCAL="$REPO_ROOT/scripts/pool-selfheal-local.sh"
 MONITOR="$REPO_ROOT/scripts/vidnets-health-monitor.sh"
-CRON_LOG=/var/log/muse-daemon-cron.log
+TIMER_DIR="$ETC/systemd/system"
 
 FAILURES=0
 report() { # report <PASS|FAIL|SKIP> <piece> [detail]
@@ -95,14 +103,14 @@ if ! grep -q 'ExecStart=.*start-daemon\.sh' "$UNIT_SRC"; then
   report FAIL unit "repo unit copy ExecStart is not start-daemon.sh ($UNIT_SRC)"
   exit 1
 fi
-for script in "$LIVENESS" "$MONITOR"; do
+for script in "$LIVENESS" "$POOL_LOCAL" "$MONITOR"; do
   if [ ! -f "$script" ]; then
     report FAIL cron "check script missing: $script"
     exit 1
   fi
 done
 
-mkdir -p "$ETC/systemd/system" "$ETC/cron.d" "$(dirname "$SECURE_UNIT")"
+mkdir -p "$ETC/systemd/system" "$(dirname "$SECURE_UNIT")"
 
 # --- unit: /etc copy + persistent secure copy (only when different) ----------
 if [ -f "$UNIT_DST" ] && cmp -s "$UNIT_SRC" "$UNIT_DST"; then
@@ -118,25 +126,52 @@ else
   printf 'secure copy: refreshed %s\n' "$SECURE_UNIT"
 fi
 
-# --- cron: /etc/cron.d/muse-daemon (only when content differs) ---------------
-CRON_TMP="$(mktemp "${TMPDIR:-/tmp}/muse-daemon-cron-XXXXXX")"
-{
-  printf '%s\n' '# Muse daemon recovery — installed by scripts/install-recovery.sh.'
-  printf '%s\n' '# Re-run the installer to change it; do not edit by hand.'
-  printf '%s\n' '# Liveness (every 2 min): restart the daemon if it died.'
-  printf '%s\n' '# Health monitor (every 5 min): report + self-heal after a wipe.'
-  printf 'SHELL=/bin/bash\n'
-  printf 'PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin\n'
-  printf 'VIDZEO_RUNTIME_ROOT=%s\n' "$RUNTIME"
-  printf '*/2 * * * * root %s >> %s 2>&1\n' "$LIVENESS" "$CRON_LOG"
-  printf '*/5 * * * * root %s >> %s 2>&1\n' "$MONITOR" "$CRON_LOG"
-} > "$CRON_TMP"
-if [ -f "$CRON_FILE" ] && cmp -s "$CRON_TMP" "$CRON_FILE"; then
-  printf 'cron: already in sync (%s)\n' "$CRON_FILE"
-  rm -f "$CRON_TMP"
-else
-  mv "$CRON_TMP" "$CRON_FILE" && chmod 600 "$CRON_FILE"
-  printf 'cron: installed %s\n' "$CRON_FILE"
+# --- timers: liveness 2m + pool-selfheal 2m + health 15m (only when different) ---
+write_unit_if_diff() { # write_unit_if_diff <path> <content>
+  local tmp
+  tmp="$(mktemp "${TMPDIR:-/tmp}/muse-unit-XXXXXX")"
+  printf '%s' "$2" > "$tmp"
+  if [ -f "$1" ] && cmp -s "$tmp" "$1"; then
+    printf 'timer unit: already in sync (%s)\n' "$1"; rm -f "$tmp"
+  else
+    mv "$tmp" "$1" && chmod 644 "$1"
+    printf 'timer unit: installed %s\n' "$1"
+  fi
+}
+timer_pair() { # timer_pair <name> <description> <script> <interval>
+  write_unit_if_diff "$TIMER_DIR/$1.service" "[Unit]
+Description=$2
+After=network.target
+
+[Service]
+Type=oneshot
+User=root
+Environment=HOME=$(dirname "$(dirname "$REPO_ROOT")")
+Environment=VIDZEO_RUNTIME_ROOT=$RUNTIME
+ExecStart=/bin/bash $3
+"
+  write_unit_if_diff "$TIMER_DIR/$1.timer" "[Unit]
+Description=$2 (timer)
+
+[Timer]
+OnBootSec=1min
+OnActiveSec=30s
+OnUnitActiveSec=$4
+AccuracySec=10s
+Unit=$1.service
+
+[Install]
+WantedBy=timers.target
+"
+}
+timer_pair muse-daemon-liveness "Muse daemon liveness (auto-restart after VM reboot)" "$LIVENESS" 2min
+timer_pair muse-pool-selfheal "Muse pool self-heal (local: loop restart + scaleup signal)" "$POOL_LOCAL" 2min
+timer_pair muse-health-monitor "Vidnets health monitor (local report)" "$MONITOR" 15min
+# Retire the old cron.d file so a later-started cron daemon cannot
+# double-run the checks alongside the timers.
+if [ -f "$ETC/cron.d/muse-daemon" ]; then
+  rm -f "$ETC/cron.d/muse-daemon"
+  printf 'cron: removed retired %s (timers replace it)\n' "$ETC/cron.d/muse-daemon"
 fi
 
 # --- systemd: reload + enable (best-effort; skipped in dry-run) -------------
@@ -145,6 +180,8 @@ if [ "$DRY_RUN" = 1 ]; then
 elif command -v systemctl >/dev/null 2>&1; then
   systemctl daemon-reload 2>/dev/null || printf 'systemd: WARNING daemon-reload failed\n' >&2
   systemctl enable muse-daemon >/dev/null 2>&1 || printf 'systemd: WARNING enable failed\n' >&2
+  systemctl enable --now muse-daemon-liveness.timer muse-pool-selfheal.timer muse-health-monitor.timer >/dev/null 2>&1 \
+    || printf 'systemd: WARNING timer enable failed\n' >&2
 else
   printf 'systemd: skipped (no systemctl)\n'
 fi
@@ -160,16 +197,14 @@ if [ -f "$SECURE_UNIT" ] && cmp -s "$UNIT_SRC" "$SECURE_UNIT"; then
 else
   report FAIL secure-unit "$SECURE_UNIT missing or differs from the repo copy"
 fi
-if [ -f "$CRON_FILE" ] && grep -q -F "*/2 * * * * root $LIVENESS" "$CRON_FILE"; then
-  report PASS cron-liveness "*/2 $LIVENESS in $CRON_FILE"
-else
-  report FAIL cron-liveness "*/2 $LIVENESS missing from $CRON_FILE"
-fi
-if [ -f "$CRON_FILE" ] && grep -q -F "*/5 * * * * root $MONITOR" "$CRON_FILE"; then
-  report PASS cron-monitor "*/5 $MONITOR in $CRON_FILE"
-else
-  report FAIL cron-monitor "*/5 $MONITOR missing from $CRON_FILE"
-fi
+for pair in "muse-daemon-liveness 2min $LIVENESS" "muse-pool-selfheal 2min $POOL_LOCAL" "muse-health-monitor 15min $MONITOR"; do
+  set -- $pair
+  if grep -q "^OnUnitActiveSec=$2$" "$TIMER_DIR/$1.timer" 2>/dev/null && grep -q -F "ExecStart=/bin/bash $3" "$TIMER_DIR/$1.service" 2>/dev/null; then
+    report PASS "timer-$1" "$1 every $2 -> $3"
+  else
+    report FAIL "timer-$1" "$1 timer/service missing or wrong in $TIMER_DIR"
+  fi
+done
 if [ "$DRY_RUN" = 1 ] || ! command -v systemctl >/dev/null 2>&1; then
   report SKIP unit-enabled "no systemctl in this run"
   report SKIP daemon-active "no systemctl in this run"

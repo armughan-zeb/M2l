@@ -904,6 +904,14 @@ async function startCommand(args) {
   // heartbeat tick.
   const CMS_OFFLINE_PROBE_MS = Math.max(1000, Number(process.env.MUSE_CMS_OFFLINE_PROBE_MS) || 5000);
   let offlineProbeTimer = null;
+  // Dec 30, 2026: a fixed 5s offline re-probe + an unthrottled warn per
+  // failure wrote 307k "Heartbeat failed" lines (225MB daemon.log) in
+  // one flapping period. The probe now backs off 5s→60s (jittered) and
+  // failure logs collapse to first + one summary a minute. Recovery is
+  // still noticed within a minute; the job is never interrupted either
+  // way — heartbeat failure only ever defers CMS sync.
+  let heartbeatFailures = 0;
+  let lastHeartbeatFailLogAt = 0;
   // Once-only note that a Drive job's progress travels on heartbeat +
   // sheet only (the CMS has no record for drv_ ids).
   let driveSyncSkipLogged = false;
@@ -1355,6 +1363,7 @@ async function startCommand(args) {
       if (jobId && hbLogs.deliveredEventIds.length) {
         try { jobRunner.acknowledgeProgressOutbox(config.workDir(jobId), hbLogs.deliveredEventIds); } catch { /* ack is best-effort */ }
       }
+      heartbeatFailures = 0;
       if (cmsWasOffline) {
         cmsWasOffline = false;
         pollRetryWake?.abort();
@@ -1399,18 +1408,26 @@ async function startCommand(args) {
         abort.abort();
       } else {
         cmsWasOffline = true;
-        log.warn('Heartbeat failed; the worker keeps its saved state: ' + error.message);
-        // CMS reconnect fix (Dec 3, 2026): do not wait out the full
-        // 20s heartbeat interval to notice the CMS is back — probe
-        // again in a few seconds while offline, so recovery is
-        // detected (and the queued trail replayed) within seconds.
-        // One outstanding timer only; the normal interval keeps
-        // running alongside, and heartbeatBusy prevents overlap.
+        heartbeatFailures += 1;
+        const nowMs = Date.now();
+        if (heartbeatFailures === 1 || nowMs - lastHeartbeatFailLogAt >= 60000) {
+          lastHeartbeatFailLogAt = nowMs;
+          log.warn(`Heartbeat failed (${heartbeatFailures} consecutive; CMS queue invisible, not empty — job and saved state unaffected, progress replays on reconnect): ` + error.message);
+        }
+        // CMS reconnect fix (Dec 3, 2026), backoff Dec 30: probe again
+        // while offline so recovery (and outbox replay) is noticed
+        // promptly, but 5s doubling to a 60s jittered cap instead of a
+        // fixed 5s hammer for a hours-long tunnel outage. One
+        // outstanding timer only; heartbeatBusy prevents overlap, and
+        // the circuit breaker fail-fasts most of these anyway.
         if (!offlineProbeTimer && !stopping) {
+          const probeDelay = retryDelayMs(heartbeatFailures - 1, {
+            baseMs: CMS_OFFLINE_PROBE_MS, maxMs: 60000, random: Math.random
+          });
           offlineProbeTimer = setTimeout(() => {
             offlineProbeTimer = null;
             heartbeat();
-          }, CMS_OFFLINE_PROBE_MS);
+          }, probeDelay);
           offlineProbeTimer.unref?.();
         }
       }
@@ -1916,8 +1933,8 @@ async function startCommand(args) {
           break;
         }
         pollFailures += 1;
-        const delay = retryDelayMs(pollFailures - 1, { baseMs: Math.max(5000, pollMs), maxMs: 60000 });
-        log.warn(`[SupabaseQueue] Claim failed (attempt ${pollFailures}: ${sbErr.message}); retrying in ${Math.round(delay / 1000)}s`);
+        const delay = retryDelayMs(pollFailures - 1, { baseMs: Math.max(5000, pollMs), maxMs: 60000, random: Math.random });
+        log.warn(`[SupabaseQueue] Claim failed — backend queue invisible (not empty) (attempt ${pollFailures}: ${sbErr.message}); retrying in ${Math.round(delay / 1000)}s`);
         await sleep(delay, abort.signal);
         continue;
       }
@@ -2023,10 +2040,10 @@ async function startCommand(args) {
       // cycle, not sit idle until the backoff or the 60s Drive timer.
       const driveClaimPending = Boolean(driveScan || driveCandidate);
       const delay = Math.min(
-        retryDelayMs(pollFailures - 1, { baseMs: pollMs, maxMs: retryOptions.maxMs }),
+        retryDelayMs(pollFailures - 1, { baseMs: pollMs, maxMs: retryOptions.maxMs, random: Math.random }),
         driveClaimPending ? 5000 : Number.POSITIVE_INFINITY
       );
-      log.warn(`Muse job poll failed (attempt ${pollFailures}, ${error.message}); retrying in ${Math.round(delay / 1000)}s`);
+      log.warn(`Muse job poll failed — CMS queue invisible (not empty); offline/backend claiming continues (attempt ${pollFailures}, ${error.message}); retrying in ${Math.round(delay / 1000)}s`);
       if (cmsWasOffline) {
         pollRetryWake = new AbortController();
         await sleep(delay, AbortSignal.any([abort.signal, pollRetryWake.signal]));

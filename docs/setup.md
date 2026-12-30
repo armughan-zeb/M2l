@@ -27,9 +27,9 @@
 On this VM: stop whatever is currently running, install the M2l repo
 from GitHub, make the LATEST code live, pair the VM to the CMS as the
 INTENDED WORKER, install the systemd unit and recovery wiring, and set
-up all four scheduled jobs below. When you finish, this VM's daemon
+up the watchdog timers and scheduled jobs below. When you finish, this VM's daemon
 must be running the latest code, the worker must be visible in the CMS
-as the intended worker, and all four scheduled jobs must be enabled.
+as the intended worker, and the watchdog timers + scheduled jobs must be enabled.
 
 # Hard rules — do not break these
 
@@ -244,8 +244,10 @@ systemctl is-active muse-daemon     # must read: active
 the systemd unit from the repo copy, refreshes the persistent secure
 copy the liveness check restores from
 (`~/workspace/vidnets-runtime/secure/muse-daemon.service`), installs
-the 2-minute liveness + 5-minute health-monitor checks as root cron
-entries in `/etc/cron.d/muse-daemon`, and enables the unit. It prints
+the watchdog checks as systemd timers (`muse-daemon-liveness` 2 min,
+`muse-pool-selfheal` 2 min, `muse-health-monitor` 15 min — Dec 30,
+2026; local timers cost zero agent scheduled runs, and the cron
+daemon is inactive on this VM image), and enables the unit + timers. It prints
 PASS/FAIL/SKIP per piece and exits non-zero on any FAIL. It never
 starts or restarts the daemon and never touches job state — that is
 why the restart above is a separate step. Dry-run first if you want to
@@ -274,79 +276,66 @@ missing, do NOT hand-write a unit — run
 `sudo bash scripts/install-recovery.sh` again, or let the liveness
 check restore it.
 
-# Step 6. Scheduled jobs — daemon liveness, pool self-heal, health monitor, session watch
+# Step 6. Watchdogs — local systemd timers + two agent crons
 
-The daemon and the unit are only half the system. Four scheduled jobs
-keep it alive and producing. They run through the Muse runtime
-crons — **not** a user crontab and **not** `/etc/cron.d` (the runtime
-crons survive VM replacements; `/etc` does not). The main agent creates
-them with the cron tools, one per job, each owned by the goal
-`documentary-video-render-pipeline`. `/etc/cron.d/muse-daemon` (from
-step 4) is a second layer that runs the same two scripts as root cron
-on VMs where it exists — keep both, they do not conflict.
+Dec 30, 2026 (watchdog budget fix): agent crons at 2m/2m/5m needed
+720+720+288 = 1728 scheduled runs/day against a 200/day budget, so
+runs were skipped and healing silently stopped. The checks now run
+locally as systemd timers installed by `install-recovery.sh` (step 4)
+at zero agent-run cost:
 
-Create each job exactly as below (id, title, schedule, owner, body).
-After creating all four, verify with the cron list: all four enabled,
-with the right intervals. If a job with the same id already exists,
-update it instead of creating a duplicate.
+- `muse-daemon-liveness.timer` (2 min) → `scripts/daemon-liveness.sh`
+  — restores a wiped unit, starts a dead daemon, never touches a live
+  one or a deliberate stop.
+- `muse-pool-selfheal.timer` (2 min) → `scripts/pool-selfheal-local.sh`
+  — runs the pool planner; restarts a dead supervisor loop detached;
+  when workers are owed it writes `supervisor-scaleup-needed.json`.
+  A shell cannot spawn subagents: that signal is the bounded wake
+  path, consumed by the health-monitor agent cron below (and the
+  parent on any wake). Restaff latency <= 15 min worst case, never
+  silent — the signal + `~/hooks/state/pool-selfheal-local/` log name
+  the owed workers.
+- `muse-health-monitor.timer` (15 min) → `scripts/vidnets-health-monitor.sh`
+  — local report/alert state under `~/hooks/state/vidnets-health-monitor/`.
 
-## 6a. Daemon liveness — every 2 minutes
+VM replacement wipes `/etc` (timers included). Reinstall path: re-run
+`sudo bash scripts/install-recovery.sh` (scripts live in the repo
+under `~/workspace`, which survives), or let the health-monitor agent
+cron below notice the missing timers and re-run it. The daemon unit
+restore path is unchanged: liveness restores it from the persistent
+secure copy; if timers are gone entirely, the health cron reinstalls
+them within 15 min.
 
-- id: `daemon-liveness`
-- title: `Daemon liveness (auto-restart after VM reboot)`
-- schedule: interval, every `2m`, timezone `Asia/Karachi`
-- owner: `goal:documentary-video-render-pipeline`
-- body:
+Only two agent crons remain, created with the cron tools, owned by
+goal `documentary-video-render-pipeline`:
 
-> Every 2 minutes, run `bash ~/workspace/M2l/scripts/daemon-liveness.sh` (Vidzeo/M2l daemon auto-restart check, Dec 5 2026 fix). The script restores the wiped systemd unit after a VM replacement and starts the daemon ONLY when the daemon is actually dead; it never touches a live daemon, never starts on a deliberate stop (marker file ~/workspace/vidnets-runtime/secure/daemon-stopped-by-user), and defers while a render child runs. After running it, check the last lines of ~/hooks/state/daemon-liveness/liveness.log: if the script restored the unit or started the daemon in this run, append one line to the daily log ~/memory/YYYY-MM-DD.md noting what it did and stay silent. If the script reports a failed start, do NOT message the user — the 5-minute health monitor is the alerting channel for a dead daemon. If the script itself fails to run (missing file, error), report that failure. Observations go to the daily log, never MEMORY.md edits.
+## 6a. Health monitor + pool executor — every 15 minutes
 
-Healthy ticks stay silent. A restore/start is a silent log line, not a
-message.
+- id: `vidnets-health-monitor`, title `Vidnets health monitor`
+- schedule: interval `15m`, timezone `Asia/Karachi`
+- body: check the local timers exist (`systemctl list-timers
+  'muse-*'`; if missing, run `bash ~/workspace/M2l/scripts/install-recovery.sh`
+  and verify); run `bash ~/workspace/M2l/scripts/vidnets-health-monitor.sh`
+  and relay only `result=needs_user` ALERT lines; then act as pool
+  executor: if `supervisor-scaleup-needed.json` exists in the spool
+  or the planner (`pool_selfheal.py --check`) shows spawns owed,
+  execute them exactly as the old pool-selfheal cron did (lock,
+  parked/render gates, spawn lowest workerId first with the full
+  fresh `WORKER_BRIEF.md`, confirm heartbeat <90s, mark-done only
+  after the effect is visible, release lock). Never answer an
+  inference request yourself; never restart the daemon or a job.
 
-## 6b. Pool self-heal — every 2 minutes
+Pool rules unchanged: render active -> spawn nothing; idle floor 4,
+pending-work ceiling 8; stale heartbeat != dead worker (check poll
+process before respawn); never write the scaleup signal under
+another executor's lock.
 
-- id: `pool-selfheal`
-- title: `Pool self-heal (inference pool executor)`
-- schedule: interval, every `2m`, timeout 300s, timezone `Asia/Karachi`
-- owner: `goal:documentary-video-render-pipeline`
-- body:
+## 6b. Daemon-liveness / pool-selfheal agent crons — RETIRED
 
-> Every 2 minutes, heal the resident inference pool. You are a TOP-LEVEL agent run: you CAN spawn subagents. You are the pool's executor for this run.
->
-> 1. Run the planner (read-only — it changes nothing): `python3 ~/workspace/M2l/scripts/resident-inference-worker/pool_selfheal.py --check`. It prints a JSON plan: parked?, render_active, live workers, target (idle 2, media floor 4, ceiling 8), loop state, lock state, spawns (workerId + brief path + task line), mark_done / mark_cancelled.
-> 2. If `parked` is true: do nothing and exit. A deliberate parent stop is never healed over.
-> 3. If the lock is held by another executor: do nothing and exit (do not double-spawn). Otherwise acquire it: `pool_selfheal.py --acquire-lock --agent-id <your-agent-id>` and release it at the end (`--release-lock`). If the lock is stale (> 300s) the planner already reports it free.
-> 4. If the loop needs restarting (`loop.restart_needed`): start it DETACHED in its own session with `setsid` — never as the run's own tracked background exec, and never with plain `nohup` alone (proven: a nohup-started loop dies within ~1 minute of its run finishing). Command: `cd ~/workspace/vidnets-runtime && POOL_SUPERVISOR_AGENT_ID=<your-agent-id> setsid nohup python3 ~/workspace/M2l/scripts/resident-inference-worker/pool_supervisor.py >> ~/workspace/vidnets-runtime/logs/supervisor-loop.log 2>&1 < /dev/null & disown`. Append (`>>`) to the log, never truncate (`>`). Verify the pid file is fresh and the pid is alive (`kill -0 <pid>`). If the loop exits at once with a handover note, a loop is already live — do not start a second one. NEVER start a second loop while `loop.alive` is true. KNOWN LIMIT (proven 2026-11-21): even `setsid` does NOT save a loop started by a cron run — the runtime kills cron-run descendants when the run ends regardless of session, so a cron-started loop only lives ~1-2 min and the next run restarts it (churn mode). The STABLE loop is started by the parent agent directly; your restart here is a fallback that keeps supervision going in churn mode until the parent restarts it stably. Restart it once per run when needed; do not loop on it.
-> 5. If `render_active` is true: spawn NOTHING. (The loop may still be restarted — it respects the gate itself.) Exit after the loop check.
-> 6. Execute every `spawns` entry, lowest workerId first, one at a time: spawn a subagent whose task is the FULL text of `WORKER_BRIEF.md` (read it fresh from the `briefPath` in the plan — never a pasted or remembered copy) plus the `taskLine` from the plan (`Your workerId is worker-N. Spool dir is <spool-dir>.`). Confirm the worker's heartbeat file appears (`worker-alive-<workerId>.json` fresh < 90s) before spawning the next. Never spawn more than 8 workers, never two with the same workerId, never a workerId with a fresh heartbeat (adopt it instead), never a held slot. For a spawn with `after_stop: true` (replace_stuck / rotate): first run its `pkill_detached_heartbeat` commands (if any), then wait until the old worker's heartbeat goes stale (or 60s, whichever comes first), then spawn the replacement with the SAME workerId.
-> 7. Mark each executed action done (only after its effect is visible): `pool_selfheal.py --mark-done <action-id> --agent-id <your-agent-id>`, and each `mark_cancelled` entry: `pool_selfheal.py --mark-cancelled <action-id> --agent-id <your-agent-id> --reason "<reason>"`. Never mark a spawn done before its worker heartbeat is fresh.
-> 8. Log one line to `<spool>/worker.log` with a `[selfheal]` prefix: what you spawned, restarted, or marked, and the pool state after. Release the lock. Report briefly (spawned workerIds, loop state, live/target/pending) — stay silent to the user unless the pool could NOT be healed (spawns failed twice in a row, loop will not start, or the plan says parked).
->
-> Never answer an inference request yourself. Never touch job work dirs, never restart the server or daemon, never dispatch a job, never stop a worker mid-answer (stops are self-executing: workers poll the action queue; you only mark them done once their heartbeat goes stale).
-
-Pool target: render active → 0 workers; idle → floor 4; pending media
-work → ceiling 8. Do not raise the ceiling. Workers refuse
-`muse.inbox_probe` by policy — probes are not a liveness signal. A
-stale worker heartbeat does NOT mean a dead worker; check for a running
-poll process before respawning. Worker heartbeat only writes inside
-poll chunks; side work over ~60s outside a poll chunk risks claim
-rescue after ~301s.
-
-## 6c. Health monitor — every 5 minutes
-
-- id: `vidnets-health-monitor`
-- title: `Vidnets health monitor`
-- schedule: interval, every `5m`, timezone `Asia/Karachi`
-- owner: `goal:documentary-video-render-pipeline`
-- body:
-
-> Every 5 minutes, run `bash ~/hooks/scripts/vidnets-health-monitor.sh` (Vidzeo/M2l production health monitor). If its summary line says `result=ok`, stay silent — do not message the user. If it says `result=needs_user`, message the user with the exact ALERT lines from the script output and what the monitor already tried or fixed. Never claim, deliver, or restart a job; never edit the hook definition or `.muse-agent.json`; never restart Vidnets while the script reports a render may be in progress. If the script itself fails to run, report that failure. Observations go to the daily log `~/memory/YYYY-MM-DD.md`, not to MEMORY.md edits.
-
-The health monitor is the alerting channel for a dead daemon — if
-liveness fails to start the daemon, the monitor says so, not liveness.
-Verify a CMS-down alert live (root + `/api/health` + daemon log)
-before relaying it: the monitor's CMS counters go stale across
-flaps/replacements.
+Do NOT recreate `daemon-liveness` (2m) or `pool-selfheal` (2m) agent
+crons; the local timers replace them. If they exist on an old VM,
+disable them only after `systemctl list-timers 'muse-*'` shows the
+timers active and their logs are fresh.
 
 ## 6d. YouTube session watch — every 6 hours
 
@@ -384,8 +373,9 @@ after a reboot, so do not spawn during a post-reboot resume.
 systemctl is-enabled muse-daemon && systemctl is-active muse-daemon
 systemctl show muse-daemon -p MainPID
 node muse-agent.js status          # paired: true, connected: true
-# cron list: daemon-liveness 2m, pool-selfheal 2m,
-# vidnets-health-monitor 5m, youtube-session-watch 6h — all enabled
+systemctl list-timers 'muse-*'   # liveness 2m, pool-selfheal 2m, health 15m
+# cron list: vidnets-health-monitor 15m, youtube-session-watch 6h — enabled
+# (daemon-liveness / pool-selfheal agent crons retired Dec 30, 2026)
 tail -5 ~/hooks/state/daemon-liveness/liveness.log
 python3 ~/workspace/M2l/scripts/resident-inference-worker/pool_selfheal.py --check   # pool plan, no changes
 ```
@@ -396,7 +386,7 @@ Report back to the user — short, in this shape:
   repo commit `<sha>`, CMS `https://cms.vidnets.com`
 - Doctor: `Paired worker` PASS (quote the line)
 - Daemon: active, pid `<MainPID>`, unit enabled, `status` shows connected
-- Scheduled jobs: all four enabled with their intervals (quote the cron list)
+- Watchdogs: three muse-* timers active (quote list-timers); agent crons health 15m + session 6h enabled
 - Pool: supervisor loop pid `<pid>`, live workers `<n>` / target `<n>`
 - Anything that needed a workaround, and anything still outstanding
   (e.g. the inference pool is not running yet on this VM, so media runs
