@@ -272,3 +272,129 @@ test('parseVisionVerdict: small watermark does not reject subject-visible clip',
     reason: 'Title card and illustrated animated honey badger',
   }, 'exact').decision, 'reject');
 });
+
+// --- Dec 30 scene gate: subject AND setting/action (arctic audit) ---
+
+test('parseVisionVerdict: zoo polar bear is never an exact accept (arctic replay)', () => {
+  // Arctic run: "accept (exact, commons) polar bear hunting seal —
+  // bear walking, though in a zoo enclosure rather than Arctic sea ice"
+  const zooAccept = clipVision.parseVisionVerdict({
+    verdict: 'accept', subjectVisible: true, wrongEntity: false,
+    sceneMatches: false, settingMatches: false, actionMatches: false,
+    badContent: false, confidence: 0.9,
+    reason: 'Polar bear walking in a zoo enclosure rather than Arctic sea ice',
+  }, 'exact');
+  assert.notEqual(zooAccept.decision, 'accept');
+  assert.equal(zooAccept.decision, 'uncertain');
+  assert.equal(zooAccept.sceneMismatch, true);
+  assert.equal(zooAccept.relevanceTier, 'subject-only');
+  // Arctic run: uncertain zoo windows for paws-snow / swimming shots.
+  for (const reason of [
+    'Polar bear walking in a zoo enclosure on dirt and gravel, no snow',
+    'Young polar bear climbing on a rock in a zoo enclosure, not swimming in Arctic water',
+  ]) {
+    const v = clipVision.parseVisionVerdict({
+      verdict: 'uncertain', subjectVisible: true, wrongEntity: false,
+      sceneMatches: false, badContent: false, confidence: 0.85, reason,
+    }, 'exact');
+    assert.equal(v.sceneMismatch, true, reason);
+    assert.equal(v.relevanceTier, 'subject-only');
+  }
+  // Action-only mismatch defers even if sceneMatches was set true.
+  const action = clipVision.parseVisionVerdict({
+    verdict: 'accept', subjectVisible: true, wrongEntity: false,
+    sceneMatches: true, settingMatches: true, actionMatches: false,
+    badContent: false, confidence: 0.9, reason: 'bear climbing rock, not swimming',
+  }, 'exact');
+  assert.equal(action.sceneMismatch, true);
+  // Generic scene-class mismatch is deferrable too.
+  const generic = clipVision.parseVisionVerdict({
+    verdict: 'uncertain', subjectVisible: false, wrongEntity: false,
+    sceneMatches: false, badContent: false, confidence: 0.6, reason: 'city street, not melting ice',
+  }, 'generic');
+  assert.equal(generic.sceneMismatch, true);
+});
+
+test('parseVisionVerdict: on-scene subject+setting+action accepts exact', () => {
+  const v = clipVision.parseVisionVerdict({
+    verdict: 'accept', subjectVisible: true, wrongEntity: false,
+    sceneMatches: true, settingMatches: true, actionMatches: true,
+    badContent: false, confidence: 0.92,
+    reason: 'Two polar bears standing on icy shore beside Arctic water',
+  }, 'exact');
+  assert.equal(v.decision, 'accept');
+  assert.equal(v.sceneMismatch, false);
+  assert.equal(v.relevanceTier, 'on-scene');
+});
+
+const ZOO_UNCERTAIN = visionAnswer({
+  verdict: 'uncertain', subjectVisible: true, wrongEntity: false,
+  sceneMatches: false, settingMatches: false, actionMatches: false,
+  badContent: false, confidence: 0.88,
+  reason: 'subject walking in a zoo enclosure on dirt, wrong setting',
+});
+
+test('ladder: scene-mismatch defers, next on-scene candidate lands exact', async () => {
+  const dir = tmp();
+  try {
+    let commonsCalls = 0;
+    let visionCalls = 0;
+    const result = await resolveOne(dir, {
+      commons: async (query, clipFile) => {
+        commonsCalls += 1;
+        fs.writeFileSync(clipFile, Buffer.alloc(2048, commonsCalls));
+        return commonsCalls === 1
+          ? { source: 'https://commons.example/zoo-bear', title: 'Bear at zoo', matchTier: 'exact', provider: 'commons' }
+          : { source: 'https://commons.example/arctic-bear', title: 'Bear on sea ice', matchTier: 'exact', provider: 'commons' };
+      },
+      visionInferFn: async () => { visionCalls += 1; return visionCalls === 1 ? ZOO_UNCERTAIN : ACCEPT_BADGER; },
+    });
+    assert.equal(result.videoShotCount, 1);
+    assert.equal(commonsCalls, 2, 'zoo clip did not stop the ladder');
+    const report = result.mediaReport[0];
+    assert.equal(report.source, 'https://commons.example/arctic-bear');
+    assert.equal(report.matchTier, 'exact');
+    assert.equal(report.vision.decision, 'accept');
+    assert.ok(report.clipAttempts.some((a) => a.outcome.includes('DEFERRED')),
+      'deferral on the record');
+  } finally { fs.rmSync(dir, { recursive: true, force: true }); }
+});
+
+test('ladder: alternatives exhausted -> disclosed subject-only, bounded, not exact', async () => {
+  const dir = tmp();
+  try {
+    let commonsCalls = 0;
+    const result = await resolveOne(dir, {
+      commons: async (query, clipFile) => {
+        commonsCalls += 1;
+        fs.writeFileSync(clipFile, Buffer.alloc(2048, commonsCalls));
+        return { source: `https://commons.example/zoo-${commonsCalls}`, title: 'Bear at zoo', matchTier: 'exact', provider: 'commons' };
+      },
+      visionInferFn: async () => ZOO_UNCERTAIN,
+    });
+    assert.equal(result.videoShotCount, 1, 'yield kept via subject-only fallback');
+    assert.ok(commonsCalls <= 8, `bounded alternatives per pass incl. clip-retry (commonsCalls=${commonsCalls})`);
+    const report = result.mediaReport[0];
+    assert.equal(report.source, 'https://commons.example/zoo-1', 'first deferred clip restored');
+    assert.equal(report.matchTier, 'subject-only', 'never labelled exact');
+    assert.equal(report.vision.decision, 'subject-only');
+    assert.equal(report.vision.relevanceTier, 'subject-only');
+    assert.equal(report.vision.disclosed, true);
+    assert.ok(report.clipAttempts.some((a) => a.outcome.includes('landed subject-only (DISCLOSED')));
+  } finally { fs.rmSync(dir, { recursive: true, force: true }); }
+});
+
+test('ladder: nothing on-scene and no subject-only -> disclosed still fallback', async () => {
+  const dir = tmp();
+  try {
+    const result = await resolveOne(dir, {
+      commons: async (query, clipFile) => {
+        fs.writeFileSync(clipFile, Buffer.alloc(2048, 1));
+        return { source: 'https://commons.example/elephant', title: 'Elephant', matchTier: 'exact', provider: 'commons' };
+      },
+      visionInferFn: async () => REJECT_ELEPHANT,
+    });
+    assert.equal(result.videoShotCount, 0);
+    assert.equal(result.mediaReport[0].assetType, 'image');
+  } finally { fs.rmSync(dir, { recursive: true, force: true }); }
+});

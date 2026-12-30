@@ -4131,7 +4131,7 @@ async function resolveDocumentaryMedia({
     // Per-clip visual verification (Dec 29): verdict cache by
     // source+window+tier+subject, decision counts for clip-yield.
     visionVerdictCache: new Map(),
-    visionCounts: { accept: 0, reject: 0, uncertain: 0, unverified: 0 },
+    visionCounts: { accept: 0, reject: 0, uncertain: 0, unverified: 0, subjectOnly: 0 },
     visionFrameDir: path.join(rawDir, 'vision-frames'),
     plannedVideoCount: shots.filter((sh) => sh.kind === 'video').length,
     // Anchor tokens: clipQuery words on >40% of video shots
@@ -4217,7 +4217,9 @@ async function resolveDocumentaryMedia({
     const videoAsset = (fetched) => {
       // Register long sources for later same-subject windows.
       const srcDur = Number(fetched.sourceDurationSec) || 0;
-      if (!shot.soundbite && fetched.rawPath && srcDur >= clipDur * 2
+      // A subject-only (scene-mismatch) source never seeds the
+      // pool — its windows would propagate the wrong setting.
+      if (!shot.soundbite && !fetched.subjectOnly && fetched.rawPath && srcDur >= clipDur * 2
         && !ctx.clipSourcePool.some((e) => e.source === fetched.source)) {
         ctx.clipSourcePool.push({
           source: fetched.source, title: fetched.title || '',
@@ -4243,6 +4245,60 @@ async function resolveDocumentaryMedia({
         vision: fetched.vision || null,
       };
     };
+    // Subject-only deferral (Dec 30 media-relevance fix): vision
+    // found the right subject in the wrong setting/action (zoo
+    // polar bear for an Arctic shot). That clip is NOT accepted
+    // on the spot and NOT hard-rejected: it is backed up as a
+    // disclosed lower-tier fallback while the ladder tries
+    // bounded alternatives (alternate window, next candidate,
+    // later rungs — at most MAX_DEFERRED_ALTERNATIVES further
+    // vision verdicts, inside the existing per-shot budget).
+    // An on-scene accept anywhere clears it; if alternatives are
+    // exhausted it lands as matchTier 'subject-only' (never
+    // 'exact'), before the still fallback, so yield survives.
+    const MAX_DEFERRED_ALTERNATIVES = 3;
+    let deferredSubjectOnly = null;
+    let deferredAlternativesTried = 0;
+    const deferredBudgetExhausted = () => Boolean(deferredSubjectOnly)
+      && deferredAlternativesTried >= MAX_DEFERRED_ALTERNATIVES;
+    const clearDeferredSubjectOnly = () => {
+      if (deferredSubjectOnly?.backupPath) {
+        try { fs.rmSync(deferredSubjectOnly.backupPath, { force: true }); } catch { /* ignore */ }
+      }
+      deferredSubjectOnly = null;
+    };
+    const deferSubjectOnly = (rung, fetched, vision) => {
+      if (deferredSubjectOnly) {
+        recordAttempt(rung, fetched.source, `scene-mismatch subject-only deferred (earlier fallback kept): ${vision.reason}`.slice(0, 160));
+        return;
+      }
+      const backupPath = `${clipFile}.subject-only-${pass}`;
+      try { fs.copyFileSync(clipFile, backupPath); } catch { return; }
+      deferredSubjectOnly = { rung, fetched, vision, backupPath };
+      recordAttempt(rung, fetched.source, `scene-mismatch subject-only DEFERRED behind bounded alternatives: ${vision.reason}`.slice(0, 160));
+      log.info(`[documentary] Shot ${i + 1}: ${rung} clip is subject-only (setting/action mismatch: ${vision.reason}) — deferring behind up to ${MAX_DEFERRED_ALTERNATIVES} alternative(s), not accepting as exact`);
+    };
+    const acceptDeferredSubjectOnly = () => {
+      if (!deferredSubjectOnly) return null;
+      const { rung, fetched, vision, backupPath } = deferredSubjectOnly;
+      try { fs.copyFileSync(backupPath, clipFile); } catch { clearDeferredSubjectOnly(); return null; }
+      clearDeferredSubjectOnly();
+      ctx.visionCounts.subjectOnly = (ctx.visionCounts.subjectOnly || 0) + 1;
+      recordAttempt(rung, fetched.source, 'landed subject-only (DISCLOSED lower tier — bounded alternatives exhausted, setting/action mismatch)');
+      log.info(`[documentary] Shot ${i + 1}: accepting SUBJECT-ONLY clip from ${rung} after bounded alternatives exhausted (DISCLOSED, not exact): ${vision.reason}`);
+      return videoAsset({
+        ...fetched,
+        subjectOnly: true,
+        matchTier: 'subject-only',
+        vision: {
+          ...vision,
+          decision: 'subject-only',
+          relevanceTier: 'subject-only',
+          disclosed: true,
+          reason: `${vision.reason} — accepted subject-only after bounded alternatives exhausted (DISCLOSED lower tier, not exact)`.slice(0, 320),
+        },
+      });
+    };
     // Source-pool rung: cut the next non-overlapping window from a
     // long source already downloaded for this subject. Zero new
     // requests, zero cost; relevance = subject-token overlap with
@@ -4256,6 +4312,7 @@ async function resolveDocumentaryMedia({
     // shots film-wide. Best-overlap entry wins, not first entry.
     const trySourcePoolWindow = async ({ generic = false } = {}) => {
       if (shot.soundbite || shot.kind !== 'video') return null;
+      if (deferredBudgetExhausted()) return null;
       const poolCap = Math.max(4, Math.ceil((ctx.plannedVideoCount || 0) / 2));
       if ((ctx.poolWindowsLanded || 0) >= poolCap) return null;
       const candidates = [];
@@ -4296,12 +4353,26 @@ async function resolveDocumentaryMedia({
           stockOk: Boolean(shot.stockOk), matchTier: tier, ctx, rung: 'source-pool',
         });
         ctx.visionCounts[poolVision.decision] = (ctx.visionCounts[poolVision.decision] || 0) + 1;
+        if (deferredSubjectOnly) deferredAlternativesTried += 1;
+        if (poolVision.sceneMismatch) {
+          // Right subject, wrong setting/action: defer as
+          // subject-only fallback, keep scanning windows.
+          deferSubjectOnly('source-pool', {
+            source: entry.source, title: entry.title,
+            provider: 'source-pool', matchTier: tier,
+          }, poolVision);
+          entry.nextStartSec += Math.max(clipDur + 8, Math.floor(entry.durationSec / 10));
+          entry.windowsUsed += 1;
+          if (deferredBudgetExhausted()) return null;
+          continue;
+        }
         if (poolVision.decision === 'reject') {
           recordRejectedClipWindow(i, { source: entry.source, windowStartSec: startSec, windowEndSec: startSec + clipDur, query, rung: 'source-pool', reason: poolVision.reason });
           recordAttempt('source-pool', entry.source, `vision-rejected window@${startSec.toFixed(0)}s: ${poolVision.reason}`.slice(0, 160));
           entry.nextStartSec += Math.max(clipDur + 8, Math.floor(entry.durationSec / 10));
           continue;
         }
+        clearDeferredSubjectOnly();
         entry.nextStartSec += Math.max(clipDur + 8, Math.floor(entry.durationSec / 10));
         entry.windowsUsed += 1;
         ctx.poolWindowsLanded = (ctx.poolWindowsLanded || 0) + 1;
@@ -4349,9 +4420,11 @@ async function resolveDocumentaryMedia({
 
     // Per-clip visual verification (Dec 29): a landed clip is
     // LOOKED at (3-frame contact sheet, one vision call) before
-    // acceptance. Reject-only-clear-mismatch; uncertain and
-    // vision-unavailable accept disclosed (fail-open, never
-    // stalls). Rejection-avoidance ladder: alternate window from
+    // acceptance. Clear wrong-entity/absent rejects; ambiguous
+    // uncertain and vision-unavailable accept disclosed
+    // (fail-open, never stalls); subject-present but setting/
+    // action mismatch defers as subject-only behind bounded
+    // alternatives (Dec 30). Rejection-avoidance ladder: alternate window from
     // the same source first (re-trim + re-verify, max 2 windows),
     // then ONE more candidate from the same rung (the fetchers
     // skip used URLs/IDs, so a re-call lands the next candidate),
@@ -4360,32 +4433,13 @@ async function resolveDocumentaryMedia({
       // Stock videos (Pexels/Pixabay) are pre-vetted generic B-roll;
       // skip vision verification to protect latency and avoid false rejects.
       if (rung === 'stock-video') {
+        clearDeferredSubjectOnly();
         return { ...fetched, vision: { decision: 'unverified', reason: 'stock-video — vision skipped', tier: 'generic', framesChecked: 0, cached: false, ms: 0 } };
       }
-      let current = fetched;
-      for (let windowTry = 0; windowTry < 4; windowTry += 1) {
-        if (isRejectedClipWindow(i, current.source, current.windowStartSec || 0,
-          (Number(current.windowStartSec) || 0) + clipDur, query)) {
-          recordAttempt(rung, current.source, `skipped rejected window@${(Number(current.windowStartSec) || 0).toFixed(0)}s (persisted, no re-vision)`);
-          log.info(`[documentary] Shot ${i + 1}: ${rung} candidate window already vision-rejected for this query — skipping without re-vision (${current.title || current.source})`);
-          return null;
-        }
-        const vision = await clipVision.verifyLandedClipVision({
-          clipFile, clipQuery: clipOpts.clipQuery, query,
-          title: current.title || '', source: current.source || '',
-          windowStartSec: current.windowStartSec || 0,
-          stockOk: Boolean(shot.stockOk), matchTier: current.matchTier || '',
-          soundbite: Boolean(shot.soundbite), ctx, rung,
-        });
-        ctx.visionCounts[vision.decision] = (ctx.visionCounts[vision.decision] || 0) + 1;
-        if (vision.decision !== 'reject') return { ...current, vision };
-        recordRejectedClipWindow(i, {
-          source: current.source, windowStartSec: current.windowStartSec || 0,
-          windowEndSec: (Number(current.windowStartSec) || 0) + clipDur,
-          query, rung, reason: vision.reason,
-        });
-        recordAttempt(rung, current.source, `vision-rejected: ${vision.reason}`.slice(0, 160));
-        log.info(`[documentary] Shot ${i + 1}: ${rung} clip vision-REJECTED (${current.title || current.source}) — ${vision.reason}`);
+      // One alternate window from the same source; returns the
+      // re-trimmed candidate or null. Shared by reject (up to 3
+      // alternates, as before) and scene-mismatch (1 alternate).
+      const tryAltWindow = async (current, windowTry, maxWindowTry) => {
         let altStart = windowTry === 1 && Number(current.sourceDurationSec) > clipDur * 6
           ? Math.floor(Number(current.sourceDurationSec) * 0.5)
           : (Number(current.windowStartSec) || 0) + clipDur + 8;
@@ -4394,7 +4448,7 @@ async function resolveDocumentaryMedia({
           && Number(current.sourceDurationSec) >= altStart + clipDur + clipDur + 8) {
           altStart += clipDur + 8;
         }
-        const canAlt = windowTry < 3 && current.rawPath
+        const canAlt = windowTry < maxWindowTry && current.rawPath
           && Number(current.sourceDurationSec) >= altStart + clipDur
           && !isRejectedClipWindow(i, current.source, altStart, altStart + clipDur, query);
         if (!canAlt) return null;
@@ -4403,16 +4457,63 @@ async function resolveDocumentaryMedia({
           { signal: ctx.signal, label: ` ${rung} vision-alt-window`, startSec: altStart, keepAudio: Boolean(shot.soundbite) });
         if (!ok || !(await clipFrameGateAccepts(clipFile, ctx, ` ${rung} vision-alt-window`))) return null;
         log.info(`[documentary] Shot ${i + 1}: ${rung} vision alternate window @${altStart.toFixed(0)}s — re-verifying`);
-        current = { ...current, windowStartSec: altStart };
+        return { ...current, windowStartSec: altStart };
+      };
+      let current = fetched;
+      for (let windowTry = 0; windowTry < 4; windowTry += 1) {
+        if (isRejectedClipWindow(i, current.source, current.windowStartSec || 0,
+          (Number(current.windowStartSec) || 0) + clipDur, query)) {
+          recordAttempt(rung, current.source, `skipped rejected window@${(Number(current.windowStartSec) || 0).toFixed(0)}s (persisted, no re-vision)`);
+          log.info(`[documentary] Shot ${i + 1}: ${rung} candidate window already vision-rejected for this query — skipping without re-vision (${current.title || current.source})`);
+          return null;
+        }
+        const hadDeferred = Boolean(deferredSubjectOnly);
+        const vision = await clipVision.verifyLandedClipVision({
+          clipFile, clipQuery: clipOpts.clipQuery, query,
+          title: current.title || '', source: current.source || '',
+          windowStartSec: current.windowStartSec || 0,
+          stockOk: Boolean(shot.stockOk), matchTier: current.matchTier || '',
+          soundbite: Boolean(shot.soundbite), ctx, rung,
+        });
+        ctx.visionCounts[vision.decision] = (ctx.visionCounts[vision.decision] || 0) + 1;
+        if (hadDeferred) deferredAlternativesTried += 1;
+        if (vision.decision !== 'reject' && !vision.sceneMismatch) {
+          clearDeferredSubjectOnly();
+          return { ...current, vision };
+        }
+        if (vision.sceneMismatch) {
+          // Back up this window as the subject-only fallback,
+          // then give the same source ONE alternate window that
+          // may be on-scene before moving to the next candidate.
+          deferSubjectOnly(rung, current, vision);
+          if (windowTry === 0 && !deferredBudgetExhausted()) {
+            const alt = await tryAltWindow(current, windowTry, 1);
+            if (alt) { current = alt; continue; }
+          }
+          return { deferredSubjectOnly: true };
+        }
+        recordRejectedClipWindow(i, {
+          source: current.source, windowStartSec: current.windowStartSec || 0,
+          windowEndSec: (Number(current.windowStartSec) || 0) + clipDur,
+          query, rung, reason: vision.reason,
+        });
+        recordAttempt(rung, current.source, `vision-rejected: ${vision.reason}`.slice(0, 160));
+        log.info(`[documentary] Shot ${i + 1}: ${rung} clip vision-REJECTED (${current.title || current.source}) — ${vision.reason}`);
+        const alt = await tryAltWindow(current, windowTry, 3);
+        if (!alt) return null;
+        current = alt;
       }
       return null;
     };
     const attemptRung = async (rung, fn) => {
       for (let candidateTry = 0; candidateTry < 2; candidateTry += 1) {
+        if (deferredBudgetExhausted()) return null;
         const fetched = await runClipRung(rung, fn);
         if (!fetched) return null;
         const verified = await verifyFetched(rung, fetched);
-        if (verified) return verified;
+        if (verified && !verified.deferredSubjectOnly) return verified;
+        // Deferred subject-only: try the next candidate in this
+        // rung (bounded by the alternatives cap + shot budget).
       }
       return null;
     };
@@ -4569,7 +4670,15 @@ async function resolveDocumentaryMedia({
       // The still fallback below is a DISCLOSED last resort for a
       // video-planned shot — logged loudly here, and its cause is
       // recorded in the manifest by acceptAsset. Never silent.
-      log.info(`[documentary] Shot ${i + 1}/${shots.length}: video planned but the clip ladder is exhausted after re-source (${attempts.map((a) => `${a.rung}:${a.outcome}`).join(', ')}) — falling back to a still (DISCLOSED)`);
+      log.info(`[documentary] Shot ${i + 1}/${shots.length}: video planned but the clip ladder is exhausted after re-source (${attempts.map((a) => `${a.rung}:${a.outcome}`).join(', ')}) — ${deferredSubjectOnly ? 'accepting deferred subject-only clip (DISCLOSED lower tier)' : 'falling back to a still (DISCLOSED)'}`);
+    }
+    // Bounded alternatives exhausted with only a subject-only
+    // (scene-mismatch) clip in hand: land it disclosed as the
+    // lower tier instead of dropping to a still — yield kept,
+    // relevance honestly labelled in manifest/log.
+    {
+      const subjectOnly = acceptDeferredSubjectOnly();
+      if (subjectOnly) return subjectOnly;
     }
     // Rung 3 — image-search still (curl + file check). clipOnly
     // (deferred clip-retry pass) returns null instead: the shot
@@ -4685,7 +4794,10 @@ async function resolveDocumentaryMedia({
   {
     const stillForClip = [];
     for (let i = 0; i < shots.length; i += 1) {
-      if (shots[i].kind === 'video' && !shots[i].soundbite && mediaResults[i]?.assetType === 'image') stillForClip.push(i);
+      // Stills AND disclosed subject-only clips get the retry:
+      // a richer pool may now land an on-scene clip (Dec 30).
+      if (shots[i].kind === 'video' && !shots[i].soundbite
+        && (mediaResults[i]?.assetType === 'image' || mediaResults[i]?.matchTier === 'subject-only')) stillForClip.push(i);
     }
     if (stillForClip.length && !signal?.aborted
       && shouldSkipClipRetry({ renderStarted: renderStartedAtMediaStart, mediaCheckpointComplete: mediaCheckpointCompleteAtStart })) {
@@ -4741,16 +4853,30 @@ async function resolveDocumentaryMedia({
           log.info(`[documentary] Clip-retry pass budget exhausted (${Math.round(budgets.clipRetryTotalBudgetMs / 1000)}s) — remaining stills stay disclosed, proceeding to render`);
           break;
         }
+        const priorAsset = mediaResults[idx];
+        const priorSubjectOnly = priorAsset?.matchTier === 'subject-only';
+        // Retry overwrites footage/shot-N.mp4; back up a landed
+        // subject-only clip so a miss (or another subject-only)
+        // restores the exact asset the manifest already names.
+        const priorClipPath = priorSubjectOnly
+          ? path.join(projectDir, 'public', priorAsset.assetPath) : '';
+        const priorBackup = priorClipPath ? `${priorClipPath}.subject-only-retry` : '';
+        if (priorBackup) { try { fs.copyFileSync(priorClipPath, priorBackup); } catch { /* ignore */ } }
         const asset = await resolveShotMedia(idx, 3, { clipOnly: true });
-        if (asset && asset.assetType === 'video') {
+        const isUpgrade = asset && asset.assetType === 'video'
+          && !(priorSubjectOnly && asset.matchTier === 'subject-only');
+        if (!isUpgrade && priorBackup) {
+          try { fs.copyFileSync(priorBackup, priorClipPath); } catch { /* ignore */ }
+        }
+        if (priorBackup) { try { fs.rmSync(priorBackup, { force: true }); } catch { /* ignore */ } }
+        if (isUpgrade) {
           const full = { ...asset, reused: false, reusedFromShot: null, originShot: idx + 1 };
           mediaResults[idx] = full;
           mediaCheckpoints[String(idx)] = { query: shots[idx].query, beat: shots[idx].beat, ...full, clipAttempts: clipAttemptsByShot.get(idx) || [], rejectedClipWindows: rejectedWindowsByShot.get(idx) || [] };
           usedAssetPaths.add(full.assetPath);
           verifiedFallbacks.push(full);
           mediaSources.push(full.source);
-          imageShotCount -= 1;
-          videoShotCount += 1;
+          if (priorAsset?.assetType === 'image') { imageShotCount -= 1; videoShotCount += 1; }
           if (!clipIndices.includes(idx)) clipIndices.push(idx);
           reportUpsert({
             shot: idx + 1, assetType: 'video', assetPath: full.assetPath, source: full.source,
