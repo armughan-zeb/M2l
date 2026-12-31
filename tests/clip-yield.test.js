@@ -176,7 +176,8 @@ test('normalizeCommonsQuery: only short general queries reach Commons', () => {
   assert.equal(documentary.normalizeCommonsQuery('honey badger grassland wide'), 'honey badger');
   assert.equal(documentary.normalizeCommonsQuery('rotary snowplow mountain railway'), 'rotary snowplow');
   assert.equal(documentary.normalizeCommonsQuery('savanna'), 'savanna');
-  assert.equal(documentary.normalizeCommonsQuery('intitle:honey intitle:badger extra'), 'intitle:honey intitle:badger');
+  // Dec 31 Phase 1: intitle rung deleted — prefix stripped, never sent.
+  assert.equal(documentary.normalizeCommonsQuery('intitle:honey intitle:badger extra'), 'honey badger');
   assert.equal(documentary.normalizeCommonsQuery('snowplow OR snowplough'), 'snowplow snowplough');
 });
 
