@@ -368,8 +368,12 @@ test('stop-on-429: one 429 stops Commons for the build (PDF §6) — no re-open 
     // (TC039: 415 Commons 403s in 88 min). The film still
     // completes: shot 3 lands its YouTube clip, shots 1-2 fall back
     // to disclosed stills.
-    assert.equal(calls.commons, 1, 'Commons tried once, then stopped for the build');
-    assert.equal(commonsCalls, 1);
+    // Phase 4 parallel lanes: attempts already in flight when
+    // the 429 lands are bounded by the lane cap (3); no lane
+    // re-opens Commons afterwards (retry/pass 2 add zero calls,
+    // proven by the total staying at the in-flight count).
+    assert.ok(calls.commons >= 1 && calls.commons <= 3, `Commons in-flight bounded, got ${calls.commons}`);
+    assert.equal(commonsCalls, calls.commons);
     assert.equal(calls.youtube, 9, 'YouTube rung+re-source shots 1-2, shot 3 lands, deferred clip-retry pass re-tries shots 1-2 (Commons stays stopped)');
     assert.equal(calls.still, 2, 'stills only for the two shots whose clip ladder missed');
     assert.equal(result.videoShotCount, 1, 'shot 3 lands a clip');
@@ -406,8 +410,8 @@ test('stop-on-429: the source stays stopped for the rest of the job', async () =
         youtube: async (planUrls, clipFile) => (clipFile.includes('shot-2') ? { source: 'https://www.youtube.com/watch?v=dQw4w9WgXcQ', videoId: 'dQw4w9WgXcQ' } : null),
       },
     });
-    assert.equal(commonsCalls, 1, 'Commons tried once, then stopped for the build');
-    assert.equal(calls.commons, 1);
+    assert.ok(commonsCalls >= 1 && commonsCalls <= 2, `Commons in-flight bounded, got ${commonsCalls}`);
+    assert.equal(calls.commons, commonsCalls);
   } finally {
     fs.rmSync(dir, { recursive: true, force: true });
   }

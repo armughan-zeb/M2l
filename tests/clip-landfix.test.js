@@ -50,9 +50,12 @@ test('deferred clip-retry pass upgrades video-still when clip lands on retry', a
     onProgress: () => {},
     overrides: {
       env: { MUSE_DOCUMENTARY_CLIP_VISION: '0' },
-      commonsClipFn: async (query, clipFile) => {
+      commonsClipFn: async (query, clipFile, rawStem) => {
         commonsCalls += 1;
-        if (commonsCalls <= 2) return null; // pass 1 misses both shots
+        // Pass 1 misses both shots (parallel lanes interleave
+        // rung calls, so key on the pass, not a call count);
+        // the deferred clip-retry pass (pass 3) lands.
+        if (String(rawStem).includes('pass1')) return null;
         fs.mkdirSync(path.dirname(clipFile), { recursive: true });
         fs.writeFileSync(clipFile, Buffer.alloc(4096, 1));
         return { path: clipFile, source: `https://commons.wikimedia.org/wiki/File:Cheetah_${commonsCalls}.webm`, title: 'Cheetah sprinting', provider: 'commons', matchTier: 'exact', rawPath: null, sourceDurationSec: 60, windowStartSec: 0 };

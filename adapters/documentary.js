@@ -35,6 +35,8 @@ const { resolveGenreStyle } = require('../lib/genreStyle');
 const clipVision = require('../lib/clipVision');
 const mediaSpeed = require('../lib/mediaSpeed');
 const mediaQueryEngine = require('../lib/mediaQueryEngine');
+const mediaParallel = require('../lib/mediaParallel');
+const { createSemaphore } = require('../lib/parallel');
 const {
   SCENE_LAYOUTS,
   SAFE_ZONES,
@@ -1642,7 +1644,11 @@ const BROWSER_UA = 'Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, l
 
 
 
-async function trimDownloadedClip(rawPath, destPath, clipDur, outW, outH, { signal, label = '', startSec = 0, keepAudio = false } = {}) {
+const ffmpegSemaphore = createSemaphore(mediaParallel.semaphoreCap('ffmpeg'));
+async function trimDownloadedClip(rawPath, destPath, clipDur, outW, outH, opts = {}) {
+  return ffmpegSemaphore.run(() => trimDownloadedClipInner(rawPath, destPath, clipDur, outW, outH, opts));
+}
+async function trimDownloadedClipInner(rawPath, destPath, clipDur, outW, outH, { signal, label = '', startSec = 0, keepAudio = false } = {}) {
   const ffmpegBin = await ffmpeg.resolveBinary('ffmpeg');
   if (!ffmpegBin) return false;
   const budgets = mediaBudgets();
@@ -1948,14 +1954,24 @@ async function paceYoutubeExtraction(ctx) {
   const pacingMs = ctx.ytPacingMs !== undefined ? ctx.ytPacingMs : 0; // resolver sets it from budgets; bare test ctxs stay unpaced
   const nowFn = ctx.nowFn || Date.now;
   if (!pacingMs || pacingMs <= 0) { ctx.ytLastExtractionStartAt = nowFn(); return 0; }
-  const last = ctx.ytLastExtractionStartAt || 0;
-  const jitter = Math.floor((ctx.randomFn ? ctx.randomFn() : Math.random()) * pacingMs * 0.5);
-  const waitMs = last ? Math.max(0, last + pacingMs + jitter - nowFn()) : 0;
+  // Phase 4: slot reservation is serialized on a promise chain —
+  // each caller synchronously claims the next start slot
+  // (last + pacing + jitter) before sleeping outside the chain,
+  // so 3 lanes still start extractions >= pacingMs apart.
+  const reserve = () => {
+    const last = ctx.ytLastExtractionStartAt || 0;
+    const jitter = Math.floor((ctx.randomFn ? ctx.randomFn() : Math.random()) * pacingMs * 0.5);
+    const slotAt = last ? Math.max(nowFn(), last + pacingMs + jitter) : nowFn();
+    ctx.ytLastExtractionStartAt = slotAt;
+    return Math.max(0, slotAt - nowFn());
+  };
+  const chain = (ctx.ytPacingChain || Promise.resolve()).then(reserve, reserve);
+  ctx.ytPacingChain = chain.catch(() => {});
+  const waitMs = await chain;
   if (waitMs > 0) {
     const sleepFn = ctx.sleepFn || ((ms) => new Promise((resolve) => setTimeout(resolve, ms)));
     await sleepFn(waitMs);
   }
-  ctx.ytLastExtractionStartAt = nowFn();
   return waitMs;
 }
 
@@ -2218,10 +2234,10 @@ async function clipFrameGateAccepts(destPath, ctx, label) {
   if (!envFlag('MUSE_DOCUMENTARY_FRAME_GATE', true, ctx?.env || process.env)) return true;
   try {
     const gateFn = ctx?.overrides?.frameGateFn || probeClipFrameSignals;
-    const verdict = await gateFn(destPath, {
+    const verdict = await ffmpegSemaphore.run(() => gateFn(destPath, {
       signal: ctx?.signal,
       timeoutMs: ctx?.budgets?.frameGateTimeoutMs || 20000,
-    });
+    }));
     if (verdict && verdict.ok === false) {
       log.info(`[documentary] Clip REJECTED by frame gate${label}: ${verdict.reason} — trying the next candidate (source retained for other shots)`);
       return false;
@@ -3128,6 +3144,11 @@ async function findSpeechPhraseStart(rawPath, clipDur, baseStartSec, signal) {
 // runs the exact rung before YouTube and the generic rung after,
 // so a generic clip never pre-empts an exact YouTube clip.
 async function fetchCommonsClipPdf(query, destPath, rawStem, clipDur, ctx, opts = {}) {
+  // Phase 4 shared source-stop: a 429 seen by any lane stops
+  // Commons for every lane that has not yet entered the rung
+  // (in-flight attempts at the stop moment are bounded by the
+  // lane/semaphore caps and never re-open the source).
+  if (isPdfSourcePaused(ctx.stoppedUntil, 'wikimedia')) return null;
   const { signal, job, topicTag, usedMediaUrls } = ctx;
   const jobForGate = { title: job?.title || '', topicTag: topicTag || '', niche: job?.niche };
   const clipQuery = String(opts.clipQuery || '').trim() || deriveClipQuery({ query });
@@ -3148,19 +3169,38 @@ async function fetchCommonsClipPdf(query, destPath, rawStem, clipDur, ctx, opts 
       telemetry.commonsCacheHits += 1;
       return { videos: cache.get(cacheKey), timedOut: false };
     }
+    // Phase 4: parallel lanes asking the same query share ONE
+    // in-flight search (28% of logged searches were repeats);
+    // the shared busy pause below is likewise build-wide state.
+    const inFlight = ctx.commonsSearchInFlight || (ctx.commonsSearchInFlight = new Map());
+    if (inFlight.has(cacheKey)) {
+      telemetry.commonsCacheHits += 1;
+      return inFlight.get(cacheKey);
+    }
+    const promise = searchRawOnce(q, cacheKey, cache);
+    inFlight.set(cacheKey, promise);
+    try { return await promise; } finally { inFlight.delete(cacheKey); }
+  };
+  const searchRawOnce = async (q, cacheKey, cache) => {
     if ((ctx.commonsSearchPausedUntil && Date.now() < ctx.commonsSearchPausedUntil)
       || (ctx.commonsBusyUntil && Date.now() < ctx.commonsBusyUntil)) {
       return { videos: [], timedOut: true, paused: true };
     }
     try {
       telemetry.commonsSearches += 1;
-      const videos = await (ctx.overrides?.searchCommonsFn || searchCommonsVideos)(q, { signal, timeoutMs: ctx.budgets.commonsSearchTimeoutMs, ctx });
+      const doSearch = () => (ctx.overrides?.searchCommonsFn || searchCommonsVideos)(q, { signal, timeoutMs: ctx.budgets.commonsSearchTimeoutMs, ctx });
+      const videos = ctx.semaphores?.commons
+        ? await ctx.semaphores.commons.run(doSearch)
+        : await doSearch();
       if (!videos.length) telemetry.commonsZero += 1;
       ctx.commonsSearchTimeoutStreak = 0;
       cache.set(cacheKey, videos);
       return { videos, timedOut: false };
     } catch (error) {
-      if (error?.pdfSourceStopped) throw error;
+      if (error?.pdfSourceStopped) {
+        ctx.stoppedUntil?.set('wikimedia', Infinity);
+        throw error;
+      }
       if (error?.commonsSearchBusy) {
         telemetry.commonsBusy += 1;
         ctx.commonsBusyUntil = Date.now() + 20000;
@@ -3180,7 +3220,7 @@ async function fetchCommonsClipPdf(query, destPath, rawStem, clipDur, ctx, opts 
     }
   };
   const tierOf = (v) => commonsGateTier(v, { clipQuery, query });
-  const usable = (v) => !usedMediaUrls.has(v.url) && !ctx.deadMediaUrls?.has(v.url)
+  const usable = (v) => !usedMediaUrls.has(v.url) && !ctx.deadMediaUrls?.has(v.url) && !ctx.claimedMediaUrls?.has(v.url)
     && !(v.duration > 0 && v.duration < clipDur + (opts.soundbite ? Number(opts.sourceStartSec) || 0 : 0))
     && isRelatedClipCandidate(v, jobForGate)
     && (!opts.soundbite || speakerNamedInTitle(v.title, opts.speaker));
@@ -3266,7 +3306,13 @@ async function fetchCommonsClipPdf(query, destPath, rawStem, clipDur, ctx, opts 
     if (candidateBudget?.perCall && callDownloads >= candidateBudget.perCall) break;
     const video = related[k];
     if (usedMediaUrls.has(video.url) || ctx.deadMediaUrls?.has(video.url)) continue;
-    if (video.duration > 0 && video.duration < clipDur) continue;
+    // Phase 4 claim-before-download: synchronous check-and-add so
+    // no parallel lane downloads the same candidate. Released only
+    // on frame-gate reject (source stays available); every other
+    // exit marks the URL dead or used, which carries the verdict.
+    const claimedUrls = ctx.claimedMediaUrls || (ctx.claimedMediaUrls = new Set());
+    if (!mediaParallel.claimCandidate(claimedUrls, video.url)) continue;
+    if (video.duration > 0 && video.duration < clipDur) { claimedUrls.delete(video.url); continue; }
     // Download from the Commons FILE PAGE, not the transcoded
     // derivative URL (Dec 11: generic extractor reports unknown
     // height, best[height<=720] matches nothing; wikimedia
@@ -3335,7 +3381,7 @@ async function fetchCommonsClipPdf(query, destPath, rawStem, clipDur, ctx, opts 
       }
       if (opts.soundbite) break;
     }
-    if (!accepted) continue;
+    if (!accepted) { claimedUrls.delete(video.url); continue; }
     if (opts.soundbite) {
       const meanDb = await probeAudioMeanDb(destPath, signal);
       if (meanDb === null || meanDb < SOUNDBITE_MIN_MEAN_DB) {
@@ -3379,6 +3425,7 @@ async function fetchCommonsClipPdf(query, destPath, rawStem, clipDur, ctx, opts 
 // in the 5-min test every shot's list was 3 rotations of the same
 // 14 IDs, so the global fallback never ran for any shot.
 async function fetchYoutubeDirectClipPdf(urls, destPath, rawStem, clipDur, ctx, opts = {}) {
+  if (isPdfSourcePaused(ctx.stoppedUntil, 'youtube')) return null;
   // Dedupe by URL, keeping the entry objects (their titles are
   // relatedness-gated below). Caller orders per-shot URLs first,
   // then the global fallback list. Already-used IDs are dropped
@@ -3397,7 +3444,8 @@ async function fetchYoutubeDirectClipPdf(urls, destPath, rawStem, clipDur, ctx, 
     const url = String(typeof entry === 'string' ? entry : entry?.url || '').trim();
     if (!url || ctx.deadMediaUrls?.has(url)) return false;
     const id = normalizeYoutubeVideoId(url);
-    return !(id && (ctx.usedVideoIds.has(id) || ctx.deadVideoIds?.has(id)));
+    return !(id && (ctx.usedVideoIds.has(id) || ctx.deadVideoIds?.has(id) || ctx.claimedVideoIds?.has(id)))
+      && !ctx.claimedMediaUrls?.has(url);
   });
   const ranked = rankYoutubeCandidates(fresh, { limit: 12 });
   // Per-shot pre-rank (Phase 1): candidates whose title hits this
@@ -3453,6 +3501,14 @@ async function fetchYoutubeDirectClipPdf(urls, destPath, rawStem, clipDur, ctx, 
     };
     if (opts.candidateBudget && opts.candidateBudget.used >= opts.candidateBudget.cap) break;
     if (opts.candidateBudget?.perCall && attempts >= opts.candidateBudget.perCall) break;
+    // Phase 4 claim-before-download (see Commons): a candidate
+    // another lane is already downloading is skipped without
+    // burning an attempt or a pacing slot.
+    const claimedUrls = ctx.claimedMediaUrls || (ctx.claimedMediaUrls = new Set());
+    const claimedIds = ctx.claimedVideoIds || (ctx.claimedVideoIds = new Set());
+    if ((id && claimedIds.has(id)) || claimedUrls.has(url)) continue;
+    claimedUrls.add(url);
+    if (id) claimedIds.add(id);
     let rawPath = null;
     let clipMeta = null;
     attempts += 1;
@@ -3465,7 +3521,10 @@ async function fetchYoutubeDirectClipPdf(urls, destPath, rawStem, clipDur, ctx, 
         onInfo: (meta) => { clipMeta = meta; },
       });
     } catch (error) {
-      if (error?.pdfSourceStopped) throw error;
+      if (error?.pdfSourceStopped) {
+        ctx.stoppedUntil?.set('youtube', Infinity);
+        throw error;
+      }
       markDead();
       if (error?.pdfCandidateError) {
         if (error.pdfErrorClass === 'permanent') {
@@ -3751,6 +3810,8 @@ async function fetchStockVideoPdf(query, destPath, rawStem, clipDur, ctx, opts =
     if (opts.candidateBudget && opts.candidateBudget.used >= opts.candidateBudget.cap) break;
     const cand = candidates[k];
     if (!cand?.url || ctx.deadMediaUrls?.has(cand.url) || ctx.usedMediaUrls?.has(cand.url)) continue;
+    const claimedUrls = ctx.claimedMediaUrls || (ctx.claimedMediaUrls = new Set());
+    if (!mediaParallel.claimCandidate(claimedUrls, cand.url)) continue;
     if (cand.duration > 0 && cand.duration < clipDur) continue;
     const rawPath = `${rawStem}-stock${k}.mp4`;
     if (opts.candidateBudget) opts.candidateBudget.used += 1;
@@ -3782,7 +3843,7 @@ async function fetchStockVideoPdf(query, destPath, rawStem, clipDur, ctx, opts =
       ctx.deadMediaUrls?.add(cand.url);
       continue;
     }
-    if (!(await clipFrameGateAccepts(destPath, ctx, ` stock ${cand.provider || ''}`))) continue;
+    if (!(await clipFrameGateAccepts(destPath, ctx, ` stock ${cand.provider || ''}`))) { claimedUrls.delete(cand.url); continue; }
     ctx.usedMediaUrls?.add(cand.url);
     log.info(`[documentary] Stock video ready for "${query}" (${cand.provider}, ${cand.licence})`);
     return {
@@ -4134,6 +4195,7 @@ async function resolveDocumentaryMedia({
   // Beat-first plan (PDF §1): one search need per beat/shot, written
   // BEFORE any search — the shopping list the whole stage works from.
   log.info(`[documentary] PDF media plan: ${shots.length} shot(s), Commons first, YouTube second (per-shot sourceUrl, then plan), image-search stills third; one 429 stops a source, a candidate failure skips that candidate and ${PDF_CANDIDATE_FAILURE_LIMIT} consecutive failures stop the source`);
+  log.info(`[documentary] Media lanes: ${mediaParallel.mediaLanes(overrides.env || process.env)} shot lane(s), semaphores ffmpeg ${ffmpegSemaphore.cap} / Commons ${mediaParallel.semaphoreCap('commons', overrides.env || process.env)} / vision ${mediaParallel.semaphoreCap('vision', overrides.env || process.env)} / still ${mediaParallel.semaphoreCap('still', overrides.env || process.env)}, YouTube pacing ${budgets.ytPacingMs}ms global, speculative still ${mediaParallel.speculativeStillDelayMs('mid', overrides.env || process.env) === null ? 'off' : 'on (intro T+60s, mid T+30s, end T+0)'}`);
   for (let i = 0; i < shots.length; i += 1) {
     log.info(`[documentary] PDF need ${i + 1}/${shots.length} (${shots[i].beat}): "${shots[i].query}"`);
   }
@@ -4221,8 +4283,24 @@ async function resolveDocumentaryMedia({
     mediaTelemetry: {
       commonsSearches: 0, commonsZero: 0, commonsCacheHits: 0,
       commonsBusy: 0, commonsSkippedKnownEmpty: 0,
+      speculativeStillsStarted: 0, speculativeStillsUsed: 0,
+      speculativeStillsDiscarded: 0,
     },
     commonsNegativeEntities: new Set(),
+    // Phase 4 parallel lanes: 3 shot lanes max (VM-safe), shared
+    // resource semaphores, candidate claims, YT budget reservation.
+    // Kill-switch MUSE_DOCUMENTARY_MEDIA_LANES=1 = sequential.
+    mediaLanes: mediaParallel.mediaLanes(overrides.env || process.env),
+    semaphores: {
+      commons: createSemaphore(mediaParallel.semaphoreCap('commons', overrides.env || process.env)),
+      vision: createSemaphore(mediaParallel.semaphoreCap('vision', overrides.env || process.env)),
+      still: createSemaphore(mediaParallel.semaphoreCap('still', overrides.env || process.env)),
+    },
+    claimedMediaUrls: new Set(),
+    claimedVideoIds: new Set(),
+    commonsSearchInFlight: new Map(),
+    ytClipsReserved: 0,
+    poolWindowsReserved: 0,
     genreId: genreId || overrides.genreId || '',
     commonsSearchTimeoutStreak: 0,
     commonsSearchPausedUntil: 0,
@@ -4303,7 +4381,7 @@ async function resolveDocumentaryMedia({
     writeMediaCheckpoint();
   };
 
-  const resolveShotMedia = async (i, pass, { clipOnly = false } = {}) => {
+  const resolveShotMediaLadder = async (i, pass, { clipOnly = false, specStill = null } = {}) => {
     const shot = shots[i];
     const clipDur = Math.max(2, Math.min(30, Math.ceil(shot.dur / FPS)));
     const clipFile = path.join(projectDir, 'public', 'footage', `shot-${i + 1}.mp4`);
@@ -4467,10 +4545,10 @@ async function resolveDocumentaryMedia({
       if (shot.soundbite || shot.kind !== 'video') return null;
       if (deferredBudgetExhausted()) return null;
       const poolCap = Math.max(4, Math.ceil((ctx.plannedVideoCount || 0) / 2));
-      if ((ctx.poolWindowsLanded || 0) >= poolCap) return null;
+      if ((ctx.poolWindowsReserved || ctx.poolWindowsLanded || 0) >= poolCap) return null;
       const candidates = [];
       for (const entry of ctx.clipSourcePool) {
-        if (entry.windowsUsed >= 5) continue;
+        if ((entry.windowsReserved ?? entry.windowsUsed) >= 5) continue;
         // Phase 3 pool seeding rule: a support-tier source may
         // only serve support/generic beats of the same sceneClass
         // — never an anchor/evidence exact window.
@@ -4489,7 +4567,7 @@ async function resolveDocumentaryMedia({
         || (a.entry.windowsUsed - b.entry.windowsUsed));
       for (const { entry, tier } of candidates.slice(0, 3)) {
        if (shotDeadlineAt && Date.now() >= shotDeadlineAt) break;
-       for (let windowTry = 0; windowTry < 3 && entry.windowsUsed < 5; windowTry += 1) {
+       for (let windowTry = 0; windowTry < 3 && (entry.windowsReserved ?? entry.windowsUsed) < 5; windowTry += 1) {
         if (shotDeadlineAt && Date.now() >= shotDeadlineAt) break;
         const startSec = entry.nextStartSec;
         if (startSec + clipDur > entry.durationSec - 1) break;
@@ -4498,24 +4576,36 @@ async function resolveDocumentaryMedia({
           entry.nextStartSec += Math.max(clipDur + 8, Math.floor(entry.durationSec / 10));
           continue;
         }
-        const ok = await trimDownloadedClip(entry.rawPath, clipFile, clipDur,
+        // Phase 4 window reservation: read+advance+count in one
+        // synchronous block (no await between), so parallel lanes
+        // reserve DISTINCT non-overlapping windows. Released on
+        // trim/frame-gate/vision-reject; kept on accept/defer.
+        if ((ctx.poolWindowsReserved || 0) >= poolCap) return null;
+        entry.nextStartSec += Math.max(clipDur + 8, Math.floor(entry.durationSec / 10));
+        entry.windowsReserved = (entry.windowsReserved ?? entry.windowsUsed) + 1;
+        ctx.poolWindowsReserved = (ctx.poolWindowsReserved || 0) + 1;
+        const releaseWindow = () => {
+          entry.windowsReserved -= 1;
+          ctx.poolWindowsReserved -= 1;
+        };
+        const ok = await (ctx.overrides?.trimFn || trimDownloadedClip)(entry.rawPath, clipFile, clipDur,
           ctx.renderWidth, ctx.renderHeight,
           { signal: ctx.signal, label: ` source-pool "${entry.title}"`, startSec, keepAudio: false });
-        if (!ok) break;
+        if (!ok) { releaseWindow(); break; }
         if (!(await clipFrameGateAccepts(clipFile, ctx, ` source-pool "${entry.title}"`))) {
-          entry.nextStartSec += Math.max(clipDur + 8, Math.floor(entry.durationSec / 10));
+          releaseWindow();
           continue;
         }
         // Visual verification (Dec 29): pool windows were the
         // worst wrong-entity source (honey-badger windows for
         // lion shots). Reject = advance window, next candidate.
-        const poolVision = await clipVision.verifyLandedClipVision({
+        const poolVision = await ctx.semaphores.vision.run(() => (ctx.overrides?.visionFn || clipVision.verifyLandedClipVision)({
           clipFile, clipQuery: clipOpts.clipQuery, query, title: entry.title,
           source: entry.source, windowStartSec: startSec,
           stockOk: Boolean(shot.stockOk), matchTier: tier,
           role: clipOpts.role, sceneClass: clipOpts.sceneClass, entity: clipOpts.entity,
           ctx, rung: 'source-pool',
-        });
+        }));
         ctx.visionCounts[poolVision.decision] = (ctx.visionCounts[poolVision.decision] || 0) + 1;
         if (poolVision.relevanceTier === 'support') ctx.visionCounts.support = (ctx.visionCounts.support || 0) + 1;
         if (deferredSubjectOnly) deferredAlternativesTried += 1;
@@ -4526,7 +4616,6 @@ async function resolveDocumentaryMedia({
             source: entry.source, title: entry.title,
             provider: 'source-pool', matchTier: tier,
           }, poolVision);
-          entry.nextStartSec += Math.max(clipDur + 8, Math.floor(entry.durationSec / 10));
           entry.windowsUsed += 1;
           if (deferredBudgetExhausted()) return null;
           continue;
@@ -4534,11 +4623,10 @@ async function resolveDocumentaryMedia({
         if (poolVision.decision === 'reject') {
           recordRejectedClipWindow(i, { source: entry.source, windowStartSec: startSec, windowEndSec: startSec + clipDur, query, rung: 'source-pool', reason: poolVision.reason });
           recordAttempt('source-pool', entry.source, `vision-rejected window@${startSec.toFixed(0)}s: ${poolVision.reason}`.slice(0, 160));
-          entry.nextStartSec += Math.max(clipDur + 8, Math.floor(entry.durationSec / 10));
+          releaseWindow();
           continue;
         }
         clearDeferredSubjectOnly();
-        entry.nextStartSec += Math.max(clipDur + 8, Math.floor(entry.durationSec / 10));
         entry.windowsUsed += 1;
         ctx.poolWindowsLanded = (ctx.poolWindowsLanded || 0) + 1;
         // NOTE: Do NOT increment ctx.ytClipsAccepted here — pool reuse spends
@@ -4666,14 +4754,14 @@ async function resolveDocumentaryMedia({
           return null;
         }
         const hadDeferred = Boolean(deferredSubjectOnly);
-        const vision = await clipVision.verifyLandedClipVision({
+        const vision = await ctx.semaphores.vision.run(() => (ctx.overrides?.visionFn || clipVision.verifyLandedClipVision)({
           clipFile, clipQuery: clipOpts.clipQuery, query,
           title: current.title || '', source: current.source || '',
           windowStartSec: current.windowStartSec || 0,
           stockOk: Boolean(shot.stockOk), matchTier: current.matchTier || '',
           role: clipOpts.role, sceneClass: clipOpts.sceneClass, entity: clipOpts.entity,
           soundbite: Boolean(shot.soundbite), ctx, rung,
-        });
+        }));
         ctx.visionCounts[vision.decision] = (ctx.visionCounts[vision.decision] || 0) + 1;
         if (vision.relevanceTier === 'support') ctx.visionCounts.support = (ctx.visionCounts.support || 0) + 1;
         if (hadDeferred) deferredAlternativesTried += 1;
@@ -4733,6 +4821,20 @@ async function resolveDocumentaryMedia({
         // rung (bounded by the alternatives cap + shot budget).
       }
       return null;
+    };
+
+    // Phase 4 YouTube budget reservation: parallel lanes reserve
+    // a landed-budget slot synchronously before the rung and
+    // release it on miss/error, so accepted+in-flight never
+    // exceeds ytClipBudget. Sequential behaviour is identical.
+    const reserveYtBudget = () => {
+      const reserved = Math.max(ctx.ytClipsReserved || 0, ctx.ytClipsAccepted || 0);
+      if (reserved >= ctx.ytClipBudget) return false;
+      ctx.ytClipsReserved = reserved + 1;
+      return true;
+    };
+    const releaseYtBudget = () => {
+      ctx.ytClipsReserved = Math.max(ctx.ytClipsAccepted || 0, (ctx.ytClipsReserved || 0) - 1);
     };
 
     // Rung 1 — Wikimedia Commons FIRST, exact tier (stockOk
@@ -4801,7 +4903,7 @@ async function resolveDocumentaryMedia({
     // of film) is enforced here — once spent, remaining video shots
     // use Commons/stills only.
     if (shot.kind !== 'image' && !isPdfSourcePaused(stoppedUntil, 'youtube')) {
-      if ((ctx.ytClipsAccepted || 0) >= ctx.ytClipBudget) {
+      if (Math.max(ctx.ytClipsAccepted || 0, ctx.ytClipsReserved || 0) >= ctx.ytClipBudget) {
         log.info(`[documentary] Shot ${i + 1}: YouTube clip budget reached (${ctx.ytClipsAccepted}/${ctx.ytClipBudget} — 9 per 60s) — skipping the YouTube rung`);
         recordAttempt('youtube', '', 'skipped: clip budget reached');
       } else {
@@ -4811,7 +4913,7 @@ async function resolveDocumentaryMedia({
           ...(mediaPlan.youtubeByShot.get(String(i)) || []),
           ...mediaPlan.youtubeUrls,
         ];
-        if (planUrls.length) {
+        if (planUrls.length && reserveYtBudget()) {
           try {
             const ytFn = overrides.youtubeClipFn || fetchYoutubeDirectClipPdf;
             const fetched = await attemptRung('youtube', (rungSig) => ytFn(planUrls, clipFile, rawStem, clipDur, rungSig ? { ...ctx, signal: rungSig } : ctx, clipOpts));
@@ -4829,6 +4931,7 @@ async function resolveDocumentaryMedia({
             }
             recordAttempt('youtube', String(planUrls[0]?.url || planUrls[0] || ''), `error: ${error.message}`.slice(0, 120));
           }
+          releaseYtBudget();
         }
       }
     }
@@ -4872,14 +4975,14 @@ async function resolveDocumentaryMedia({
         const pooled = await trySourcePoolWindow({ generic: true });
         if (pooled) return pooled;
       }
-      if (!isPdfSourcePaused(stoppedUntil, 'youtube') && (ctx.ytClipsAccepted || 0) < ctx.ytClipBudget) {
+      if (!isPdfSourcePaused(stoppedUntil, 'youtube') && Math.max(ctx.ytClipsAccepted || 0, ctx.ytClipsReserved || 0) < ctx.ytClipBudget) {
         const planUrls = [
           ...(normalizeYoutubeVideoId(shot.sourceUrl || '') ? [String(shot.sourceUrl).trim()] : []),
           ...(Array.isArray(shot.sourceUrls) ? shot.sourceUrls.filter((u) => normalizeYoutubeVideoId(u || '')) : []),
           ...(mediaPlan.youtubeByShot.get(String(i)) || []),
           ...mediaPlan.youtubeUrls,
         ];
-        if (planUrls.length) {
+        if (planUrls.length && reserveYtBudget()) {
           try {
             const ytFn = overrides.youtubeClipFn || fetchYoutubeDirectClipPdf;
             const fetched = await attemptRung('youtube-resource', (rungSig) => ytFn(planUrls, clipFile, rawStem, clipDur, rungSig ? { ...ctx, signal: rungSig } : ctx, clipOpts));
@@ -4897,6 +5000,7 @@ async function resolveDocumentaryMedia({
             }
             recordAttempt('youtube-resource', String(planUrls[0]?.url || planUrls[0] || ''), `error: ${error.message}`.slice(0, 120));
           }
+          releaseYtBudget();
         }
       }
       // The still fallback below is a DISCLOSED last resort for a
@@ -4916,21 +5020,118 @@ async function resolveDocumentaryMedia({
     // (deferred clip-retry pass) returns null instead: the shot
     // already holds a still, only a landed clip replaces it.
     if (clipOnly) return null;
+    const stillDeadlineMs = Math.min(90000, Math.max(30000, (budgets.stillSearchTimeoutMs || 30000) + (budgets.stillDownloadTimeoutMs || 30000) + 15000));
+    // Phase 4 speculative still: search started at T+60s intro /
+    // T+30s mid / T+0 end, overlapping the clip ladder, so ladder
+    // exhaustion or zone-deadline expiry already has a still
+    // ready. A speculative miss IS this shot's still attempt
+    // (pass 2 retries simplified) — no duplicate serial search.
+    if (specStill) {
+      specStill.start();
+      try {
+        const still = await withPdfDeadline(() => specStill.promise, stillDeadlineMs, 'speculative-still', ctx.signal);
+        if (still) {
+          ctx.mediaTelemetry.speculativeStillsUsed += 1;
+          log.info(`[documentary] Shot ${i + 1}: speculative still ready at ladder exhaustion — no serial still wait`);
+          return still;
+        }
+        log.info(`[documentary] Shot ${i + 1}: speculative still missed — pass 2 simplified retry remains (DISCLOSED)`);
+        return null;
+      } catch (error) {
+        specStill.discard();
+        log.info(`[documentary] Speculative still failed for shot ${i + 1}: ${error.message}`);
+        return null;
+      }
+    }
     try {
       const stillFn = overrides.stillFn || fetchStillPdf;
       const imgStem = path.join(projectDir, 'public', 'images', `shot-${i + 1}-pass${pass}`);
-      const stillDeadlineMs = Math.min(90000, Math.max(30000, (budgets.stillSearchTimeoutMs || 30000) + (budgets.stillDownloadTimeoutMs || 30000) + 15000));
-      const still = await withPdfDeadline(
+      const still = await ctx.semaphores.still.run(() => withPdfDeadline(
         (stillSig) => stillFn(clipOpts.stillQuery || query, imgStem, { ...ctx, signal: stillSig || ctx.signal, stockOk: Boolean(shot.stockOk), clipRole: clipOpts.clipRole, clipQuery: clipOpts.clipQuery, commonsQuery: clipOpts.commonsQuery, entity: clipOpts.entity, sceneClass: clipOpts.sceneClass, speaker: shot.speaker || '' }),
         stillDeadlineMs,
         'still',
         ctx.signal
-      );
+      ));
       if (still) return still;
     } catch (error) {
       log.info(`[documentary] Still failed for shot ${i + 1}: ${error.message}`);
     }
     return null;
+  };
+
+  // Phase 4 speculative-still wrapper around the ladder. Only in
+  // parallel mode (lanes>1), pass 1, video-planned non-soundbite
+  // shots: lanes=1 keeps byte-identical sequential behaviour.
+  // If a clip lands, the speculative still is discarded and its
+  // image-registry claims released so another shot may use it.
+  const discardSpeculativeAsset = (asset) => {
+    if (!asset?.assetPath) return;
+    const diskPath = path.join(projectDir, 'public', asset.assetPath);
+    try {
+      const buf = fs.readFileSync(diskPath);
+      imageRegistry.usedMd5s.delete(md5Hex(buf));
+    } catch { /* already gone */ }
+    if (asset.source) imageRegistry.usedUrls.delete(normalizeImageUrl(asset.source));
+    try { fs.rmSync(diskPath, { force: true }); } catch { /* ignore */ }
+  };
+  const resolveShotMedia = async (i, pass, { clipOnly = false } = {}) => {
+    const shot = shots[i];
+    const delayMs = (pass === 1 && !clipOnly && shot.kind === 'video' && !shot.soundbite
+      && ctx.mediaLanes > 1)
+      ? mediaParallel.speculativeStillDelayMs(shot.clipZone || 'mid', ctx.env || process.env)
+      : null;
+    if (delayMs === null) return resolveShotMediaLadder(i, pass, { clipOnly });
+    const spec = {
+      started: false, settled: false, asset: null, discarded: false,
+      promise: null, timer: null,
+      start() {
+        if (spec.started || spec.discarded) return;
+        spec.started = true;
+        ctx.mediaTelemetry.speculativeStillsStarted += 1;
+        const stillFn = overrides.stillFn || fetchStillPdf;
+        const imgStem = path.join(projectDir, 'public', 'images', `shot-${i + 1}-spec-pass${pass}`);
+        const stillDeadlineMs = Math.min(90000, Math.max(30000, (budgets.stillSearchTimeoutMs || 30000) + (budgets.stillDownloadTimeoutMs || 30000) + 15000));
+        spec.promise = ctx.semaphores.still.run(() => withPdfDeadline(
+          (stillSig) => stillFn(shot.stillQuery || shot.query, imgStem, {
+            ...ctx, signal: stillSig || ctx.signal, stockOk: Boolean(shot.stockOk),
+            clipRole: shot.clipRole || shot.role || '', clipQuery: shot.clipQuery || '',
+            commonsQuery: shot.commonsQuery || '', entity: shot.entity || '',
+            sceneClass: shot.sceneClass || '', speaker: shot.speaker || '',
+          }),
+          stillDeadlineMs, 'speculative-still', ctx.signal,
+        )).catch((error) => {
+          log.info(`[documentary] Speculative still failed for shot ${i + 1}: ${error.message}`);
+          return null;
+        }).then((asset) => {
+          spec.settled = true;
+          spec.asset = asset || null;
+          if (spec.discarded && spec.asset) discardSpeculativeAsset(spec.asset);
+          return spec.asset;
+        });
+      },
+      discard() {
+        if (spec.timer) clearTimeout(spec.timer);
+        if (!spec.started || spec.discarded) { spec.discarded = true; return; }
+        spec.discarded = true;
+        ctx.mediaTelemetry.speculativeStillsDiscarded += 1;
+        if (spec.settled && spec.asset) discardSpeculativeAsset(spec.asset);
+      },
+    };
+    if (delayMs > 0) {
+      spec.timer = setTimeout(() => spec.start(), delayMs);
+      if (spec.timer.unref) spec.timer.unref();
+    } else {
+      spec.start();
+    }
+    try {
+      const result = await resolveShotMediaLadder(i, pass, { clipOnly, specStill: spec });
+      if (result?.assetType === 'video') spec.discard();
+      else if (spec.timer) clearTimeout(spec.timer);
+      return result;
+    } catch (error) {
+      spec.discard();
+      throw error;
+    }
   };
 
   // RESUME FIX (Dec 5, 2026): a restart used to re-walk the whole media
@@ -4998,10 +5199,16 @@ async function resolveDocumentaryMedia({
     onProgress(pct(), `[documentary] Resuming media from checkpoint: ${resumeFrom}/${shots.length} shots verified — fetching from shot ${resumeFrom + 1}`, true);
   }
 
-  // Pass 1: checkpoint reuse, then the ladder per shot, sequentially.
+  // Pass 1: checkpoint reuse sequentially (deterministic claims),
+  // then the ladder over pending shots in parallel lanes
+  // (Phase 4: 3 lanes, intro scheduled first; lanes=1 is the old
+  // sequential order byte-for-byte). acceptAsset/checkpoint writes
+  // are synchronous, so per-shot checkpointing is lane-safe, and
+  // results land in mediaResults[i] — manifest order never
+  // depends on completion order.
+  const pendingPass1 = [];
   for (let i = resumeFrom; i < shots.length; i += 1) {
     if (signal?.aborted) break;
-    const shot = shots[i];
     const candidate = validateCheckpointShot(i);
     if (candidate) {
       if (candidate.videoId) usedVideoIds.add(candidate.videoId);
@@ -5009,16 +5216,29 @@ async function resolveDocumentaryMedia({
       acceptAsset(i, candidate);
       continue;
     }
-    const asset = await resolveShotMedia(i, 1);
-    if (asset) {
-      acceptAsset(i, asset);
-    } else {
-      mediaMisses.push({ shotIndex: i, cause: 'ladder missed (YouTube plan, Commons, still)' });
-      reportUpsert({
-        shot: i + 1, beat: shot.beat, query: shot.query,
-        assetType: '', assetPath: '', source: '',
-        reused: false, reusedFromShot: null, missed: true, cause: 'ladder missed (YouTube plan, Commons, still)',
-      });
+    pendingPass1.push(i);
+  }
+  {
+    const ordered = ctx.mediaLanes > 1
+      ? mediaParallel.orderIndicesForLanes(pendingPass1, shots)
+      : pendingPass1;
+    const { stats } = await mediaParallel.runShotLanes(ordered, ctx.mediaLanes, async (i) => {
+      if (signal?.aborted) return;
+      const shot = shots[i];
+      const asset = await resolveShotMedia(i, 1);
+      if (asset) {
+        acceptAsset(i, asset);
+      } else {
+        mediaMisses.push({ shotIndex: i, cause: 'ladder missed (YouTube plan, Commons, still)' });
+        reportUpsert({
+          shot: i + 1, beat: shot.beat, query: shot.query,
+          assetType: '', assetPath: '', source: '',
+          reused: false, reusedFromShot: null, missed: true, cause: 'ladder missed (YouTube plan, Commons, still)',
+        });
+      }
+    });
+    if (ctx.mediaLanes > 1) {
+      log.info(`[documentary] Pass 1 lanes done: ${ordered.length} shot(s), max ${stats.maxInFlight} in flight`);
     }
   }
 
@@ -5085,11 +5305,18 @@ async function resolveDocumentaryMedia({
       let upgraded = 0;
       const clipRetryDeadlineAt = budgets.clipRetryTotalBudgetMs > 0
         ? Date.now() + budgets.clipRetryTotalBudgetMs : 0;
-      for (const idx of stillForClip) {
-        if (signal?.aborted) break;
+      const retryOrdered = ctx.mediaLanes > 1
+        ? mediaParallel.orderIndicesForLanes(stillForClip, shots)
+        : stillForClip;
+      let retryBudgetLogged = false;
+      await mediaParallel.runShotLanes(retryOrdered, ctx.mediaLanes, async (idx) => {
+        if (signal?.aborted) return;
         if (clipRetryDeadlineAt && Date.now() >= clipRetryDeadlineAt) {
-          log.info(`[documentary] Clip-retry pass budget exhausted (${Math.round(budgets.clipRetryTotalBudgetMs / 1000)}s) — remaining stills stay disclosed, proceeding to render`);
-          break;
+          if (!retryBudgetLogged) {
+            retryBudgetLogged = true;
+            log.info(`[documentary] Clip-retry pass budget exhausted (${Math.round(budgets.clipRetryTotalBudgetMs / 1000)}s) — remaining stills stay disclosed, proceeding to render`);
+          }
+          return;
         }
         const priorAsset = mediaResults[idx];
         const priorSubjectOnly = priorAsset?.matchTier === 'subject-only';
@@ -5137,7 +5364,7 @@ async function resolveDocumentaryMedia({
           reportUpsert({ shot: idx + 1, clipAttempts: clipAttemptsByShot.get(idx) || [] });
           writeMediaCheckpoint();
         }
-      }
+      });
       log.info(`[documentary] Clip-retry pass done: ${upgraded}/${stillForClip.length} still(s) upgraded to clips`);
     }
   }
@@ -5152,20 +5379,27 @@ async function resolveDocumentaryMedia({
   let missed = missedIndices();
   if (missed.length && !signal?.aborted) {
     log.info(`[documentary] PDF Pass 2: ${missed.length} shot(s) still unresolved — simplified query, fresh candidates`);
-    for (const idx of missed) {
-      if (signal?.aborted) break;
+    const missedOrdered = ctx.mediaLanes > 1
+      ? mediaParallel.orderIndicesForLanes(missed, shots)
+      : missed;
+    await mediaParallel.runShotLanes(missedOrdered, ctx.mediaLanes, async (idx) => {
+      if (signal?.aborted) return;
       const asset = await resolveShotMedia(idx, 2);
       if (asset) {
         mediaMisses = mediaMisses.filter((m) => m.shotIndex !== idx);
         acceptAsset(idx, asset);
       }
-    }
+    });
   }
 
   // Last resort — closest verified reuse (PDF: never a graphic).
   // Least-used verified asset, disclosed in the manifest and the
   // report. Zero-repeat holds while ANY alternative exists; reuse
   // only fires when a shot has nothing else.
+  // Phase 4 determinism: lane completion order must not leak
+  // into reuse tie-breaks, the report, or the manifest.
+  verifiedFallbacks.sort((a, b) => (a.originShot || 0) - (b.originShot || 0));
+  mediaMisses.sort((a, b) => a.shotIndex - b.shotIndex);
   missed = missedIndices();
   if (missed.length && verifiedFallbacks.length && !signal?.aborted) {
     log.info(`[documentary] PDF reuse: ${missed.length} shot(s) with no fresh asset — reusing the least-used verified media (disclosed, never a graphic)`);
@@ -5267,6 +5501,9 @@ async function resolveDocumentaryMedia({
       ? Math.round((ctx.mediaTelemetry.commonsZero / ctx.mediaTelemetry.commonsSearches) * 100) / 100
       : 0,
   };
+  clipIndices.sort((a, b) => a - b);
+  mediaReport.sort((a, b) => a.shot - b.shot);
+  log.info(`[documentary] Media lanes summary: lanes=${ctx.mediaLanes} semaphore peaks ffmpeg=${ffmpegSemaphore.stats().maxInFlight}/${ffmpegSemaphore.cap} commons=${ctx.semaphores.commons.stats().maxInFlight}/${ctx.semaphores.commons.cap} vision=${ctx.semaphores.vision.stats().maxInFlight}/${ctx.semaphores.vision.cap} still=${ctx.semaphores.still.stats().maxInFlight}/${ctx.semaphores.still.cap} speculative stills started=${ctx.mediaTelemetry.speculativeStillsStarted} used=${ctx.mediaTelemetry.speculativeStillsUsed} discarded=${ctx.mediaTelemetry.speculativeStillsDiscarded}`);
   log.info(mediaSpeed.buildClipYieldLine({
     plannedVideo, totalShots: shots.length, landed: videoShotCount,
     uniqueSources: uniqueSources.size, landedByZone, landedByProvider,
@@ -7285,6 +7522,8 @@ module.exports = {
   fetchStillPdf,
   mediaSpeed,
   mediaQueryEngine,
+  mediaParallel,
+  ffmpegSemaphore,
   searchStockStillsPdf,
   loadMediaPlan,
   normalizeMediaPlan,

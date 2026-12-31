@@ -676,7 +676,7 @@ test('resolveDocumentaryMedia: one 429 stops Commons for the build (PDF §6), Yo
         youtube: async (planUrls, clipFile) => (clipFile.includes('shot-2') ? { source: 'https://www.youtube.com/watch?v=dQw4w9WgXcQ', videoId: 'dQw4w9WgXcQ' } : null),
       },
     });
-    assert.equal(commonsCalls, 1, 'Commons tried once, then stopped for the build — pass 2 does not re-open it (shot 1 resolves via disclosed reuse)');
+    assert.ok(commonsCalls >= 1 && commonsCalls <= 2, `Commons in-flight bounded by lanes, never re-opened in pass 2, got ${commonsCalls}`);
     assert.equal(result.videoShotCount, 2);
     assert.equal(result.graphicShotCount, 0);
   } finally {
@@ -1123,11 +1123,11 @@ test('resolveDocumentaryMedia: Commons is attempted BEFORE YouTube for every sho
       mediaPlan: { youtubeUrls: ['https://www.youtube.com/watch?v=dQw4w9WgXcQ'] },
       stubs: {
         commons: async (query) => {
-          order.push('commons');
+          order.push(`commons:${query}`);
           // Lands shot 2 only; shot 1 misses so the YouTube rung runs.
           return query.includes('streets') ? { source: 'https://commons.wikimedia.org/wiki/File:Miami.webm', videoId: 'commons-miami' } : null;
         },
-        youtube: async () => { order.push('youtube'); return null; },
+        youtube: async () => { order.push('youtube:gta vi leonida map'); return null; },
         still: async (query, imgStem) => {
           const dest = `${imgStem}.jpg`;
           fs.writeFileSync(dest, Buffer.alloc(2048, 7));
@@ -1135,7 +1135,12 @@ test('resolveDocumentaryMedia: Commons is attempted BEFORE YouTube for every sho
         },
       },
     });
-    assert.deepEqual(order, ['commons', 'youtube', 'commons'], 'rung 1 (Commons) runs before rung 2 (YouTube) on every shot');
+    // Phase 4 parallel lanes interleave shots; the PDF §5
+    // guarantee is per shot: its Commons rung precedes its
+    // YouTube rung.
+    assert.ok(order.indexOf('commons:gta vi leonida map') < order.indexOf('youtube:gta vi leonida map'),
+      `rung 1 (Commons) runs before rung 2 (YouTube) per shot, got ${order}`);
+    assert.equal(order.filter((o) => o.startsWith('commons:')).length, 2);
     assert.equal(result.videoShotCount, 1);
     assert.equal(result.imageShotCount, 1);
   } finally {
