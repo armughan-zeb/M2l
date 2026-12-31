@@ -322,7 +322,9 @@ test('downloadClipDirect: Commons uses best<=720p full download; a 429 stops the
     );
     assert.ok(out && out.endsWith('.mp4'));
     const args = readFakeLog(logPath)[0];
-    assert.equal(args[args.indexOf('-f') + 1], 'best[height<=720]');
+    // /best fallback: .ogv/no-height formats match nothing under
+    // best[height<=720] alone (clip-supply format-miss fix).
+    assert.equal(args[args.indexOf('-f') + 1], 'best[height<=720]/best');
     // Wikimedia 403s yt-dlp's default Chrome UA on upload.wikimedia.org;
     // automated clients must identify themselves (Dec 11 2026 proof:
     // descriptive UA 206, browser UA 403 on the same URL).
@@ -539,7 +541,10 @@ test('fetchYoutubeDirectClipPdf: plan URLs only, wrong-game title rejected, IDs 
     assert.deepEqual(downloads, ['https://www.youtube.com/watch?v=dQw4w9WgXcQ'], 'wrong-game title never downloaded');
     assert.ok(fs.existsSync(dest), 'trimmed cut written');
     const probe = await ffprobeJson(dest);
-    assert.equal(probe.streams.find((s) => s.codec_type === 'video').width, 1920);
+    // Candidate trim is ultrafast/native (<=1280 wide); the ladder
+    // finalizes accepted clips from raw at full 1920 (clip-supply).
+    assert.equal(got.candidateTrim, true);
+    assert.ok(probe.streams.find((s) => s.codec_type === 'video').width <= 1280);
 
     // Second call with the same ctx: the ID is already used, nothing re-downloads.
     const again = await documentary.fetchYoutubeDirectClipPdf([

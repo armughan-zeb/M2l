@@ -27,9 +27,9 @@ test('poolWindowTier: wrong entity never exact, generic only with class corrobor
 });
 
 test('researchUrlsWanted scales with cluster size', () => {
-  assert.equal(documentary.researchUrlsWanted({ shotIndices: [0] }), 4);
-  assert.equal(documentary.researchUrlsWanted({ shotIndices: new Array(14) }), 10);
-  assert.equal(documentary.researchUrlsWanted({ shotIndices: new Array(24) }), 12);
+  assert.equal(documentary.researchUrlsWanted({ shotIndices: [0] }), 5);
+  assert.equal(documentary.researchUrlsWanted({ shotIndices: new Array(14) }), 14);
+  assert.equal(documentary.researchUrlsWanted({ shotIndices: new Array(24) }), 16);
 });
 
 test('deferred clip-retry pass upgrades video-still when clip lands on retry', async () => {

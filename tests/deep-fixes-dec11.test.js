@@ -296,7 +296,7 @@ test('bug6: empty Commons results are cached per query for the build', async () 
       shot(0, 'coal train climbing grade', 'hook'),
       shot(1, 'coal train climbing grade', 'context'),
       shot(2, 'coal train climbing grade', 'beat'),
-    ];
+    ].map((sh) => ({ ...sh, kind: 'video', clipZone: 'intro', clipQuery: 'coal train' }));
     await documentary.resolveDocumentaryMedia({
       shots, projectDir, workDir,
       job: { jobId: 'test-bug6-cache', title: 'Coal Trains' },
@@ -333,7 +333,7 @@ test('bug8: search timeout skips variants; 3 in a row pause the rung', async () 
       e.commonsSearchTimeout = true;
       return e;
     };
-    const shots = Array.from({ length: 8 }, (_, i) => shot(i, `coal train scene number ${i} climbing`, i === 0 ? 'hook' : 'beat'));
+    const shots = Array.from({ length: 8 }, (_, i) => ({ ...shot(i, `coal train scene number ${i} climbing`, i === 0 ? 'hook' : 'beat'), kind: 'video', clipZone: 'intro', clipQuery: 'coal train' }));
     const started = Date.now();
     const result = await documentary.resolveDocumentaryMedia({
       shots, projectDir, workDir,
