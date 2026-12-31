@@ -98,14 +98,16 @@ test('mediaLanes: default 3, clamped to 3, kill-switch 1', () => {
   assert.equal(mediaParallel.mediaLanes({ MUSE_DOCUMENTARY_MEDIA_LANES: '2' }), 2);
 });
 
-test('speculative still delays: intro T+60s, mid T+30s, end T+0, kill-switch', () => {
-  assert.equal(mediaParallel.speculativeStillDelayMs('intro', {}), 60000);
-  assert.equal(mediaParallel.speculativeStillDelayMs('mid', {}), 30000);
-  assert.equal(mediaParallel.speculativeStillDelayMs('end', {}), 0);
+test('speculative still delays: intro T+90s, mid T+60s, end T+30s, kill-switch', () => {
+  assert.equal(mediaParallel.speculativeStillDelayMs('intro', {}), 90000);
+  assert.equal(mediaParallel.speculativeStillDelayMs('mid', {}), 60000);
+  assert.equal(mediaParallel.speculativeStillDelayMs('end', {}), 30000);
   assert.equal(mediaParallel.speculativeStillDelayMs('mid', { MUSE_DOCUMENTARY_SPECULATIVE_STILL: '0' }), null);
-  // Every delay inside its zone deadline (120/75/45s).
-  assert.ok(mediaParallel.speculativeStillDelayMs('intro', {}) < 120000);
-  assert.ok(mediaParallel.speculativeStillDelayMs('mid', {}) < 75000);
+  // Every delay inside its zone deadline (180/150/110s), leaving
+  // >=55s overlap for still search+download.
+  assert.ok(mediaParallel.speculativeStillDelayMs('intro', {}) <= 180000 - 55000);
+  assert.ok(mediaParallel.speculativeStillDelayMs('mid', {}) <= 150000 - 55000);
+  assert.ok(mediaParallel.speculativeStillDelayMs('end', {}) <= 110000 - 55000);
 });
 
 test('semaphore caps concurrency at 2 and releases on throw', async () => {

@@ -130,7 +130,7 @@ test('mediaBudgets: PDF timeouts only — no egress slots, no clip share', () =>
   assert.equal(b.clipShare, undefined);
 });
 
-test('pickCommonsVideo: prefers the widest HD derivative, rejects short clips', () => {
+test('pickCommonsVideo: prefers smallest sufficient HD derivative, rejects short clips', () => {
   const page = {
     title: 'File:Test.webm',
     videoinfo: [{
@@ -145,7 +145,7 @@ test('pickCommonsVideo: prefers the widest HD derivative, rejects short clips', 
     }],
   };
   const picked = documentary.pickCommonsVideo(page);
-  assert.equal(picked.url, 'https://upload.wikimedia.org/test-1920.webm');
+  assert.equal(picked.url, 'https://upload.wikimedia.org/test-1280.webm', 'smallest >=1280w derivative, not widest');
   assert.equal(picked.source, 'https://commons.wikimedia.org/wiki/File:Test.webm');
   assert.equal(documentary.pickCommonsVideo({ videoinfo: [{ url: 'https://x/y.webm', duration: 2 }] }), null);
   assert.equal(documentary.pickCommonsVideo({ videoinfo: [] }), null);
@@ -197,7 +197,7 @@ test('searchCommonsVideos: 429 stops the source, 500 is a miss, success picks vi
   assert.equal(videos[0].url, 'https://upload.wikimedia.org/test-1280.webm');
 });
 
-test('downloadClipDirect: YouTube muted full download, video-only, JS runtime, no sections', async () => {
+test('downloadClipDirect: YouTube muted video-only, JS runtime, smallest >=720p capped 1080p', async () => {
   const dir = tmp();
   const prevLog = process.env.FAKE_YTDLP_LOG;
   const prevFixture = process.env.FAKE_YTDLP_FIXTURE;
@@ -242,10 +242,10 @@ test('downloadClipDirect: YouTube muted full download, video-only, JS runtime, n
     // so the format is best ≤720p video + best audio merged to one
     // mp4 — with NO `/b` fallback, which is what could resolve to
     // an audio-only format when the video list was throttled.
-    assert.equal(args[args.indexOf('-f') + 1], 'bv[height<=720]/bv/b[height<=720]/b', 'muted is video-only with fallbacks');
+    assert.equal(args[args.indexOf('-f') + 1], 'bv[height>=720][height<=1080]/bv[height<=1080]/bv/b[height<=1080]/b', 'muted smallest >=720p capped 1080p, video-only');
     assert.equal(args[args.indexOf('-S') + 1], 'res:720,proto,vcodec:h264');
     assert.ok(!args.includes('--merge-output-format'), 'muted needs no merge');
-    assert.ok(!args.includes('--download-sections'), 'no section download');
+    assert.ok(!args.includes('--download-sections'), 'no section without a section plan');
     assert.equal(args[args.length - 1], 'https://www.youtube.com/watch?v=dQw4w9WgXcQ');
     // Soundbite: audio merged back in.
     await documentary.downloadClipDirect(
@@ -253,7 +253,7 @@ test('downloadClipDirect: YouTube muted full download, video-only, JS runtime, n
       { ...fake, timeoutMs: 30000, soundbite: true },
     );
     const biteArgs = readFakeLog(logPath)[1];
-    assert.equal(biteArgs[biteArgs.indexOf('-f') + 1], 'bv[height<=720]+ba/b[height<=720]/b');
+    assert.equal(biteArgs[biteArgs.indexOf('-f') + 1], 'bv[height>=720][height<=1080]+ba/bv[height<=1080]+ba/b[height<=1080]/b');
     assert.ok(biteArgs.includes('--merge-output-format'), 'soundbite merges audio');
     assert.ok(!args.some((a) => /impersonate|ytsearch|player_client|po_token|--cookies/.test(a)), 'no impersonation/search/cookies flags');
   } finally {
@@ -303,7 +303,7 @@ test('downloadClipDirect: audio-only download is REJECTED at download time (Leon
   }
 });
 
-test('downloadClipDirect: Commons uses best<=720p full download; a 429 stops the source', async () => {
+test('downloadClipDirect: Commons smallest >=720p capped 1080p full download; a 429 stops the source', async () => {
   const dir = tmp();
   const prevLog = process.env.FAKE_YTDLP_LOG;
   const prevErr = process.env.FAKE_YTDLP_STDERR;
@@ -324,7 +324,7 @@ test('downloadClipDirect: Commons uses best<=720p full download; a 429 stops the
     const args = readFakeLog(logPath)[0];
     // /best fallback: .ogv/no-height formats match nothing under
     // best[height<=720] alone (clip-supply format-miss fix).
-    assert.equal(args[args.indexOf('-f') + 1], 'best[height<=720]/best');
+    assert.equal(args[args.indexOf('-f') + 1], 'best[height>=720][height<=1080]/best[height<=1080]/best');
     // Wikimedia 403s yt-dlp's default Chrome UA on upload.wikimedia.org;
     // automated clients must identify themselves (Dec 11 2026 proof:
     // descriptive UA 206, browser UA 403 on the same URL).

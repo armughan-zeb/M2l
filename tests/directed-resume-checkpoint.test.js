@@ -357,3 +357,152 @@ test('chunk prune: rename rescue on index shift; legacy hero chunk drops once, l
   assert.deepEqual(changed.dropped, ['chunk_0001.mp4']);
   assert.deepEqual(Object.keys(changed.kept), []);
 });
+
+test('elephant regression: still title drift on resume reuses frozen heroes identical, zero codegen, chunks kept', async () => {
+  // Fresh run: still assets carry no title key, so editorial shots
+  // keep the planner title. Resume: media-checkpoint candidate sets
+  // title:'' (source title), overwriting the planner title. The
+  // video hero's Commons title is checkpointed identically. Old
+  // shotHash included title/sub/graded path, so 8/9 heroes
+  // re-authored under a set freeze flag and all chunks dropped.
+  const heroes = makeHeroes();
+  const freshShots = makeShots().map((s, i) => ({
+    ...s,
+    assetType: i === 0 ? 'video' : 'image',
+    assetPath: i === 0 ? 'footage/shot-1.mp4' : `images/shot-${i + 1}-pass1.jpg`,
+    gradedAssetPath: i === 0 ? null : `.graded/gradeaaa1111/images/shot-${i + 1}-pass1.jpg`,
+    title: i === 0 ? 'Elephant herd at dawn.webm' : `Planner Title ${i}`,
+    sub: `Planner sub ${i}`,
+  }));
+  const resumeShots = freshShots.map((s, i) => ({
+    ...s,
+    // Source-title overwrite + grade-cache key drift on resume.
+    title: i === 0 ? s.title : '',
+    gradedAssetPath: s.gradedAssetPath ? s.gradedAssetPath.replace('gradeaaa1111', 'gradebbb2222') : null,
+  }));
+
+  let inferCalls = 0;
+  const infer = async () => { inferCalls += 1; return { data: GOOD_CODE }; };
+  const entries = heroes.map((h, i) => ckpt.heroCheckpointEntry(
+    { ...h, status: i === 2 ? 'fallback' : 'validated', code: i === 2 ? '' : GOOD_CODE, reason: i === 2 ? 'taste gate' : '' },
+    { concept: CONCEPT, shot: freshShots[h.shotIndex], width: 1920, height: 1080 },
+  ));
+  // Checkpoint survives a JSON round-trip (restart).
+  const saved = JSON.parse(JSON.stringify({ frozen: true, heroes: entries }));
+  const plan = ckpt.planHeroReuse({
+    heroes: makeHeroes(), cachedHeroes: saved.heroes, concept: CONCEPT,
+    shots: resumeShots, width: 1920, height: 1080, frozen: saved.frozen,
+  });
+  assert.equal(plan.generate.length, 0, 'zero heroes re-author on frozen resume despite title/grade drift');
+  assert.equal(plan.validateOnly.length, 0);
+  assert.equal(plan.reuse.length, 3, 'validated AND fallback reused identical');
+  assert.equal(plan.reuse[0].code, GOOD_CODE, 'identical TSX');
+  if (plan.generate.length) {
+    await director.generateHeroComponents({
+      heroes: plan.generate, shots: resumeShots, visualDNA: {}, width: 1920, height: 1080,
+      infer, projectDir: tmp(), concurrency: 1, timeoutMs: 5000, compileCheck: () => ({ ok: true }),
+    });
+  }
+  assert.equal(inferCalls, 0, 'zero codegen calls on resume');
+
+  // Sections built fresh vs resume (title/graded drift only) hash
+  // identically, so finished chunks are kept by hash.
+  const mkSections = (shots) => [0, 1, 2].map((i) => ({
+    index: i, start: i * 384, end: i * 384 + 383,
+    shots: shots.slice(i * 2, i * 2 + 2).map((s) => ({
+      ...s,
+      layout: heroes.some((h) => h.shotIndex === s.index) && s.index !== 4 ? 'director_hero' : 'media_hold',
+      directorComponentHash: heroes.some((h) => h.shotIndex === s.index) && s.index !== 4
+        ? ckpt.componentHash(GOOD_CODE) : '',
+    })),
+  }));
+  const completed = {};
+  for (const s of mkSections(freshShots)) {
+    completed[`chunk_000${s.index}.mp4`] = {
+      start: s.start, end: s.end, shots: s.shots.map((x) => x.assetPath),
+      contentHash: ckpt.sectionContentHash(s),
+    };
+  }
+  const pruned = ckpt.pruneCompletedChunks(completed, mkSections(resumeShots));
+  assert.deepEqual(Object.keys(pruned.kept).sort(), Object.keys(completed).sort(), 'all chunks kept under title/grade drift');
+  assert.deepEqual(pruned.dropped, []);
+});
+
+test('legacy hash-only checkpoint: freeze reuses despite title drift; pre-freeze regenerates; frozen generated skips re-validation', () => {
+  const heroes = makeHeroes();
+  const freshShots = makeShots();
+  // Pre-fix entry format: shotHash computed with graded path +
+  // planner title + sub, no explicit identity fields.
+  const legacyHash = (shot) => {
+    const crypto = require('node:crypto');
+    return crypto.createHash('sha256').update(ckpt.stableStringify({
+      assetPath: shot.gradedAssetPath || shot.assetPath,
+      assetType: shot.assetType, dur: shot.dur,
+      title: shot.title, sub: shot.sub, width: 1920, height: 1080,
+    })).digest('hex');
+  };
+  const legacyEntries = heroes.map((h, i) => ({
+    planShotIndex: h.planShotIndex, shotIndex: h.shotIndex, intent: h.intent,
+    intensity: h.intensity, visualIdea: h.visualIdea,
+    status: i === 1 ? 'generated' : 'validated', reason: '', attempts: 1,
+    planHash: ckpt.heroPlanHash(h, CONCEPT),
+    shotHash: legacyHash(freshShots[h.shotIndex]),
+    hash: ckpt.componentHash(GOOD_CODE), code: GOOD_CODE,
+  }));
+  const resumeShots = makeShots().map((s) => ({ ...s, title: '' }));
+
+  const frozenPlan = ckpt.planHeroReuse({
+    heroes: makeHeroes(), cachedHeroes: legacyEntries, concept: CONCEPT,
+    shots: resumeShots, width: 1920, height: 1080, frozen: true,
+  });
+  assert.equal(frozenPlan.generate.length, 0, 'freeze wins over unprovable legacy hash mismatch');
+  assert.equal(frozenPlan.validateOnly.length, 0, 'frozen generated hero is not re-validated');
+  assert.equal(frozenPlan.reuse.length, 3);
+  assert.deepEqual(frozenPlan.reuse.map((h) => h.status), ['validated', 'validated', 'validated'],
+    'frozen generated reuses as validated (composition already imports it)');
+  assert.ok(frozenPlan.reuse.every((h) => h.code === GOOD_CODE), 'identical TSX');
+
+  const preFreezePlan = ckpt.planHeroReuse({
+    heroes: makeHeroes(), cachedHeroes: legacyEntries, concept: CONCEPT,
+    shots: resumeShots, width: 1920, height: 1080, frozen: false,
+  });
+  assert.equal(preFreezePlan.generate.length, 3, 'pre-freeze unprovable identity regenerates (no chunks to lose)');
+
+  // Legacy entry whose hash still reproduces (video title stable)
+  // reuses even pre-freeze.
+  const stablePlan = ckpt.planHeroReuse({
+    heroes: makeHeroes(), cachedHeroes: legacyEntries, concept: CONCEPT,
+    shots: makeShots(), width: 1920, height: 1080, frozen: false,
+  });
+  assert.equal(stablePlan.generate.length, 0);
+  assert.equal(stablePlan.reuse.length, 2);
+  assert.equal(stablePlan.validateOnly.length, 1, 'pre-freeze generated re-validates only');
+});
+
+test('changed shot identity regenerates only that hero under freeze (asset, dur, canvas)', () => {
+  const heroes = makeHeroes();
+  const shots = makeShots();
+  const cached = heroes.map((h) => ckpt.heroCheckpointEntry(
+    { ...h, status: 'validated', code: GOOD_CODE },
+    { concept: CONCEPT, shot: shots[h.shotIndex], width: 1920, height: 1080 },
+  ));
+  for (const mutate of [
+    (s) => { s[2] = { ...s[2], assetPath: 'images/replacement.jpg' }; },
+    (s) => { s[2] = { ...s[2], dur: s[2].dur + 48 }; },
+    (s) => { s[2] = { ...s[2], assetType: 'video' }; },
+  ]) {
+    const changed = makeShots();
+    mutate(changed);
+    const plan = ckpt.planHeroReuse({
+      heroes: makeHeroes(), cachedHeroes: cached, concept: CONCEPT,
+      shots: changed, width: 1920, height: 1080, frozen: true,
+    });
+    assert.deepEqual(plan.generate.map((h) => h.planShotIndex), [2], 'only the changed shot re-authors');
+    assert.equal(plan.reuse.length, 2);
+  }
+  const canvasPlan = ckpt.planHeroReuse({
+    heroes: makeHeroes(), cachedHeroes: cached, concept: CONCEPT,
+    shots: makeShots(), width: 1080, height: 1920, frozen: true,
+  });
+  assert.equal(canvasPlan.generate.length, 3, 'canvas change re-authors (components baked for 1920x1080)');
+});

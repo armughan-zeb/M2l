@@ -174,8 +174,8 @@ test('research gate: support cluster needs 2 title tokens, anchor needs entity',
   assert.ok(result.droppedByReason['weak-title'] >= 1);
 });
 
-test('zone budgets: intro 120s/4, mid 75s/3, end 45s/2', () => {
+test('zone budgets: intro 180s/4, mid 150s/3, end 110s/2 (measured serial costs)', () => {
   const budgets = documentary.mediaBudgets({});
-  assert.deepEqual(budgets.zoneShotBudgetMs, { intro: 120000, mid: 75000, end: 45000 });
+  assert.deepEqual(budgets.zoneShotBudgetMs, { intro: 180000, mid: 150000, end: 110000 });
   assert.deepEqual(budgets.zoneCandidateCaps, { intro: 4, mid: 3, end: 2 });
 });

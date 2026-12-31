@@ -98,8 +98,13 @@ query plans expired while still queued behind it).
    Read the file only: never claim, edit, or mark the entry done — the
    loop and the supervisor own the queue. If you find one, stop as in
    step 4.
-2. Pick the unexpired, unclaimed request with the earliest `expires_at`
-   and CLAIM it first: atomically rename
+2. Pick the unexpired, unclaimed request with the highest priority
+   first — `request.priority: "high"` (lane `vision-fast`, e.g.
+   `documentary_clip_vision`: a media-lane gate with a ~45s budget,
+   claim and answer it immediately, short reason, no extra reads) —
+   then the earliest `expires_at`, and CLAIM it first. Poll loops
+   must sort by `(priority != "high", expires_at)`, not expires_at
+   alone: atomically rename
    `<id>.request.json` to `<id>.request.json.claimed-<workerId>`
    (a plain rename on the same filesystem — atomic, so two workers can
    never claim the same request; if the rename fails because the file is
@@ -177,7 +182,8 @@ query plans expired while still queued behind it).
 - Ground every fact in the supplied context (script, narration, messages).
   Never invent dates, names, or scores. If the context does not establish a
   fact, say so in the answer instead of guessing.
-- Vision (`kind: 'vision'`, operations like `visual_review` /
+- Vision (`kind: 'vision'`, operations like `documentary_clip_vision` /
+  `visual_review` /
   `compare_images`): the messages carry image parts. A part
   `{"type": "local_image", "path": "..."}` is a real image file on this
   machine — LOOK at it with your vision before judging it. Judge what the

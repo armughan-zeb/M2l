@@ -43,11 +43,19 @@ test('franchise: support candidates exempt niche-signal, cross-franchise still r
 });
 
 test('budget: Commons capped, YouTube slice guaranteed; vision inside remaining', () => {
-  assert.deepEqual(clipSupply.rungBudgetPlan({ zone: 'intro', totalMs: 120000, hasResearchedUrls: true }),
-    { commonsMs: 60000, youtubeReserveMs: 60000, commonsShare: 0.5 });
-  assert.equal(clipSupply.rungBudgetPlan({ zone: 'mid', totalMs: 75000, hasResearchedUrls: true }).commonsMs, 37500);
-  assert.equal(clipSupply.rungBudgetPlan({ zone: 'end', totalMs: 45000, hasResearchedUrls: true }).commonsMs, 18000);
-  assert.equal(clipSupply.rungBudgetPlan({ zone: 'intro', totalMs: 120000, hasResearchedUrls: false }).commonsMs, 90000);
+  // Measured-cost zone budgets 180/150/110s; Commons absolute
+  // caps preserve the 91s YouTube path (35 extraction + 15
+  // section + 8 trim/gate + 25 vision + 8 finalize) in intro/mid.
+  const intro = clipSupply.rungBudgetPlan({ zone: 'intro', totalMs: 180000, hasResearchedUrls: true });
+  assert.equal(intro.commonsMs, 75000);
+  assert.ok(intro.youtubeReserveMs >= 91000, 'intro YouTube slice fits measured path');
+  const mid = clipSupply.rungBudgetPlan({ zone: 'mid', totalMs: 150000, hasResearchedUrls: true });
+  assert.equal(mid.commonsMs, 55000);
+  assert.ok(mid.youtubeReserveMs >= 91000, 'mid YouTube slice fits measured path');
+  assert.equal(clipSupply.rungBudgetPlan({ zone: 'end', totalMs: 110000, hasResearchedUrls: true }).commonsMs, 30000);
+  assert.equal(clipSupply.rungBudgetPlan({ zone: 'intro', totalMs: 180000, hasResearchedUrls: false }).commonsMs, 120000);
+  // Operator-shrunk budget scales the cap down proportionally.
+  assert.equal(clipSupply.rungBudgetPlan({ zone: 'intro', totalMs: 90000, hasResearchedUrls: true }).commonsMs, 37500);
   assert.equal(clipSupply.visionTimeoutForRemaining(120000), 60000);
   assert.equal(clipSupply.visionTimeoutForRemaining(20000), 18000);
   assert.equal(clipSupply.visionTimeoutForRemaining(6000), 0);
@@ -307,4 +315,245 @@ test('harness iteration: electrocuting title is negative-gated', () => {
     documentary.clipTitleHasNegativeSignal(
       'Edison - Electrocuting an Elephant.ogv', 'elephant calf'),
     'electrocuting');
+});
+
+test('section plan: candidate window + alternate, short/unknown safe, soundbite full', () => {
+  assert.deepEqual(clipSupply.youtubeSectionPlan({ durationSec: 240, clipDur: 8 }),
+    { startSec: 10, endSec: 36, spanSec: 26 });
+  assert.deepEqual(clipSupply.youtubeSectionPlan({ durationSec: 0, clipDur: 8 }),
+    { startSec: 0, endSec: 26, spanSec: 26 }, 'unknown duration starts at 0, never past the end');
+  assert.equal(clipSupply.youtubeSectionPlan({ durationSec: 20, clipDur: 8 }).startSec, 0);
+  assert.equal(clipSupply.youtubeSectionPlan({ durationSec: 45, clipDur: 8 }).startSec, 5);
+  assert.equal(clipSupply.youtubeSectionPlan({ durationSec: 240, clipDur: 8, chosenStartSec: 90 }).startSec, 90);
+  assert.equal(clipSupply.youtubeSectionPlan({ durationSec: 240, clipDur: 8, soundbite: true }), null);
+  assert.ok(clipSupply.youtubeSectionPlan({ durationSec: 900, clipDur: 30 }).spanSec <= 45, 'span capped');
+});
+
+test('research: mid/end short-first, intro more URLs, rotation survives ordering', () => {
+  const entries = [
+    { url: 'long', durationSec: 800 },
+    { url: 'pref', durationSec: 500 },
+    { url: 'short', durationSec: 200 },
+    { url: 'unknown', durationSec: 0 },
+    { url: 'drop', durationSec: 1200 },
+  ];
+  assert.deepEqual(clipSupply.orderResearchUrls(entries, { zone: 'mid' }).map((e) => e.url),
+    ['short', 'pref', 'long', 'unknown']);
+  assert.deepEqual(clipSupply.orderResearchUrls(entries, { zone: 'end' }).map((e) => e.url),
+    ['short', 'pref', 'long', 'unknown']);
+  // Intro: short+preferred interleave by rotated input order.
+  const rotated = clipSupply.rotateForShot(entries.slice(0, 3), 1);
+  assert.deepEqual(clipSupply.orderResearchUrls(rotated, { zone: 'intro' }).map((e) => e.url),
+    ['pref', 'short', 'long']);
+  assert.equal(documentary.researchUrlsWanted({ shotIndices: new Array(24), zones: ['intro'] }), 20);
+  assert.equal(documentary.researchUrlsWanted({ shotIndices: new Array(24), zones: ['mid'] }), 10);
+  assert.equal(documentary.researchUrlsWanted({ shotIndices: new Array(24), zones: ['end'] }), 2);
+  assert.ok(documentary.researchUrlsWanted({ shotIndices: new Array(6), zones: ['intro'] })
+    > documentary.researchUrlsWanted({ shotIndices: new Array(6), zones: ['mid'] }));
+});
+
+test('budget model: total media bounded and documented', () => {
+  const model = documentary.mediaSpeed.mediaBudgetModel({ totalShots: 240, lanes: 3 });
+  assert.equal(model.attempted, 105, '80/40/20 attempted of 240');
+  assert.equal(model.byZone.intro.budgetMs, 180000);
+  assert.ok(model.worstWallMs > 0 && model.worstWallMs < 100 * 60000,
+    `worst wall bounded ~${Math.round(model.worstWallMs / 60000)}min`);
+  // Serial path fits every zone: Commons probe + YT path.
+  const c = documentary.mediaSpeed.ZONE_COST_MODEL_SEC;
+  const ytPath = c.ytExtraction + c.ytSectionDownload + c.probeTrimGate + c.vision + c.finalize;
+  assert.ok(c.commonsSearch * 2 + ytPath <= 150, 'mid serial path fits');
+  assert.ok(c.commonsSearch + ytPath <= 110, 'end serial path fits');
+  assert.ok(c.commonsSearch + c.rejectedCandidate + ytPath <= 180, 'intro absorbs one reject');
+});
+
+test('youtube fetcher: section download, offset window, meta cache write', async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'clip-supply-'));
+  try {
+    const { execFileSync } = require('node:child_process');
+    const raw = path.join(dir, 'raw.mp4');
+    try {
+      execFileSync('ffmpeg', ['-v', 'error', '-y', '-f', 'lavfi', '-i',
+        'testsrc=duration=30:size=1280x720:rate=24', '-pix_fmt', 'yuv420p', raw]);
+    } catch { return; }
+    const seen = [];
+    const put = [];
+    const ctx = {
+      job: { title: 'Elephants' }, topicTag: '',
+      usedVideoIds: new Set(), usedMediaUrls: new Set(),
+      deadMediaUrls: new Set(), deadVideoIds: new Set(),
+      claimedMediaUrls: new Set(), claimedVideoIds: new Set(),
+      stoppedUntil: new Map(), renderWidth: 1920, renderHeight: 1080,
+      ytPacingMs: 0,
+      mediaCache: { getYtMeta: () => null, putYtMeta: (id, meta) => put.push([id, meta]) },
+      overrides: {
+        downloadClipFn: async (url, stem, opts) => {
+          seen.push(opts);
+          opts.onInfo({ info: { title: 'Elephant herd savanna', duration: 240, chapters: [] } });
+          return raw;
+        },
+      },
+    };
+    const got = await documentary.fetchYoutubeDirectClipPdf(
+      [{ url: 'https://www.youtube.com/watch?v=AAAAAAAAAAA', title: 'Elephant herd savanna', durationSec: 240 }],
+      path.join(dir, 'shot.mp4'), path.join(dir, 'rawstem'), 8, ctx,
+      { clipQuery: 'elephant herd', zone: 'intro' });
+    assert.ok(got, 'section candidate lands');
+    assert.deepEqual(seen[0].section, { startSec: 10, endSec: 36, spanSec: 26 });
+    assert.equal(got.windowStartSec, 10, 'absolute provenance window');
+    assert.equal(got.rawOffsetSec, 10);
+    assert.equal(got.sourceDurationSec, 240);
+    assert.equal(put.length, 1, 'slim meta cached cross-job');
+    assert.equal(put[0][1].durationSec, 240);
+    assert.ok(ctx.ytMetaCache.has('AAAAAAAAAAA'), 'in-job meta cache populated');
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('youtube fetcher: cached chapters plan section; stale load-info falls back fresh', async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'clip-supply-'));
+  try {
+    const { execFileSync } = require('node:child_process');
+    const raw = path.join(dir, 'raw.mp4');
+    try {
+      execFileSync('ffmpeg', ['-v', 'error', '-y', '-f', 'lavfi', '-i',
+        'testsrc=duration=30:size=1280x720:rate=24', '-pix_fmt', 'yuv420p', raw]);
+    } catch { return; }
+    const infoPath = path.join(dir, 'yt-info-BBBBBBBBBBB.info.json');
+    fs.writeFileSync(infoPath, JSON.stringify({ title: 'Elephant herd savanna', duration: 300 }));
+    const seen = [];
+    const ctx = {
+      job: { title: 'Elephants' }, topicTag: '',
+      usedVideoIds: new Set(), usedMediaUrls: new Set(),
+      deadMediaUrls: new Set(), deadVideoIds: new Set(),
+      claimedMediaUrls: new Set(), claimedVideoIds: new Set(),
+      stoppedUntil: new Map(), renderWidth: 1920, renderHeight: 1080,
+      ytPacingMs: 0,
+      ytMetaCache: new Map([['BBBBBBBBBBB', {
+        meta: {
+          title: 'Elephant herd savanna', durationSec: 300,
+          chapters: [{ title: 'Elephant herd crossing', start_time: 90, end_time: 140 }],
+        },
+        infoJsonPath: infoPath, ts: Date.now(),
+      }]]),
+      overrides: {
+        downloadClipFn: async (url, stem, opts) => {
+          seen.push({ section: opts.section, loadInfoJsonPath: opts.loadInfoJsonPath });
+          if (opts.loadInfoJsonPath) {
+            const e = new Error('HTTP 403 expired'); e.pdfCandidateError = 'youtube'; throw e;
+          }
+          opts.onInfo({ info: { title: 'Elephant herd savanna', duration: 300, chapters: [] } });
+          return raw;
+        },
+      },
+    };
+    const got = await documentary.fetchYoutubeDirectClipPdf(
+      [{ url: 'https://www.youtube.com/watch?v=BBBBBBBBBBB' }],
+      path.join(dir, 'shot.mp4'), path.join(dir, 'rawstem'), 8, ctx,
+      { clipQuery: 'elephant herd', query: 'elephant herd crossing', zone: 'mid' });
+    assert.ok(got, 'fresh-extraction fallback lands after stale cache');
+    assert.equal(seen.length, 2);
+    assert.equal(seen[0].section.startSec, 91, 'cached chapter window planned pre-download');
+    assert.equal(seen[0].loadInfoJsonPath, infoPath);
+    assert.equal(seen[1].loadInfoJsonPath, '', 'retry is fresh extraction');
+    assert.equal(ctx.deadVideoIds.size, 0, 'stale cache never dead-marks');
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('downloadClipDirect: section args + load-info-json, soundbite never sections', async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'clip-supply-'));
+  try {
+    const { execFileSync } = require('node:child_process');
+    const fixture = path.join(dir, 'fixture.mp4');
+    try {
+      execFileSync('ffmpeg', ['-v', 'error', '-y', '-f', 'lavfi', '-i',
+        'testsrc=duration=12:size=1280x720:rate=24', '-pix_fmt', 'yuv420p', fixture]);
+    } catch { return; }
+    const infoPath = path.join(dir, 'info.json');
+    fs.writeFileSync(infoPath, JSON.stringify({ title: 'Elephant', duration: 240 }));
+    const calls = [];
+    const runProcessFn = async (py, args) => {
+      calls.push(args);
+      const out = args[args.indexOf('-o') + 1].replace('.%(ext)s', '.mp4');
+      fs.copyFileSync(fixture, out);
+      return { stdout: '', stderr: '' };
+    };
+    const out = await documentary.downloadClipDirect(
+      'https://www.youtube.com/watch?v=AAAAAAAAAAA', path.join(dir, 's1'),
+      { runProcessFn, pythonBin: 'python3', section: { startSec: 10, endSec: 36 }, loadInfoJsonPath: infoPath });
+    assert.ok(out);
+    assert.equal(calls[0][calls[0].indexOf('--download-sections') + 1], '*10.0-36.0');
+    assert.equal(calls[0][calls[0].indexOf('--load-info-json') + 1], infoPath);
+    assert.ok(!calls[0].includes('https://www.youtube.com/watch?v=AAAAAAAAAAA'),
+      'load-info replaces URL extraction');
+    assert.ok(!calls[0].some((a) => /impersonate|ytsearch|player_client/.test(a)));
+    await documentary.downloadClipDirect(
+      'https://www.youtube.com/watch?v=AAAAAAAAAAA', path.join(dir, 's2'),
+      { runProcessFn, pythonBin: 'python3', soundbite: true, section: { startSec: 10, endSec: 36 } });
+    assert.ok(!calls[1].includes('--download-sections'), 'soundbite full download');
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('commons: generic-acceptable pool stops after single search', async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'clip-supply-'));
+  try {
+    const { execFileSync } = require('node:child_process');
+    const raw = path.join(dir, 'raw.mp4');
+    try {
+      execFileSync('ffmpeg', ['-v', 'error', '-y', '-f', 'lavfi', '-i',
+        'testsrc=duration=12:size=1280x720:rate=24', '-pix_fmt', 'yuv420p', raw]);
+    } catch { return; }
+    const searched = [];
+    const ctx = {
+      job: { title: 'Elephants' }, topicTag: '',
+      usedVideoIds: new Set(), usedMediaUrls: new Set(),
+      deadMediaUrls: new Set(), claimedMediaUrls: new Set(),
+      stoppedUntil: new Map(), renderWidth: 1920, renderHeight: 1080,
+      budgets: documentary.mediaBudgets(),
+      overrides: {
+        searchCommonsFn: async (q) => {
+          searched.push(q);
+          return [1, 2].map((n) => ({
+            url: `https://upload.wikimedia.org/savanna-${n}.webm`,
+            title: `Savanna grassland wildlife ${n}.webm`, duration: 30,
+            source: `https://commons.wikimedia.org/wiki/File:Savanna_${n}.webm`,
+            categories: ['Savanna', 'Grassland'],
+          }));
+        },
+        downloadClipFn: async () => raw,
+      },
+    };
+    const got = await documentary.fetchCommonsClipPdf(
+      'elephant savanna grassland', path.join(dir, 'shot.mp4'),
+      path.join(dir, 'rawstem'), 7, ctx,
+      { clipQuery: 'elephant savanna', commonsMaxSearches: 3, allowGeneric: true, stockOk: true });
+    assert.ok(got, 'generic candidate lands');
+    assert.equal(searched.length, 1, `single search paid, got ${searched}`);
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('yt meta cache: slim round-trip, no signed urls, TTL shape', () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'clip-supply-'));
+  try {
+    const cache = documentary.mediaCache.createMediaCache({ dir });
+    assert.equal(cache.putYtMeta('AAAAAAAAAAA', {
+      title: 'Elephant herd', duration: 240, channel: 'Archive',
+      chapters: [{ title: 'Herd', start_time: 90, end_time: 140 }],
+      formats: [{ url: 'https://signed.example/secret' }],
+    }), true);
+    const meta = cache.getYtMeta('AAAAAAAAAAA');
+    assert.equal(meta.durationSec, 240);
+    assert.equal(meta.chapters[0].start_time, 90);
+    assert.ok(!JSON.stringify(meta).includes('signed.example'), 'signed format URLs never persist');
+    const onDisk = fs.readFileSync(path.join(dir, 'yt-meta-cache.json'), 'utf8');
+    assert.ok(!onDisk.includes('signed.example'));
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
 });

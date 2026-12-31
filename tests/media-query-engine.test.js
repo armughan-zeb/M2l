@@ -380,10 +380,10 @@ test('research clusters key on entity+sceneClass; zone-aimed URL supply', () => 
   assert.deepEqual(clusters[0].shotIndices, [0, 1]);
   assert.ok(clusters[0].suppliedQueries.includes('Rihanna concert performance live'));
   assert.equal(clusters[1].support, true);
-  // Zone-aimed supply: end-only cluster capped at 2, intro up to 16 (clip-supply bounded increase).
+  // Zone-aimed supply: end-only cluster capped at 2, intro up to 20 (more intro URLs, media-ladder fix).
   assert.equal(documentary.researchUrlsWanted({ shotIndices: new Array(14), zones: ['end'] }), 2);
   assert.equal(documentary.researchUrlsWanted({ shotIndices: new Array(14), zones: ['mid'] }), 10);
-  assert.equal(documentary.researchUrlsWanted({ shotIndices: new Array(24), zones: ['intro'] }), 16);
+  assert.equal(documentary.researchUrlsWanted({ shotIndices: new Array(24), zones: ['intro'] }), 20);
   assert.equal(documentary.researchUrlsWanted({ shotIndices: [0] }), 5, 'bounded supply floor');
 });
 
