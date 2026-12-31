@@ -36,6 +36,7 @@ const clipVision = require('../lib/clipVision');
 const mediaSpeed = require('../lib/mediaSpeed');
 const mediaQueryEngine = require('../lib/mediaQueryEngine');
 const mediaParallel = require('../lib/mediaParallel');
+const mediaCache = require('../lib/mediaCache');
 const { createSemaphore } = require('../lib/parallel');
 const {
   SCENE_LAYOUTS,
@@ -3169,6 +3170,17 @@ async function fetchCommonsClipPdf(query, destPath, rawStem, clipDur, ctx, opts 
       telemetry.commonsCacheHits += 1;
       return { videos: cache.get(cacheKey), timedOut: false };
     }
+    // Phase 5 cross-job Commons cache (24h TTL, empty 6h): a
+    // repeat query from an earlier job/pass costs zero searches.
+    // Only present when resolveDocumentaryMedia threaded it —
+    // direct callers keep in-build behaviour. Fail-open.
+    const crossJob = ctx.mediaCache?.getCommons?.(cacheKey);
+    if (crossJob) {
+      telemetry.commonsCacheHits += 1;
+      telemetry.commonsCrossJobCacheHits = (telemetry.commonsCrossJobCacheHits || 0) + 1;
+      cache.set(cacheKey, crossJob);
+      return { videos: crossJob, timedOut: false };
+    }
     // Phase 4: parallel lanes asking the same query share ONE
     // in-flight search (28% of logged searches were repeats);
     // the shared busy pause below is likewise build-wide state.
@@ -3195,6 +3207,9 @@ async function fetchCommonsClipPdf(query, destPath, rawStem, clipDur, ctx, opts 
       if (!videos.length) telemetry.commonsZero += 1;
       ctx.commonsSearchTimeoutStreak = 0;
       cache.set(cacheKey, videos);
+      // Persist successful (incl. true-empty) results cross-job;
+      // busy/timeout/error paths below never reach this write.
+      ctx.mediaCache?.putCommons?.(cacheKey, videos);
       return { videos, timedOut: false };
     } catch (error) {
       if (error?.pdfSourceStopped) {
@@ -3244,9 +3259,17 @@ async function fetchCommonsClipPdf(query, destPath, rawStem, clipDur, ctx, opts 
     String(opts.commonsQuery || clipQuery).split(/\s+/).filter(Boolean),
   ).slice(0, 2).join(' ').toLowerCase();
   const negativeSet = ctx.commonsNegativeEntities || (ctx.commonsNegativeEntities = new Set());
-  if (ladderV2 && maxSearches <= 1 && negativeKey && negativeSet.has(negativeKey)) {
+  // Phase 5: negative memory is cross-job (6h TTL) — an entity
+  // Commons proved empty for in an earlier job is not re-probed.
+  const negativeKnown = negativeKey && (negativeSet.has(negativeKey)
+    || ctx.mediaCache?.isNegative?.(negativeKey));
+  if (ladderV2 && maxSearches <= 1 && negativeKnown) {
     telemetry.commonsSkippedKnownEmpty += 1;
-    log.info(`[documentary] Commons skipped-known-empty for "${negativeKey}" (probe already returned no gate-passing candidates this build) — straight to YouTube`);
+    if (!negativeSet.has(negativeKey)) {
+      telemetry.commonsNegativeCacheHits = (telemetry.commonsNegativeCacheHits || 0) + 1;
+    }
+    negativeSet.add(negativeKey);
+    log.info(`[documentary] Commons skipped-known-empty for "${negativeKey}" (probe already returned no gate-passing candidates) — straight to YouTube`);
     return null;
   }
   const ladder = mediaSpeed.buildCommonsLadder({
@@ -3259,10 +3282,12 @@ async function fetchCommonsClipPdf(query, destPath, rawStem, clipDur, ctx, opts 
   });
   const pool = new Map();
   let searches = 0;
+  let sawSearchTimeout = false;
   for (const rungQuery of ladder) {
     if (pool.size >= 8 || searches >= maxSearches) break;
     searches += 1;
     const { videos, timedOut } = await searchRaw(rungQuery);
+    if (timedOut) sawSearchTimeout = true;
     let added = 0;
     for (const v of videos) {
       if (pool.has(v.url) || !usable(v)) continue;
@@ -3277,7 +3302,12 @@ async function fetchCommonsClipPdf(query, destPath, rawStem, clipDur, ctx, opts 
   }
   let related = [...pool.values()];
   if (!related.length) {
-    if (ladderV2 && maxSearches <= 1 && negativeKey) negativeSet.add(negativeKey);
+    // Record negative only on a completed probe: a busy/timeout
+    // miss is transient and must never mark the entity empty.
+    if (ladderV2 && maxSearches <= 1 && negativeKey && !sawSearchTimeout) {
+      negativeSet.add(negativeKey);
+      ctx.mediaCache?.putNegative?.(negativeKey);
+    }
     return null;
   }
   // Candidate pre-filter (Phase 1): a >150MB single-window file is
@@ -4283,9 +4313,27 @@ async function resolveDocumentaryMedia({
     mediaTelemetry: {
       commonsSearches: 0, commonsZero: 0, commonsCacheHits: 0,
       commonsBusy: 0, commonsSkippedKnownEmpty: 0,
+      commonsCrossJobCacheHits: 0, commonsNegativeCacheHits: 0,
+      clipLibraryHits: 0, clipLibraryStored: 0,
       speculativeStillsStarted: 0, speculativeStillsUsed: 0,
       speculativeStillsDiscarded: 0,
     },
+    // Phase 5 cross-job caches + verified clip library. Prod
+    // (no test doubles) = on, disk-backed under
+    // vidnets-runtime/media-cache. Any caller-supplied env or
+    // *Fn/mediaPlan test double keeps caches OFF unless it
+    // explicitly sets a cache dir / enable flag or passes
+    // overrides.mediaCache — tests must never read/write the
+    // production cache or be served library clips from earlier
+    // runs. Kill-switches
+    // MUSE_DOCUMENTARY_MEDIA_CACHE=0 / _CLIP_LIBRARY=0.
+    mediaCache: overrides.mediaCache !== undefined
+      ? overrides.mediaCache
+      : ((overrides.env || Object.keys(overrides).some((k) => k.endsWith('Fn') || k === 'mediaPlan'))
+        && !overrides.env?.MUSE_DOCUMENTARY_MEDIA_CACHE_DIR
+        && String(overrides.env?.MUSE_DOCUMENTARY_MEDIA_CACHE ?? '').trim() !== '1'
+        ? mediaCache.disabledMediaCache()
+        : mediaCache.createMediaCache({ env: overrides.env || process.env })),
     commonsNegativeEntities: new Set(),
     // Phase 4 parallel lanes: 3 shot lanes max (VM-safe), shared
     // resource semaphores, candidate claims, YT budget reservation.
@@ -4464,6 +4512,27 @@ async function resolveDocumentaryMedia({
           subjectTokens: new Set([...clipGateTokens(`${fetched.title || ''} ${(fetched.categories || []).join(' ')} ${clipOpts.clipQuery || ''}`)]
             .filter((w) => !GENERIC_CLIP_TOKENS.has(w))),
         });
+      }
+      // Phase 5 verified clip library: a landed clip whose
+      // vision verdict accepted at exact/support tier is stored
+      // cross-job with provenance + tags (tier preserved on
+      // reuse, never upgraded). Subject-only/uncertain/
+      // unverified never store (enforced in mediaCache too);
+      // soundbites (speech-specific) and stock (licence terms
+      // are per-production) never store; library hits don't
+      // re-store. Fail-open: a store failure changes nothing.
+      if (!shot.soundbite && !fetched.fromLibrary
+        && !['pexels', 'pixabay'].includes(String(fetched.provider || '').toLowerCase())) {
+        const stored = ctx.mediaCache?.storeLibraryClip?.({
+          clipFile, source: fetched.source, videoId: fetched.videoId || '',
+          title: fetched.title || '', provider: fetched.provider || '',
+          licence: fetched.licence || '',
+          matchTier: fetched.matchTier, vision: fetched.vision,
+          entity: clipOpts.entity, sceneClass: clipOpts.sceneClass,
+          role: clipOpts.role, clipQuery: clipOpts.clipQuery, query,
+          windowStartSec: fetched.windowStartSec || 0, durationSec: clipDur,
+        });
+        if (stored) ctx.mediaTelemetry.clipLibraryStored += 1;
       }
       return {
         assetType: 'video', assetPath: `footage/shot-${i + 1}.mp4`, source: fetched.source,
@@ -4836,6 +4905,65 @@ async function resolveDocumentaryMedia({
     const releaseYtBudget = () => {
       ctx.ytClipsReserved = Math.max(ctx.ytClipsAccepted || 0, (ctx.ytClipsReserved || 0) - 1);
     };
+
+    // Rung 0 — Phase 5 verified clip library (cross-job): a clip
+    // an earlier job landed AND vision-verified at exact/support
+    // tier, matched by entity/sceneClass/query, costs zero
+    // searches/downloads/vision. Tier is preserved, never
+    // upgraded; provenance (source/title/provider/licence)
+    // carried unchanged. File existence + ffprobe verified
+    // before use; a corrupt entry is invalidated and the ladder
+    // continues. Soundbites never reuse (speech-specific).
+    // Kill-switch MUSE_DOCUMENTARY_CLIP_LIBRARY=0.
+    const tryClipLibrary = async () => {
+      if (shot.kind !== 'video' || shot.soundbite) return null;
+      const candidates = ctx.mediaCache?.findLibraryClips?.({
+        entity: clipOpts.entity, sceneClass: clipOpts.sceneClass,
+        role: clipOpts.role, clipQuery: clipOpts.clipQuery,
+        minDurationSec: clipDur,
+      }) || [];
+      for (const entry of candidates.slice(0, 3)) {
+        if (usedMediaUrls.has(entry.source) || ctx.deadMediaUrls?.has(entry.source)) continue;
+        const claimedUrls = ctx.claimedMediaUrls || (ctx.claimedMediaUrls = new Set());
+        if (!mediaParallel.claimCandidate(claimedUrls, entry.source)) continue;
+        const check = await (ctx.overrides?.verifyClipFn || verifyClipFile)(entry.filePath, clipDur - 1);
+        if (!check.ok) {
+          claimedUrls.delete(entry.source);
+          ctx.mediaCache.invalidateLibraryClip(entry.id);
+          recordAttempt('clip-library', entry.source, 'library file failed ffprobe — entry invalidated, ladder continues');
+          log.info(`[documentary] Shot ${i + 1}: clip-library entry for "${entry.title || entry.source}" failed ffprobe — invalidated, falling through to live ladder`);
+          continue;
+        }
+        const ok = await (ctx.overrides?.trimFn || trimDownloadedClip)(entry.filePath, clipFile, clipDur,
+          ctx.renderWidth, ctx.renderHeight,
+          { signal: ctx.signal, label: ` clip-library "${entry.title}"`, startSec: 0, keepAudio: false });
+        if (!ok || !(await clipFrameGateAccepts(clipFile, ctx, ` clip-library "${entry.title}"`))) {
+          claimedUrls.delete(entry.source);
+          ctx.deadMediaUrls?.add(entry.source);
+          recordAttempt('clip-library', entry.source, 'library trim/frame-gate failed — source dead this build, ladder continues');
+          continue;
+        }
+        usedMediaUrls.add(entry.source);
+        ctx.mediaCache.touchLibraryClip(entry.id);
+        ctx.mediaTelemetry.clipLibraryHits += 1;
+        clearDeferredSubjectOnly();
+        recordAttempt('clip-library', entry.source,
+          `landed ${entry.matchTier} (verified library reuse, tier preserved${entry.matchTier === 'support' ? ' — DISCLOSED support, not exact' : ''})`);
+        log.info(`[documentary] Shot ${i + 1}: clip-library ${entry.matchTier} reuse "${entry.title}" (${entry.provider || 'unknown provider'}, zero searches/downloads/vision)`);
+        return videoAsset({
+          fromLibrary: true, source: entry.source, videoId: entry.videoId || '',
+          title: entry.title || '', provider: entry.provider || '',
+          licence: entry.licence || '', matchTier: entry.matchTier,
+          hasAudio: false, windowStartSec: entry.windowStartSec || 0,
+          vision: { ...entry.vision, cached: true, library: true },
+        });
+      }
+      return null;
+    };
+    {
+      const libraryHit = await runClipRung('clip-library', tryClipLibrary);
+      if (libraryHit) return libraryHit;
+    }
 
     // Rung 1 — Wikimedia Commons FIRST, exact tier (stockOk
     // generic-acceptable shots may also take the generic tier
@@ -5503,7 +5631,7 @@ async function resolveDocumentaryMedia({
   };
   clipIndices.sort((a, b) => a - b);
   mediaReport.sort((a, b) => a.shot - b.shot);
-  log.info(`[documentary] Media lanes summary: lanes=${ctx.mediaLanes} semaphore peaks ffmpeg=${ffmpegSemaphore.stats().maxInFlight}/${ffmpegSemaphore.cap} commons=${ctx.semaphores.commons.stats().maxInFlight}/${ctx.semaphores.commons.cap} vision=${ctx.semaphores.vision.stats().maxInFlight}/${ctx.semaphores.vision.cap} still=${ctx.semaphores.still.stats().maxInFlight}/${ctx.semaphores.still.cap} speculative stills started=${ctx.mediaTelemetry.speculativeStillsStarted} used=${ctx.mediaTelemetry.speculativeStillsUsed} discarded=${ctx.mediaTelemetry.speculativeStillsDiscarded}`);
+  log.info(`[documentary] Media lanes summary: lanes=${ctx.mediaLanes} semaphore peaks ffmpeg=${ffmpegSemaphore.stats().maxInFlight}/${ffmpegSemaphore.cap} commons=${ctx.semaphores.commons.stats().maxInFlight}/${ctx.semaphores.commons.cap} vision=${ctx.semaphores.vision.stats().maxInFlight}/${ctx.semaphores.vision.cap} still=${ctx.semaphores.still.stats().maxInFlight}/${ctx.semaphores.still.cap} speculative stills started=${ctx.mediaTelemetry.speculativeStillsStarted} used=${ctx.mediaTelemetry.speculativeStillsUsed} discarded=${ctx.mediaTelemetry.speculativeStillsDiscarded} cross-job commons-cache hits=${ctx.mediaTelemetry.commonsCrossJobCacheHits} negative-cache hits=${ctx.mediaTelemetry.commonsNegativeCacheHits} clip-library hits=${ctx.mediaTelemetry.clipLibraryHits} stored=${ctx.mediaTelemetry.clipLibraryStored}`);
   log.info(mediaSpeed.buildClipYieldLine({
     plannedVideo, totalShots: shots.length, landed: videoShotCount,
     uniqueSources: uniqueSources.size, landedByZone, landedByProvider,
@@ -7523,6 +7651,7 @@ module.exports = {
   mediaSpeed,
   mediaQueryEngine,
   mediaParallel,
+  mediaCache,
   ffmpegSemaphore,
   searchStockStillsPdf,
   loadMediaPlan,
