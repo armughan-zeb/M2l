@@ -294,12 +294,12 @@ test('harness iteration: pacing wait extends rung deadline, not charged', async 
   let extend = null;
   const started = Date.now();
   const got = await documentary.withPdfDeadline(async () => {
-    extend(120);
-    await new Promise((r) => setTimeout(r, 160));
+    extend(600);
+    await new Promise((r) => setTimeout(r, 350));
     return 'landed';
-  }, 80, 'youtube', null, (fn) => { extend = fn; });
+  }, 200, 'youtube', null, (fn) => { extend = fn; });
   assert.equal(got, 'landed');
-  assert.ok(Date.now() - started >= 150);
+  assert.ok(Date.now() - started >= 300);
 });
 
 test('harness iteration: electrocuting title is negative-gated', () => {
