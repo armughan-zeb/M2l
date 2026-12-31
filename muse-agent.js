@@ -1909,7 +1909,7 @@ async function startCommand(args) {
         const activeLocal = config.readActiveJob();
         lastPollAttemptAt = Date.now();
         sbRes = await sbClient.claimNext({
-          leaseSeconds: Math.max(120, Math.min(3600, Number(process.env.MUSE_SUPABASE_LEASE_SECONDS) || 600)),
+          leaseSeconds: Math.max(120, Math.min(3600, Number(process.env.MUSE_SUPABASE_LEASE_SECONDS) || 1800)),
           preferJobId: activeLocal?.supabaseClaim?.jobId || null,
           pollState: {
             claimsPaused,
@@ -1969,7 +1969,7 @@ async function startCommand(args) {
             remoteJob: sbRes.job,
             workerName: saved.agentName || 'Muse Worker',
             signal: abort.signal,
-            leaseSeconds: Math.max(120, Math.min(3600, Number(process.env.MUSE_SUPABASE_LEASE_SECONDS) || 600)),
+            leaseSeconds: Math.max(120, Math.min(3600, Number(process.env.MUSE_SUPABASE_LEASE_SECONDS) || 1800)),
             onProgress: (jobObj, detail) => {
               current = { jobId: jobObj.jobId, stage: 'Supabase', progress: Number(String(detail).match(/(\d{1,3})%/)?.[1]) || 0, detail };
             }

@@ -39,12 +39,12 @@ function browserCandidates(env = process.env) {
   const candidates = [
     env.REMOTION_BROWSER_EXECUTABLE,
     env.MUSE_REMOTION_CHROME,
+    path.join(repoRoot, 'node_modules', '.remotion', 'chrome-headless-shell', 'linux64', 'chrome-headless-shell-linux64', 'chrome-headless-shell'),
+    path.join(repoRoot, 'node_modules', '.remotion', 'chrome-headless-shell'),
+    '/usr/bin/google-chrome-stable', '/usr/bin/google-chrome', '/usr/bin/chromium', '/usr/bin/chromium-browser',
     '/opt/chrome-headless-shell-linux64/chrome-headless-shell',
     path.join(env.HOME || process.env.HOME || '', 'chrome-headless-shell-linux64', 'chrome-headless-shell'),
     '/home/hatch/chrome-headless-shell-linux64/chrome-headless-shell',
-    '/usr/bin/google-chrome-stable', '/usr/bin/google-chrome', '/usr/bin/chromium', '/usr/bin/chromium-browser',
-    path.join(repoRoot, 'node_modules', '.remotion', 'chrome-headless-shell', 'linux64', 'chrome-headless-shell-linux64', 'chrome-headless-shell'),
-    path.join(repoRoot, 'node_modules', '.remotion', 'chrome-headless-shell'),
   ].filter(Boolean);
   const binaries = new Set();
   for (const candidate of candidates) {

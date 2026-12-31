@@ -23,6 +23,7 @@ const { resolveVideoStyle, resolveVideoMode, ENGINES, defaultVoiceForStyle } = r
 const { stampDocumentaryManifest } = require('../lib/masterManifestGuard');
 const hybridRender = require('../lib/hybridRender');
 const remotionStream = require('../lib/remotionStream');
+const remotionBrowser = require('../lib/remotionBrowser');
 const { cleanGeneratedCode, runProcess, adaptiveRemotionConcurrency, inferWithMuse, createFrameProgressReporter, readStageCheckpoint, writeStageCheckpoint } = require('../lib/museBridgeInfer');
 const memoryJanitor = require('../lib/memoryJanitor');
 const directorEdit = require('../lib/directorEdit');
@@ -121,12 +122,12 @@ function mediaBudgets(env = process.env) {
     // (own timeouts) and then disclosed reuse — never a stuck
     // job. 10 min is well above a healthy shot (searches ~12s,
     // downloads capped 150s, pacing 10s); 0 disables.
-    shotMediaBudgetMs: envIntOrZero('MUSE_DOCUMENTARY_SHOT_MEDIA_BUDGET_MS', 600000, env),
+    shotMediaBudgetMs: envIntOrZero('MUSE_DOCUMENTARY_SHOT_MEDIA_BUDGET_MS', 240000, env),
     // Deferred clip-retry bounds (Dec 30 CZ078 loop): retry is an
     // upgrade pass over shots that already hold stills — it must
-    // never burn hours. Per-shot 3 min, whole pass 15 min default.
-    clipRetryShotBudgetMs: envIntOrZero('MUSE_DOCUMENTARY_CLIP_RETRY_SHOT_BUDGET_MS', 180000, env),
-    clipRetryTotalBudgetMs: envIntOrZero('MUSE_DOCUMENTARY_CLIP_RETRY_TOTAL_BUDGET_MS', 900000, env),
+    // never burn hours. Per-shot 2 min, whole pass 10 min default.
+    clipRetryShotBudgetMs: envIntOrZero('MUSE_DOCUMENTARY_CLIP_RETRY_SHOT_BUDGET_MS', 120000, env),
+    clipRetryTotalBudgetMs: envIntOrZero('MUSE_DOCUMENTARY_CLIP_RETRY_TOTAL_BUDGET_MS', 600000, env),
     stockSearchTimeoutMs: envInt('MUSE_DOCUMENTARY_STOCK_SEARCH_TIMEOUT_MS', 15000, env),
     stockDownloadTimeoutMs: envInt('MUSE_DOCUMENTARY_STOCK_DOWNLOAD_TIMEOUT_MS', 120000, env),
     frameGateTimeoutMs: envInt('MUSE_DOCUMENTARY_FRAME_GATE_TIMEOUT_MS', 20000, env),
@@ -1712,14 +1713,8 @@ function freeClipVideoId(url) {
 
 
 
-function browserExecutablePath(env = process.env) {
-  const candidates = [
-    env.REMOTION_BROWSER_EXECUTABLE,
-    env.MUSE_REMOTION_CHROME,
-    '/opt/chrome-headless-shell-linux64/chrome-headless-shell',
-    '/home/hatch/chrome-headless-shell-linux64/chrome-headless-shell',
-  ].filter(Boolean);
-  return candidates.find((p) => fs.existsSync(p)) || '';
+function browserExecutablePath(env = process.env, opts = {}) {
+  return remotionBrowser.browserExecutablePath(env, opts);
 }
 
 function copyTemplateProject(templateDir, projectDir) {
@@ -1942,14 +1937,21 @@ async function paceYoutubeExtraction(ctx) {
 // Every helper here is fail-open: a timeout/error in an optional
 // step returns the Phase 1 behaviour, never fails the job.
 
-// Race a rung against its remaining per-shot budget. The losing
-// promise keeps its own internal timeouts (runProcess/fetch) and
-// its late rejection is swallowed so it can never crash the build
-// or hold the shot hostage.
-async function withPdfDeadline(fn, ms, label) {
-  const work = Promise.resolve().then(fn);
+// Race a rung against its remaining per-shot budget and abort a
+// linked AbortController on timeout so hung yt-dlp/ffmpeg/fetch
+// subprocesses stop immediately instead of leaking in the background.
+async function withPdfDeadline(fn, ms, label, parentSignal = null) {
+  if (!ms || ms <= 0) return Promise.resolve().then(() => fn(parentSignal || undefined));
+  const controller = new AbortController();
+  const onParentAbort = () => {
+    try { controller.abort(parentSignal?.reason || new Error('aborted')); } catch { /* ignore */ }
+  };
+  if (parentSignal) {
+    if (parentSignal.aborted) onParentAbort();
+    else parentSignal.addEventListener('abort', onParentAbort, { once: true });
+  }
+  const work = Promise.resolve().then(() => fn(controller.signal));
   work.catch(() => { /* late failure after deadline: disclosed, ignored */ });
-  if (!ms || ms <= 0) return work;
   let timer = null;
   try {
     return await Promise.race([
@@ -1958,6 +1960,7 @@ async function withPdfDeadline(fn, ms, label) {
         timer = setTimeout(() => {
           const error = new Error(`PDF media rung "${label}" exceeded its per-shot budget (${ms}ms) — falling through to the next rung`);
           error.pdfShotBudgetExceeded = label;
+          try { controller.abort(error); } catch { /* ignore */ }
           reject(error);
         }, ms);
         if (timer.unref) timer.unref();
@@ -1965,6 +1968,7 @@ async function withPdfDeadline(fn, ms, label) {
     ]);
   } finally {
     if (timer) clearTimeout(timer);
+    if (parentSignal) parentSignal.removeEventListener('abort', onParentAbort);
   }
 }
 
@@ -4328,7 +4332,9 @@ async function resolveDocumentaryMedia({
       candidates.sort((a, b) => (b.clipOverlap - a.clipOverlap)
         || (a.entry.windowsUsed - b.entry.windowsUsed));
       for (const { entry, tier } of candidates.slice(0, 3)) {
+       if (shotDeadlineAt && Date.now() >= shotDeadlineAt) break;
        for (let windowTry = 0; windowTry < 3 && entry.windowsUsed < 5; windowTry += 1) {
+        if (shotDeadlineAt && Date.now() >= shotDeadlineAt) break;
         const startSec = entry.nextStartSec;
         if (startSec + clipDur > entry.durationSec - 1) break;
         if (isRejectedClipWindow(i, entry.source, startSec, startSec + clipDur, query)) {
@@ -4407,7 +4413,7 @@ async function resolveDocumentaryMedia({
         return null;
       }
       try {
-        return await withPdfDeadline(fn, remaining, rung);
+        return await withPdfDeadline(fn, remaining, rung, ctx.signal);
       } catch (error) {
         if (error?.pdfShotBudgetExceeded) {
           recordAttempt(rung, query, 'error: per-shot media budget exceeded');
@@ -4461,6 +4467,11 @@ async function resolveDocumentaryMedia({
       };
       let current = fetched;
       for (let windowTry = 0; windowTry < 4; windowTry += 1) {
+        if (shotDeadlineAt && Date.now() >= shotDeadlineAt) {
+          recordAttempt(rung, current.source, 'skipped vision: per-shot media budget exhausted');
+          log.info(`[documentary] Shot ${i + 1}: per-shot media budget exhausted before ${rung} vision — accepting unverified (DISCLOSED)`);
+          return { ...current, vision: { decision: 'unverified', reason: 'per-shot media budget exhausted — vision skipped', tier: 'exact', framesChecked: 0, cached: false, ms: 0 } };
+        }
         if (isRejectedClipWindow(i, current.source, current.windowStartSec || 0,
           (Number(current.windowStartSec) || 0) + clipDur, query)) {
           recordAttempt(rung, current.source, `skipped rejected window@${(Number(current.windowStartSec) || 0).toFixed(0)}s (persisted, no re-vision)`);
@@ -4524,7 +4535,7 @@ async function resolveDocumentaryMedia({
     if (shot.kind !== 'image' && !isPdfSourcePaused(stoppedUntil, 'wikimedia')) {
       try {
         const commonsFn = overrides.commonsClipFn || fetchCommonsClipPdf;
-        const fetched = await attemptRung('commons', () => commonsFn(query, clipFile, rawStem, clipDur, ctx, { ...clipOpts, allowGeneric: Boolean(shot.stockOk) }));
+        const fetched = await attemptRung('commons', (rungSig) => commonsFn(query, clipFile, rawStem, clipDur, rungSig ? { ...ctx, signal: rungSig } : ctx, { ...clipOpts, allowGeneric: Boolean(shot.stockOk) }));
         if (fetched) {
           recordAttempt('commons', fetched.source, 'landed');
           return videoAsset(fetched);
@@ -4550,7 +4561,7 @@ async function resolveDocumentaryMedia({
     if (shot.kind === 'video' && shot.stockOk && !shot.soundbite) {
       try {
         const stockFn = overrides.stockVideoFn || fetchStockVideoPdf;
-        const fetched = await attemptRung('stock-video', () => stockFn(clipOpts.clipQuery || query, clipFile, rawStem, clipDur, ctx, clipOpts));
+        const fetched = await attemptRung('stock-video', (rungSig) => stockFn(clipOpts.clipQuery || query, clipFile, rawStem, clipDur, rungSig ? { ...ctx, signal: rungSig } : ctx, clipOpts));
         if (fetched) {
           recordAttempt('stock-video', fetched.source, 'landed');
           return videoAsset(fetched);
@@ -4589,7 +4600,7 @@ async function resolveDocumentaryMedia({
         if (planUrls.length) {
           try {
             const ytFn = overrides.youtubeClipFn || fetchYoutubeDirectClipPdf;
-            const fetched = await attemptRung('youtube', () => ytFn(planUrls, clipFile, rawStem, clipDur, ctx, clipOpts));
+            const fetched = await attemptRung('youtube', (rungSig) => ytFn(planUrls, clipFile, rawStem, clipDur, rungSig ? { ...ctx, signal: rungSig } : ctx, clipOpts));
             if (fetched) {
               recordAttempt('youtube', fetched.source, 'landed');
               return videoAsset(fetched);
@@ -4620,7 +4631,7 @@ async function resolveDocumentaryMedia({
       if (!isPdfSourcePaused(stoppedUntil, 'wikimedia') && !shot.soundbite) {
         try {
           const commonsFn = overrides.commonsClipFn || fetchCommonsClipPdf;
-          const fetched = await attemptRung('commons-generic', () => commonsFn(query, clipFile, rawStem, clipDur, ctx, { ...clipOpts, allowGeneric: true }));
+          const fetched = await attemptRung('commons-generic', (rungSig) => commonsFn(query, clipFile, rawStem, clipDur, rungSig ? { ...ctx, signal: rungSig } : ctx, { ...clipOpts, allowGeneric: true }));
           if (fetched) {
             recordAttempt('commons-generic', fetched.source, `landed ${fetched.matchTier || ''}`.trim());
             return videoAsset(fetched);
@@ -4650,7 +4661,7 @@ async function resolveDocumentaryMedia({
         if (planUrls.length) {
           try {
             const ytFn = overrides.youtubeClipFn || fetchYoutubeDirectClipPdf;
-            const fetched = await attemptRung('youtube-resource', () => ytFn(planUrls, clipFile, rawStem, clipDur, ctx, clipOpts));
+            const fetched = await attemptRung('youtube-resource', (rungSig) => ytFn(planUrls, clipFile, rawStem, clipDur, rungSig ? { ...ctx, signal: rungSig } : ctx, clipOpts));
             if (fetched) {
               recordAttempt('youtube-resource', fetched.source, 'landed');
               return videoAsset(fetched);
@@ -4687,7 +4698,13 @@ async function resolveDocumentaryMedia({
     try {
       const stillFn = overrides.stillFn || fetchStillPdf;
       const imgStem = path.join(projectDir, 'public', 'images', `shot-${i + 1}-pass${pass}`);
-      const still = await stillFn(query, imgStem, { ...ctx, stockOk: Boolean(shot.stockOk) });
+      const stillDeadlineMs = Math.min(90000, Math.max(30000, (budgets.stillSearchTimeoutMs || 30000) + (budgets.stillDownloadTimeoutMs || 30000) + 15000));
+      const still = await withPdfDeadline(
+        (stillSig) => stillFn(query, imgStem, { ...ctx, signal: stillSig || ctx.signal, stockOk: Boolean(shot.stockOk) }),
+        stillDeadlineMs,
+        'still',
+        ctx.signal
+      );
       if (still) return still;
     } catch (error) {
       log.info(`[documentary] Still failed for shot ${i + 1}: ${error.message}`);
@@ -5109,6 +5126,31 @@ async function renderDocumentaryWithCheckpoints({
     logger: log,
   });
 
+  // Track active Chromium binary across policy-error fallbacks (Dec 31):
+  // if Hatch's patched chrome-headless-shell fails with "Hatch WebGL domain
+  // policy", blacklist it and switch immediately to stock Chromium or ''
+  // (Remotion's own bundled browser) without burning retry attempts.
+  let activeBrowserExec = browserExec || '';
+  let triedUndefinedBrowser = activeBrowserExec === '';
+  let browserPolicySwitches = 0;
+  const maxBrowserPolicySwitches = 6;
+  const switchBrowserOnPolicyError = (error) => {
+    if (!remotionBrowser.isBrowserPolicyError(error) || browserPolicySwitches >= maxBrowserPolicySwitches) {
+      return false;
+    }
+    const next = remotionBrowser.pickNextBrowserExecutable({
+      current: activeBrowserExec,
+      triedUndefined: triedUndefinedBrowser,
+      projectDir,
+    });
+    if (!next) return false;
+    log.warn(`[documentary] Job ${jobId}: browser "${activeBrowserExec || 'default'}" failed WebGL domain policy startup check — switching to "${next.label}"`);
+    activeBrowserExec = next.browserExec;
+    triedUndefinedBrowser = next.triedUndefined;
+    browserPolicySwitches += 1;
+    return true;
+  };
+
   if (!useChunked) {
     let lastError = null;
     for (let attempt = 0; attempt < maxRenderRetries; attempt += 1) {
@@ -5121,7 +5163,7 @@ async function renderDocumentaryWithCheckpoints({
         `--offthreadvideo-cache-size-in-bytes=${cacheBytes}`,
         '--overwrite',
       ];
-      if (browserExec) renderArgs.push(`--browser-executable=${browserExec}`);
+      if (activeBrowserExec) renderArgs.push(`--browser-executable=${activeBrowserExec}`);
       let maxRendered = -1;
       let maxEncoded = -1;
       const handleLine = (line, control) => {
@@ -5153,8 +5195,13 @@ async function renderDocumentaryWithCheckpoints({
         });
         return { mode: 'single-pass', attempts: attempt + 1, chunks: 1, reusedChunks: 0 };
       } catch (error) {
-        lastError = Object.assign(error, { retryable: error.retryable !== false });
-        if (signal?.aborted || attempt >= maxRenderRetries - 1) break;
+        if (!signal?.aborted && switchBrowserOnPolicyError(error)) {
+          attempt -= 1;
+          continue;
+        }
+        const exhaustedPolicy = remotionBrowser.isBrowserPolicyError(error);
+        lastError = Object.assign(error, { retryable: exhaustedPolicy ? false : error.retryable !== false });
+        if (signal?.aborted || exhaustedPolicy || attempt >= maxRenderRetries - 1) break;
         const waitMs = Math.max(0, Number(retryDelayFn(attempt)) || 0);
         log.warn(`[documentary] Job ${jobId}: Remotion render attempt ${attempt + 1}/${maxRenderRetries} failed (${error.message}); retrying with lower concurrency in ${Math.round(waitMs / 1000)}s`);
         onProgress(70, `[documentary] Render interrupted (${error.message.slice(0, 100)}); retrying (${attempt + 2}/${maxRenderRetries})`, false);
@@ -5359,7 +5406,7 @@ async function renderDocumentaryWithCheckpoints({
             end: section.end,
             outputPath: partPath,
             ffmpegBin,
-            browserExec,
+            browserExec: activeBrowserExec,
             concurrency: sectionConcurrency({ attempt }),
             imageFormat: 'jpeg',
             jpegQuality: 80,
@@ -5371,6 +5418,7 @@ async function renderDocumentaryWithCheckpoints({
           streamedOk = true;
         } catch (error) {
           log.warn(`[documentary] Job ${jobId}: streamed Remotion section ${section.index + 1}/${sections.length} failed (${error.message}); falling back to CLI render`);
+          switchBrowserOnPolicyError(error);
           try { fs.rmSync(partPath, { force: true }); } catch { /* ignore */ }
         }
       }
@@ -5386,7 +5434,7 @@ async function renderDocumentaryWithCheckpoints({
         `--offthreadvideo-cache-size-in-bytes=${cacheBytes}`,
         '--overwrite',
       ];
-      if (browserExec) args.push(`--browser-executable=${browserExec}`);
+      if (activeBrowserExec) args.push(`--browser-executable=${activeBrowserExec}`);
 
       let maxRendered = -1;
       let maxEncoded = -1;
@@ -5441,8 +5489,15 @@ async function renderDocumentaryWithCheckpoints({
         chunkError = null;
         break;
       } catch (error) {
-        chunkError = Object.assign(error, { retryable: error.retryable !== false });
+        if (!signal?.aborted && switchBrowserOnPolicyError(error)) {
+          try { fs.rmSync(partPath, { force: true }); } catch { /* ignore */ }
+          attempt -= 1;
+          continue;
+        }
+        const exhaustedPolicy = remotionBrowser.isBrowserPolicyError(error);
+        chunkError = Object.assign(error, { retryable: exhaustedPolicy ? false : error.retryable !== false });
         try { fs.rmSync(partPath, { force: true }); } catch { /* ignore */ }
+        if (exhaustedPolicy) break;
         try {
           if (typeof options.reclaimMemoryFn === 'function') {
             options.reclaimMemoryFn({ jobId, sectionIndex: section.index, attempt });
