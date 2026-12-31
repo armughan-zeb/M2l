@@ -2158,7 +2158,7 @@ async function paceCommonsSearch(ctx, signal = null) {
 // Race a rung against its remaining per-shot budget and abort a
 // linked AbortController on timeout so hung yt-dlp/ffmpeg/fetch
 // subprocesses stop immediately instead of leaking in the background.
-async function withPdfDeadline(fn, ms, label, parentSignal = null) {
+async function withPdfDeadline(fn, ms, label, parentSignal = null, registerExtend = null) {
   if (!ms || ms <= 0) return Promise.resolve().then(() => fn(parentSignal || undefined));
   const controller = new AbortController();
   const onParentAbort = () => {
@@ -2171,18 +2171,31 @@ async function withPdfDeadline(fn, ms, label, parentSignal = null) {
   const work = Promise.resolve().then(() => fn(controller.signal));
   work.catch(() => { /* late failure after deadline: disclosed, ignored */ });
   let timer = null;
+  let deadlineAt = Date.now() + ms;
+  let rejectDeadline = null;
+  const arm = () => {
+    if (timer) clearTimeout(timer);
+    timer = setTimeout(() => {
+      const error = new Error(`PDF media rung "${label}" exceeded its per-shot budget (${ms}ms) — falling through to the next rung`);
+      error.pdfShotBudgetExceeded = label;
+      try { controller.abort(error); } catch { /* ignore */ }
+      if (rejectDeadline) rejectDeadline(error);
+    }, Math.max(0, deadlineAt - Date.now()));
+    if (timer.unref) timer.unref();
+  };
+  // Pacing waits are NOT charged to the rung (harness Dec 31:
+  // 10s+jitter pacing queue inside the fetch deadline starved
+  // extraction). The fetcher reports its pacing wait and the
+  // deadline extends by exactly that wait.
+  if (registerExtend) registerExtend((extraMs) => {
+    if (!(extraMs > 0) || controller.signal.aborted) return;
+    deadlineAt += extraMs;
+    arm();
+  });
   try {
     return await Promise.race([
       work,
-      new Promise((_, reject) => {
-        timer = setTimeout(() => {
-          const error = new Error(`PDF media rung "${label}" exceeded its per-shot budget (${ms}ms) — falling through to the next rung`);
-          error.pdfShotBudgetExceeded = label;
-          try { controller.abort(error); } catch { /* ignore */ }
-          reject(error);
-        }, ms);
-        if (timer.unref) timer.unref();
-      }),
+      new Promise((_, reject) => { rejectDeadline = reject; arm(); }),
     ]);
   } finally {
     if (timer) clearTimeout(timer);
@@ -2889,7 +2902,7 @@ async function downloadClipDirect(url, rawStem, { signal, timeoutMs, pythonBin, 
     // (no-height format miss, clip-supply diagnosis) and the
     // candidate died as a format failure. /best fallback lands
     // the file; ffprobe + trim still verify/normalize it.
-    args.push('-f', 'best[height<=720]/best');
+    args.push('-f', 'best[height<=720]/best', '--max-filesize', '104857600');
   } else {
     args.push('-f', 'best[height<=720]/best');
   }
@@ -3281,6 +3294,9 @@ const CLIP_NEGATIVE_TITLE_TOKENS = new Set([
   // never documentary footage of the subject.
   'haul', 'tutorial', 'routine', 'compilation', 'asmr', 'grwm',
   'vlog', 'challenge', 'prank',
+  // Harness Dec 31: 'Edison - Electrocuting an Elephant.ogv'
+  // was an exact candidate for an elephant-calf shot.
+  'electrocuting', 'execution', 'slaughter', 'poaching',
 ]);
 function clipTitleHasNegativeSignal(title, queryText) {
   // "top 5" listicle angle (Dec 31): phrase, not a single token.
@@ -3705,7 +3721,14 @@ async function fetchCommonsClipPdf(query, destPath, rawStem, clipDur, ctx, opts 
   related.sort((a, b) => ((a.matchTier === 'exact' ? 0 : 1) - (b.matchTier === 'exact' ? 0 : 1))
     || (relevance(b) - relevance(a))
     || ((Number(a.sizeBytes) > LARGE_COMMONS_BYTES ? 1 : 0) - (Number(b.sizeBytes) > LARGE_COMMONS_BYTES ? 1 : 0))
+    // Harness Dec 31: a 37MiB original at ~1.7MiB/s ate the
+    // whole Commons slice, but pure size-first picked a
+    // 352x240 .ogv repeatedly. Bucket >40MiB last, then HD
+    // width, then smaller size.
+    || (((Number(a.sizeBytes) || 67108864) > 41943040 ? 1 : 0)
+      - ((Number(b.sizeBytes) || 67108864) > 41943040 ? 1 : 0))
     || ((Number(b.width) >= 1280 ? 1 : 0) - (Number(a.width) >= 1280 ? 1 : 0))
+    || ((Number(a.sizeBytes) || 67108864) - (Number(b.sizeBytes) || 67108864))
     || (Math.abs(Math.min(Number(a.duration) || 0, 300) - clipDur * 4)
       - Math.abs(Math.min(Number(b.duration) || 0, 300) - clipDur * 4)));
   if (opts.soundbite) related.sort((a, b) => (Number(a.duration) || Infinity) - (Number(b.duration) || Infinity));
@@ -3731,7 +3754,17 @@ async function fetchCommonsClipPdf(query, destPath, rawStem, clipDur, ctx, opts 
     // When commons.wikimedia.org failed DNS (gateway fallback active), download
     // directly from upload.wikimedia.org (video.url) so yt-dlp skips broken DNS.
     const useDirectUrl = Boolean(video.viaGateway || ctx.commonsPrimaryFailed);
-    const downloadUrl = (!useDirectUrl && /^https:\/\/commons\.wikimedia\.org\/wiki\/File:/i.test(String(video.source || '')))
+    // Harness Dec 31: file-page download picked the 37MiB
+    // ORIGINAL ('source' format) and aborted at 72%. When the
+    // API gave a sized transcoded derivative on
+    // upload.wikimedia.org, download THAT directly (descriptive
+    // UA + best[height<=720]/best land it; Dec 11 403 was the
+    // missing UA, fixed). File page only when no sized
+    // derivative is known.
+    const hasSizedDerivative = /^https:\/\/upload\.wikimedia\.org\//i.test(String(video.url || ''))
+      && Number(video.sizeBytes) > 0 && Number(video.sizeBytes) <= 104857600;
+    const downloadUrl = (!useDirectUrl && !hasSizedDerivative
+      && /^https:\/\/commons\.wikimedia\.org\/wiki\/File:/i.test(String(video.source || '')))
       ? video.source
       : video.url;
     let rawPath = null;
@@ -3964,7 +3997,10 @@ async function fetchYoutubeDirectClipPdf(urls, destPath, rawStem, clipDur, ctx, 
       // Pacing first, burn after: a budget-cancelled pacing wait
       // must not burn the candidate cap, the pacing slot, or the
       // candidate itself (clip-supply abort-poisoning fix).
-      await paceYoutubeExtraction(ctx, ctx.signal);
+      const pacingWaitedMs = await paceYoutubeExtraction(ctx, ctx.signal);
+      if (pacingWaitedMs > 0 && typeof opts.onPacingWait === 'function') {
+        try { opts.onPacingWait(pacingWaitedMs); } catch { /* deadline extension is best-effort */ }
+      }
       attempts += 1;
       if (opts.candidateBudget) opts.candidateBudget.used += 1;
       rawPath = await (ctx.overrides?.downloadClipFn || downloadClipDirect)(url, `${rawStem}-${k}`, {
@@ -5218,7 +5254,8 @@ async function resolveDocumentaryMedia({
       ? Math.min(zoneBudgetMs || Infinity, budgets.clipRetryShotBudgetMs || Infinity, zoneDeadlines ? 60000 : Infinity)
       : Math.min(zoneBudgetMs || Infinity, budgets.shotMediaBudgetMs || Infinity);
     const effectiveShotBudgetMs = Number.isFinite(shotBudgetMs) ? shotBudgetMs : 0;
-    const shotDeadlineAt = effectiveShotBudgetMs > 0 ? Date.now() + effectiveShotBudgetMs : 0;
+    let shotDeadlineAt = effectiveShotBudgetMs > 0 ? Date.now() + effectiveShotBudgetMs : 0;
+    let pacingExtensionUsedMs = 0;
     const remainingShotMs = () => (shotDeadlineAt ? shotDeadlineAt - Date.now() : Infinity);
     // Per-rung reserves (clip-supply fix): Commons capped so the
     // researched-YouTube slice is guaranteed; vision + pool run
@@ -5238,7 +5275,7 @@ async function resolveDocumentaryMedia({
       get: (target, key) => (key === 'signal' ? sig : target[key]),
       set: (target, key, value) => { target[key] = value; return true; },
     }));
-    const runClipRung = async (rung, fn, budgetMs = 0) => {
+    const runClipRung = async (rung, fn, budgetMs = 0, registerExtend = null) => {
       if (!shotDeadlineAt && !budgetMs) return fn();
       const remaining = Math.min(remainingShotMs(), budgetMs > 0 ? budgetMs : Infinity);
       if (remaining <= 0) {
@@ -5247,7 +5284,7 @@ async function resolveDocumentaryMedia({
         return null;
       }
       try {
-        return await withPdfDeadline(fn, remaining, rung, ctx.signal);
+        return await withPdfDeadline(fn, remaining, rung, ctx.signal, registerExtend);
       } catch (error) {
         if (error?.pdfShotBudgetExceeded) {
           recordAttempt(rung, query, 'budget: rung/per-shot media budget exceeded');
@@ -5412,7 +5449,7 @@ async function resolveDocumentaryMedia({
       }
       return null;
     };
-    const attemptRung = async (rung, fn, { budgetMs = 0 } = {}) => {
+    const attemptRung = async (rung, fn, { budgetMs = 0, visionReserveCapMs = 20000 } = {}) => {
       // One attempt deadline covering fetch + vision + finalize
       // across both candidate tries: the second try does not get
       // a fresh rung budget (that re-starved later rungs).
@@ -5437,10 +5474,19 @@ async function resolveDocumentaryMedia({
           // fetch cannot consume the whole deadline and force an
           // unverified accept.
           const visionReserveMs = Number.isFinite(fetchRemainingMs)
-            ? Math.min(20000, Math.max(6000, fetchRemainingMs * 0.25)) : 0;
+            ? Math.min(visionReserveCapMs, Math.max(Math.min(6000, visionReserveCapMs), fetchRemainingMs * 0.25)) : 0;
           const fetchBudgetMs = Number.isFinite(fetchRemainingMs)
             ? Math.max(3000, fetchRemainingMs - visionReserveMs) : 0;
-          const fetched = await runClipRung(rung, fn, fetchBudgetMs);
+          let rungExtend = null;
+          clipOpts.onPacingWait = (waitedMs) => {
+            const extra = Math.max(0, Math.min(waitedMs, 45000 - pacingExtensionUsedMs));
+            if (!extra) return;
+            pacingExtensionUsedMs += extra;
+            if (shotDeadlineAt) shotDeadlineAt += extra;
+            if (currentAttemptDeadlineAt) currentAttemptDeadlineAt += extra;
+            if (rungExtend) rungExtend(extra);
+          };
+          const fetched = await runClipRung(rung, fn, fetchBudgetMs, (extend) => { rungExtend = extend; });
           if (!fetched) return null;
           const verified = await verifyFetched(rung, fetched);
           if (verified && !verified.deferredSubjectOnly) {
@@ -5622,9 +5668,9 @@ async function resolveDocumentaryMedia({
           try {
             const ytFn = overrides.youtubeClipFn || fetchYoutubeDirectClipPdf;
             const ytBudgetMs = Number.isFinite(remainingShotMs())
-              ? Math.max(15000, remainingShotMs() - Math.min(20000, remainingShotMs() * 0.25)) : 0;
+              ? Math.max(15000, remainingShotMs() - 5000) : 0;
             const fetched = await attemptRung('youtube', (rungSig) => ytFn(planUrls, clipFile, rawStem, clipDur, rungCtx(rungSig), clipOpts),
-              { budgetMs: ytBudgetMs });
+              { budgetMs: ytBudgetMs, visionReserveCapMs: 4000 });
             if (fetched) {
               recordAttempt('youtube', fetched.source, 'landed');
               return videoAsset(fetched);
@@ -5697,7 +5743,7 @@ async function resolveDocumentaryMedia({
           try {
             const ytFn = overrides.youtubeClipFn || fetchYoutubeDirectClipPdf;
             const fetched = await attemptRung('youtube-resource', (rungSig) => ytFn(planUrls, clipFile, rawStem, clipDur, rungCtx(rungSig), clipOpts),
-              { budgetMs: Number.isFinite(remainingShotMs()) ? remainingShotMs() : 0 });
+              { budgetMs: Number.isFinite(remainingShotMs()) ? remainingShotMs() : 0, visionReserveCapMs: 4000 });
             if (fetched) {
               recordAttempt('youtube-resource', fetched.source, 'landed');
               return videoAsset(fetched);

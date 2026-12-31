@@ -289,3 +289,22 @@ test('commons early exact: downloads after search 1 without searching all angles
     fs.rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test('harness iteration: pacing wait extends rung deadline, not charged', async () => {
+  let extend = null;
+  const started = Date.now();
+  const got = await documentary.withPdfDeadline(async () => {
+    extend(120);
+    await new Promise((r) => setTimeout(r, 160));
+    return 'landed';
+  }, 80, 'youtube', null, (fn) => { extend = fn; });
+  assert.equal(got, 'landed');
+  assert.ok(Date.now() - started >= 150);
+});
+
+test('harness iteration: electrocuting title is negative-gated', () => {
+  assert.equal(
+    documentary.clipTitleHasNegativeSignal(
+      'Edison - Electrocuting an Elephant.ogv', 'elephant calf'),
+    'electrocuting');
+});
