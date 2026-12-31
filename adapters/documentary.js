@@ -4233,10 +4233,12 @@ async function resolveDocumentaryMedia({
     // (rung 'source-pool'), capped per source, never repeated.
     clipSourcePool: [],
     poolWindowsLanded: 0,
-    // Per-clip visual verification (Dec 29): verdict cache by
-    // source+window+tier+subject, decision counts for clip-yield.
+    // Per-clip visual verification (Dec 29; Phase 3 role-aware
+    // tiers Dec 31): verdict cache by tier-version+source+window+
+    // role+sceneClass+entity+subject, decision+tier counts for
+    // clip-yield (support counted separate, never exact).
     visionVerdictCache: new Map(),
-    visionCounts: { accept: 0, reject: 0, uncertain: 0, unverified: 0, subjectOnly: 0 },
+    visionCounts: { accept: 0, reject: 0, uncertain: 0, unverified: 0, subjectOnly: 0, support: 0 },
     visionFrameDir: path.join(rawDir, 'vision-frames'),
     plannedVideoCount: shots.filter((sh) => sh.kind === 'video').length,
     // Anchor tokens: clipQuery words on >40% of video shots
@@ -4286,6 +4288,9 @@ async function resolveDocumentaryMedia({
       soundbite: Boolean(shot.soundbite), speaker: shot.speaker || '', hasAudio: Boolean(full.hasAudio),
       licence: full.licence || '', provider: full.provider || '', title: full.title || '',
       matchTier: full.matchTier || '', clipZone: shot.clipZone || '',
+      role: shot.role || shot.clipRole || '', sceneClass: shot.sceneClass || '',
+      entity: shot.entity || '',
+      visionTier: full.vision?.relevanceTier || '',
       vision: full.vision || null,
       reused, reusedFromShot, missed: false,
       cause: reused
@@ -4353,9 +4358,15 @@ async function resolveDocumentaryMedia({
     const videoAsset = (fetched) => {
       // Register long sources for later same-subject windows.
       const srcDur = Number(fetched.sourceDurationSec) || 0;
-      // A subject-only (scene-mismatch) source never seeds the
-      // pool — its windows would propagate the wrong setting.
-      if (!shot.soundbite && !fetched.subjectOnly && fetched.rawPath && srcDur >= clipDur * 2
+      // A subject-only (scene-mismatch) or uncertain source never
+      // seeds the pool — its windows would propagate the wrong
+      // setting/ambiguity. Exact seeds freely; support seeds only
+      // for the same sceneClass/role (Phase 3, enforced in
+      // trySourcePoolWindow); unverified keeps legacy seeding so
+      // vision-off builds retain pool yield.
+      const seedTier = fetched.vision?.relevanceTier || fetched.matchTier || '';
+      if (!shot.soundbite && !fetched.subjectOnly && seedTier !== 'subject-only'
+        && seedTier !== 'uncertain' && fetched.rawPath && srcDur >= clipDur * 2
         && !ctx.clipSourcePool.some((e) => e.source === fetched.source)) {
         ctx.clipSourcePool.push({
           source: fetched.source, title: fetched.title || '',
@@ -4368,6 +4379,9 @@ async function resolveDocumentaryMedia({
           // categories only — the originating shot's clipQuery
           // made the pool gate self-fulfilling (lion shots got
           // honey-badger windows on anchor words).
+          visionTier: seedTier,
+          sceneClass: clipOpts.sceneClass || '',
+          role: clipOpts.role || '',
           verifiedSubject: clipOpts.clipQuery || '',
           subjectTokens: new Set([...clipGateTokens(`${fetched.title || ''} ${(fetched.categories || []).join(' ')} ${clipOpts.clipQuery || ''}`)]
             .filter((w) => !GENERIC_CLIP_TOKENS.has(w))),
@@ -4389,10 +4403,13 @@ async function resolveDocumentaryMedia({
     // bounded alternatives (alternate window, next candidate,
     // later rungs — at most MAX_DEFERRED_ALTERNATIVES further
     // vision verdicts, inside the existing per-shot budget).
+    // Phase 3: support accepts at once (no deferral burn), so the
+    // subject-only cap drops 3 -> 2; the support-tier kill-switch
+    // restores the old cap with the old binary parsing.
     // An on-scene accept anywhere clears it; if alternatives are
     // exhausted it lands as matchTier 'subject-only' (never
     // 'exact'), before the still fallback, so yield survives.
-    const MAX_DEFERRED_ALTERNATIVES = 3;
+    const MAX_DEFERRED_ALTERNATIVES = clipVision.supportTierEnabled(ctx.env || process.env) ? 2 : 3;
     let deferredSubjectOnly = null;
     let deferredAlternativesTried = 0;
     const deferredBudgetExhausted = () => Boolean(deferredSubjectOnly)
@@ -4454,6 +4471,13 @@ async function resolveDocumentaryMedia({
       const candidates = [];
       for (const entry of ctx.clipSourcePool) {
         if (entry.windowsUsed >= 5) continue;
+        // Phase 3 pool seeding rule: a support-tier source may
+        // only serve support/generic beats of the same sceneClass
+        // — never an anchor/evidence exact window.
+        if (entry.visionTier === 'support'
+          && !(generic || clipOpts.role === 'support')) continue;
+        if (entry.visionTier === 'support' && entry.sceneClass && clipOpts.sceneClass
+          && entry.sceneClass !== clipOpts.sceneClass) continue;
         if (entry.nextStartSec + clipDur > entry.durationSec - 1) continue;
         const tier = poolWindowTier(entry, clipOpts.clipQuery, query, { generic });
         if (!tier) continue;
@@ -4488,9 +4512,12 @@ async function resolveDocumentaryMedia({
         const poolVision = await clipVision.verifyLandedClipVision({
           clipFile, clipQuery: clipOpts.clipQuery, query, title: entry.title,
           source: entry.source, windowStartSec: startSec,
-          stockOk: Boolean(shot.stockOk), matchTier: tier, ctx, rung: 'source-pool',
+          stockOk: Boolean(shot.stockOk), matchTier: tier,
+          role: clipOpts.role, sceneClass: clipOpts.sceneClass, entity: clipOpts.entity,
+          ctx, rung: 'source-pool',
         });
         ctx.visionCounts[poolVision.decision] = (ctx.visionCounts[poolVision.decision] || 0) + 1;
+        if (poolVision.relevanceTier === 'support') ctx.visionCounts.support = (ctx.visionCounts.support || 0) + 1;
         if (deferredSubjectOnly) deferredAlternativesTried += 1;
         if (poolVision.sceneMismatch) {
           // Right subject, wrong setting/action: defer as
@@ -4517,13 +4544,17 @@ async function resolveDocumentaryMedia({
         // NOTE: Do NOT increment ctx.ytClipsAccepted here — pool reuse spends
         // zero new YouTube extraction requests. Counting it locked out fresh
         // YouTube downloads in SW007 (4 YT + 12 pool hit the YT budget).
-        recordAttempt('source-pool', entry.source, `landed ${tier} window@${startSec.toFixed(0)}s`);
+        const poolLandedTier = poolVision.relevanceTier === 'support' ? 'support'
+          : poolVision.relevanceTier === 'uncertain' ? 'uncertain'
+            : poolVision.decision === 'unverified' ? 'unverified'
+              : poolVision.relevanceTier === 'exact' ? 'exact' : tier;
+        recordAttempt('source-pool', entry.source, `landed ${poolLandedTier} window@${startSec.toFixed(0)}s${poolLandedTier === 'support' ? ' (DISCLOSED support, not exact)' : ''}`);
         log.info(`[documentary] Shot ${i + 1}: source-pool ${tier} window @${startSec.toFixed(0)}s from "${entry.title}" (window ${entry.windowsUsed}/5, pool ${ctx.poolWindowsLanded}/${poolCap})`);
         return {
           assetType: 'video', assetPath: `footage/shot-${i + 1}.mp4`,
           source: entry.source, videoId: '', hasAudio: false,
           licence: '', provider: 'source-pool', title: entry.title,
-          matchTier: tier, vision: poolVision,
+          matchTier: poolLandedTier, vision: poolVision,
         };
        }
       }
@@ -4581,7 +4612,22 @@ async function resolveDocumentaryMedia({
       // skip vision verification to protect latency and avoid false rejects.
       if (rung === 'stock-video') {
         clearDeferredSubjectOnly();
-        return { ...fetched, vision: { decision: 'unverified', reason: 'stock-video — vision skipped', tier: 'generic', framesChecked: 0, cached: false, ms: 0 } };
+        // Phase 3: stock is honest scene-class B-roll — recorded
+        // as disclosed SUPPORT (never exact), not generic-
+        // unverified. Kill-switch restores the legacy label.
+        const supportOn = clipVision.supportTierEnabled(ctx.env || process.env);
+        if (supportOn) ctx.visionCounts.support = (ctx.visionCounts.support || 0) + 1;
+        return {
+          ...fetched,
+          matchTier: supportOn ? 'support' : (fetched.matchTier || 'generic'),
+          vision: {
+            decision: 'unverified', relevanceTier: supportOn ? 'support' : 'unverified',
+            reason: 'stock-video — pre-vetted scene-class B-roll, vision skipped (DISCLOSED support, not exact)',
+            tier: supportOn ? 'support' : 'generic', role: 'support',
+            sceneClass: clipOpts.sceneClass || '', disclosed: true,
+            framesChecked: 0, cached: false, ms: 0,
+          },
+        };
       }
       // One alternate window from the same source; returns the
       // re-trimmed candidate or null. Shared by reject (up to 3
@@ -4611,7 +4657,7 @@ async function resolveDocumentaryMedia({
         if (shotDeadlineAt && Date.now() >= shotDeadlineAt) {
           recordAttempt(rung, current.source, 'skipped vision: per-shot media budget exhausted');
           log.info(`[documentary] Shot ${i + 1}: per-shot media budget exhausted before ${rung} vision — accepting unverified (DISCLOSED)`);
-          return { ...current, vision: { decision: 'unverified', reason: 'per-shot media budget exhausted — vision skipped', tier: 'exact', framesChecked: 0, cached: false, ms: 0 } };
+          return { ...current, matchTier: 'unverified', vision: { decision: 'unverified', relevanceTier: 'unverified', reason: 'per-shot media budget exhausted — vision skipped (DISCLOSED unverified, not exact)', tier: 'exact', role: clipOpts.role, sceneClass: clipOpts.sceneClass || '', disclosed: true, framesChecked: 0, cached: false, ms: 0 } };
         }
         if (isRejectedClipWindow(i, current.source, current.windowStartSec || 0,
           (Number(current.windowStartSec) || 0) + clipDur, query)) {
@@ -4625,13 +4671,28 @@ async function resolveDocumentaryMedia({
           title: current.title || '', source: current.source || '',
           windowStartSec: current.windowStartSec || 0,
           stockOk: Boolean(shot.stockOk), matchTier: current.matchTier || '',
+          role: clipOpts.role, sceneClass: clipOpts.sceneClass, entity: clipOpts.entity,
           soundbite: Boolean(shot.soundbite), ctx, rung,
         });
         ctx.visionCounts[vision.decision] = (ctx.visionCounts[vision.decision] || 0) + 1;
+        if (vision.relevanceTier === 'support') ctx.visionCounts.support = (ctx.visionCounts.support || 0) + 1;
         if (hadDeferred) deferredAlternativesTried += 1;
         if (vision.decision !== 'reject' && !vision.sceneMismatch) {
           clearDeferredSubjectOnly();
-          return { ...current, vision };
+          // Phase 3 landed-tier honesty: the manifest matchTier
+          // follows the vision tier — support/uncertain/unverified
+          // are disclosed and NEVER counted exact, whatever tier
+          // the rung fetched the candidate at. Support accepts at
+          // once here: no deferral, no alternate-window burn.
+          const landedTier = vision.relevanceTier === 'support' ? 'support'
+            : vision.relevanceTier === 'uncertain' ? 'uncertain'
+              : vision.decision === 'unverified' ? 'unverified'
+                : vision.relevanceTier === 'exact' ? 'exact'
+                  : current.matchTier;
+          if (landedTier === 'support') {
+            recordAttempt(rung, current.source, 'support tier accept (DISCLOSED, not exact)');
+          }
+          return { ...current, matchTier: landedTier, vision };
         }
         if (vision.sceneMismatch) {
           // Back up this window as the subject-only fallback,
@@ -5178,14 +5239,22 @@ async function resolveDocumentaryMedia({
     zoneDurationShare[z.name] = Math.round(
       (zoneShots.reduce((acc, sh) => acc + (Number(sh.dur) || 0), 0) / totalDurFrames) * 100) / 100;
   }
+  // Tier split (Phase 0 telemetry, Phase 3 honesty): the vision
+  // relevance tier wins over the fetched matchTier, so a support/
+  // uncertain/unverified clip fetched at the exact rung is never
+  // counted exact/on-topic. Support is its own disclosed tier.
+  // Legacy checkpoints without a vision tier fall back to
+  // matchTier (generic counts as support, as before).
   const tierV2 = { exact: 0, support: 0, 'subject-only': 0, uncertain: 0, unverified: 0, other: 0 };
   for (const r of mediaReport) {
     if (r.assetType !== 'video') continue;
-    if (r.matchTier === 'exact') tierV2.exact += 1;
-    else if (r.matchTier === 'generic' || r.matchTier === 'support') tierV2.support += 1;
-    else if (r.matchTier === 'subject-only') tierV2['subject-only'] += 1;
-    else if (r.vision?.decision === 'uncertain') tierV2.uncertain += 1;
-    else if (r.vision?.decision === 'unverified') tierV2.unverified += 1;
+    const vt = r.vision?.relevanceTier || r.visionTier || '';
+    if (vt === 'support' || r.matchTier === 'support') tierV2.support += 1;
+    else if (vt === 'subject-only' || r.matchTier === 'subject-only') tierV2['subject-only'] += 1;
+    else if (vt === 'uncertain' || r.matchTier === 'uncertain' || r.vision?.decision === 'uncertain') tierV2.uncertain += 1;
+    else if (vt === 'unverified' || r.matchTier === 'unverified' || r.vision?.decision === 'unverified') tierV2.unverified += 1;
+    else if (vt === 'exact' || vt === 'on-scene' || r.matchTier === 'exact') tierV2.exact += 1;
+    else if (r.matchTier === 'generic') tierV2.support += 1;
     else tierV2.other += 1;
   }
   const mediaTelemetry = {

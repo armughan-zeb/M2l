@@ -16,6 +16,7 @@ const fs = require('node:fs');
 const documentary = require('../adapters/documentary');
 const mediaSpeed = require('../lib/mediaSpeed');
 const mediaQueryEngine = require('../lib/mediaQueryEngine');
+const clipVision = require('../lib/clipVision');
 
 // Frozen baseline (plan §0, HEAD 3a52694).
 const BASELINE = [
@@ -140,6 +141,47 @@ function phase2Proof() {
   return { examples, researchValidation: { titles, oldSupplied, newSupplied } };
 }
 
+// Phase 3 offline replay (plan §4 proof gate, modelled): recorded-
+// shape vision answers replayed through the OLD binary parsing
+// (supportTier=false) vs the NEW role-aware tiers. Support-honest
+// rejects must become support accepts; true wrong-entity rejects
+// must stay rejects; zoo stays subject-only. No inference, no
+// network — first real job manifest remains the production proof.
+function phase3Proof() {
+  const cases = [
+    { label: 'support aerial city (entity absent, model rejects for absence)',
+      data: { verdict: 'reject', subjectVisible: false, wrongEntity: false, sceneMatches: true, badContent: false, confidence: 0.9, reason: 'aerial city skyline, no named person', relevanceTier: 'support', entityVisible: false, sceneClassVisible: true, impersonationRisk: false },
+      ctx: { role: 'support', sceneClass: 'city_place', entity: 'Karachi' } },
+    { label: 'support savanna atmosphere (legacy shape)',
+      data: { verdict: 'accept', subjectVisible: false, wrongEntity: false, sceneMatches: true, badContent: false, confidence: 0.9, reason: 'open savanna grassland' },
+      ctx: { role: 'support', sceneClass: 'nature_landscape' } },
+    { label: 'anchor city-only (singer absent)',
+      data: { verdict: 'uncertain', subjectVisible: false, wrongEntity: false, sceneMatches: true, badContent: false, confidence: 0.6, reason: 'city streets, singer not visible', entityVisible: false, sceneClassVisible: true },
+      ctx: { role: 'anchor', sceneClass: 'person_performance', entity: 'Rihanna' } },
+    { label: 'impersonating dominant entity on support beat',
+      data: { verdict: 'accept', subjectVisible: true, wrongEntity: true, sceneMatches: true, badContent: false, confidence: 0.9, reason: 'different named singer dominates', impersonationRisk: true, entityVisible: false, sceneClassVisible: true },
+      ctx: { role: 'support', sceneClass: 'city_place', entity: 'Rihanna' } },
+    { label: 'zoo polar bear for Arctic hunt',
+      data: { verdict: 'accept', subjectVisible: true, wrongEntity: false, sceneMatches: false, settingMatches: false, actionMatches: false, badContent: false, confidence: 0.9, reason: 'polar bear in zoo enclosure on dirt', entityVisible: true, sceneClassVisible: false },
+      ctx: { role: 'anchor', sceneClass: 'wildlife', entity: 'polar bear' } },
+    { label: 'evidence generic aerial (place unverified)',
+      data: { verdict: 'accept', subjectVisible: false, wrongEntity: false, sceneMatches: true, badContent: false, confidence: 0.8, reason: 'generic aerial city, not verifiably Karachi', entityVisible: false, sceneClassVisible: true },
+      ctx: { role: 'evidence', sceneClass: 'city_place', entity: 'Karachi' } },
+    { label: 'wrong entity elephant for honey badger',
+      data: { verdict: 'reject', subjectVisible: false, wrongEntity: true, sceneMatches: true, badContent: false, confidence: 0.95, reason: 'savanna elephant, no honey badger' },
+      ctx: { role: 'anchor', sceneClass: 'wildlife', entity: 'honey badger' } },
+  ];
+  return cases.map(({ label, data, ctx }) => {
+    const oldV = clipVision.parseVisionVerdict(data, { ...ctx, supportTier: false });
+    const newV = clipVision.parseVisionVerdict(data, ctx);
+    return {
+      label,
+      old: `${oldV.decision}/${oldV.relevanceTier}`,
+      new: `${newV.decision}/${newV.relevanceTier}`,
+    };
+  });
+}
+
 function main() {
   const args = process.argv.slice(2);
   const planIdx = args.indexOf('--plan');
@@ -194,8 +236,12 @@ function main() {
   for (const ex of proof.examples) {
     console.log(`  ${ex.label}: fallback yt "${ex.fallbackYt}" -> smart yt "${ex.smartYt}" alt "${ex.smartAlt}" commons "${ex.commons}" still "${ex.still}" role=${ex.role} class=${ex.sceneClass} rejected=${JSON.stringify(ex.rejected)}`);
   }
+  console.log('Phase 3 vision tiers replay (old binary -> role-aware, offline):');
+  for (const c of phase3Proof()) {
+    console.log(`  ${c.label}: ${c.old} -> ${c.new}`);
+  }
   console.log(`  research validation offline: old clipQuery gate supplied ${JSON.stringify(proof.researchValidation.oldSupplied)} -> smart-query gate supplied ${JSON.stringify(proof.researchValidation.newSupplied)} (haul junk still dropped; landed improvement unproven until first real manifest)`);
 }
 
 if (require.main === module) main();
-module.exports = { BASELINE, syntheticPlan, oldAttemptedByZone, replay, phase2Proof };
+module.exports = { BASELINE, syntheticPlan, oldAttemptedByZone, replay, phase2Proof, phase3Proof };

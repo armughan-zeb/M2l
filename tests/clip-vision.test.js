@@ -45,6 +45,9 @@ test('parseVisionVerdict: generic savanna accepts for savanna beat', () => {
     reason: 'Open savanna grassland with acacia trees',
   }, 'generic');
   assert.equal(v.decision, 'accept');
+  // Phase 3: legacy generic shape maps to disclosed support, never exact.
+  assert.equal(v.relevanceTier, 'support');
+  assert.equal(v.disclosed, true);
 });
 
 test('parseVisionVerdict: uncertain and low-confidence soft reject accept disclosed', () => {
@@ -144,7 +147,7 @@ test('extractClipContactSheet: real clip yields a contact image', async (t) => {
 
 // --- Ladder integration via resolveDocumentaryMedia stubs ---
 
-async function resolveOne(dir, { commons, visionInferFn }) {
+async function resolveOne(dir, { commons, visionInferFn, shot: shotOverride = {}, env = undefined }) {
   const projectDir = path.join(dir, 'project');
   fs.mkdirSync(path.join(projectDir, 'public', 'footage'), { recursive: true });
   fs.mkdirSync(path.join(projectDir, 'public', 'images'), { recursive: true });
@@ -155,6 +158,7 @@ async function resolveOne(dir, { commons, visionInferFn }) {
     beat: 'hook', kind: 'video', dur: 240, index: 0,
     query: 'honey badger savanna scent gland close view',
     clipQuery: 'honey badger',
+    ...shotOverride,
   }];
   return documentary.resolveDocumentaryMedia({
     shots, projectDir, workDir,
@@ -165,6 +169,7 @@ async function resolveOne(dir, { commons, visionInferFn }) {
     mediaCheckpointPath: path.join(dir, 'media-checkpoint.json'),
     inputDigest: 'vision-test',
     overrides: {
+      ...(env ? { env } : {}),
       mediaPlan: { youtubeUrls: [] },
       commonsClipFn: commons,
       youtubeClipFn: async () => null,
@@ -324,7 +329,11 @@ test('parseVisionVerdict: on-scene subject+setting+action accepts exact', () => 
   }, 'exact');
   assert.equal(v.decision, 'accept');
   assert.equal(v.sceneMismatch, false);
-  assert.equal(v.relevanceTier, 'on-scene');
+  // Phase 3 tier name is 'exact' ('on-scene' was the binary name;
+  // it survives only behind the support-tier kill-switch).
+  assert.equal(v.relevanceTier, 'exact');
+  assert.equal(v.onScene, true);
+  assert.equal(v.disclosed, false);
 });
 
 const ZOO_UNCERTAIN = visionAnswer({
@@ -396,5 +405,268 @@ test('ladder: nothing on-scene and no subject-only -> disclosed still fallback',
     });
     assert.equal(result.videoShotCount, 0);
     assert.equal(result.mediaReport[0].assetType, 'image');
+  } finally { fs.rmSync(dir, { recursive: true, force: true }); }
+});
+
+// --- Phase 3 (Dec 31): role-aware support tier ---
+
+test('phase3 parse: support aerial/city accepts at once, entity absent, never exact', () => {
+  // Even a model "reject" for the absent named subject is a
+  // support accept when the scene class is honestly shown — the
+  // old binary defect (support footage forced into reject/defer).
+  for (const verdict of ['accept', 'uncertain', 'reject']) {
+    const v = clipVision.parseVisionVerdict({
+      verdict, subjectVisible: false, wrongEntity: false,
+      sceneMatches: true, settingMatches: true, actionMatches: true,
+      badContent: false, confidence: 0.9,
+      reason: 'Aerial city skyline and streets at dusk, no named person',
+      relevanceTier: 'support', entityVisible: false,
+      sceneClassVisible: true, impersonationRisk: false,
+    }, { role: 'support', sceneClass: 'city_place', entity: 'Karachi' });
+    assert.equal(v.decision, 'accept', verdict);
+    assert.equal(v.relevanceTier, 'support', verdict);
+    assert.equal(v.sceneMismatch, false, 'no deferral burn for support');
+    assert.equal(v.disclosed, true);
+    assert.notEqual(v.relevanceTier, 'exact');
+  }
+  // Deterministic fallback: stockOk/generic without an engine role
+  // is support; no hint at all stays anchor (never downgraded).
+  assert.equal(clipVision.visionRoleFor({ stockOk: true }), 'support');
+  assert.equal(clipVision.visionRoleFor({ matchTier: 'generic' }), 'support');
+  assert.equal(clipVision.visionRoleFor({ role: 'evidence', stockOk: true }), 'evidence');
+  assert.equal(clipVision.visionRoleFor({}), 'anchor');
+});
+
+test('phase3 parse: anchor city-only is never exact; confident absence rejects', () => {
+  const cityOnly = clipVision.parseVisionVerdict({
+    verdict: 'uncertain', subjectVisible: false, wrongEntity: false,
+    sceneMatches: true, badContent: false, confidence: 0.6,
+    reason: 'City streets and skyline, singer not visible',
+    entityVisible: false, sceneClassVisible: true, impersonationRisk: false,
+  }, { role: 'anchor', sceneClass: 'person_performance', entity: 'Rihanna' });
+  assert.equal(cityOnly.decision, 'uncertain');
+  assert.equal(cityOnly.relevanceTier, 'uncertain');
+  assert.notEqual(cityOnly.relevanceTier, 'exact');
+  assert.notEqual(cityOnly.relevanceTier, 'support');
+  const confidentAbsent = clipVision.parseVisionVerdict({
+    verdict: 'reject', subjectVisible: false, wrongEntity: false,
+    sceneMatches: true, badContent: false, confidence: 0.9,
+    reason: 'Empty city street, no singer in any frame',
+    entityVisible: false, sceneClassVisible: true,
+  }, { role: 'anchor', sceneClass: 'person_performance', entity: 'Rihanna' });
+  assert.equal(confidentAbsent.decision, 'reject');
+  assert.equal(confidentAbsent.relevanceTier, 'reject');
+});
+
+test('phase3 parse: wrong/impersonating entity and unrelated scene reject; bad content rejects', () => {
+  const impersonating = clipVision.parseVisionVerdict({
+    verdict: 'accept', subjectVisible: true, wrongEntity: true,
+    sceneMatches: true, badContent: false, confidence: 0.9,
+    reason: 'A different named singer dominates every frame',
+    entityVisible: false, sceneClassVisible: true, impersonationRisk: true,
+  }, { role: 'support', sceneClass: 'city_place', entity: 'Rihanna' });
+  assert.equal(impersonating.decision, 'reject');
+  const unrelated = clipVision.parseVisionVerdict({
+    verdict: 'reject', subjectVisible: false, wrongEntity: false,
+    sceneMatches: false, badContent: false, confidence: 0.9,
+    reason: 'Underwater coral reef, no city at all',
+    entityVisible: false, sceneClassVisible: false,
+  }, { role: 'support', sceneClass: 'city_place' });
+  assert.equal(unrelated.decision, 'reject');
+  const titleCard = clipVision.parseVisionVerdict({
+    verdict: 'accept', subjectVisible: false, wrongEntity: false,
+    sceneMatches: true, badContent: true, confidence: 0.9,
+    reason: 'Title card over a city photo',
+    entityVisible: false, sceneClassVisible: true,
+  }, { role: 'support', sceneClass: 'city_place' });
+  assert.equal(titleCard.decision, 'reject');
+  // Small watermark on honest support footage is not bad content.
+  const watermark = clipVision.parseVisionVerdict({
+    verdict: 'reject', subjectVisible: false, wrongEntity: false,
+    sceneMatches: true, badContent: true, confidence: 0.9,
+    reason: 'Aerial Karachi streets, small channel watermark in corner',
+    entityVisible: false, sceneClassVisible: true,
+  }, { role: 'support', sceneClass: 'city_place' });
+  assert.equal(watermark.decision, 'accept');
+  assert.equal(watermark.relevanceTier, 'support');
+});
+
+test('phase3 parse: zoo subject-only, evidence aerial subject-only, uncertain disclosed', () => {
+  const zoo = clipVision.parseVisionVerdict({
+    verdict: 'accept', subjectVisible: true, wrongEntity: false,
+    sceneMatches: false, settingMatches: false, actionMatches: false,
+    badContent: false, confidence: 0.9,
+    reason: 'Polar bear in a zoo enclosure on dirt, not Arctic sea ice',
+    entityVisible: true, sceneClassVisible: false,
+  }, { role: 'anchor', sceneClass: 'wildlife', entity: 'polar bear' });
+  assert.equal(zoo.decision, 'uncertain');
+  assert.equal(zoo.sceneMismatch, true);
+  assert.equal(zoo.relevanceTier, 'subject-only');
+  // Evidence: generic aerial city does not verify "this is Karachi".
+  const evidence = clipVision.parseVisionVerdict({
+    verdict: 'accept', subjectVisible: false, wrongEntity: false,
+    sceneMatches: true, badContent: false, confidence: 0.8,
+    reason: 'Generic aerial city, not verifiably Karachi',
+    entityVisible: false, sceneClassVisible: true,
+  }, { role: 'evidence', sceneClass: 'city_place', entity: 'Karachi' });
+  assert.equal(evidence.decision, 'uncertain');
+  assert.equal(evidence.sceneMismatch, true);
+  assert.equal(evidence.relevanceTier, 'subject-only');
+  const ambiguous = clipVision.parseVisionVerdict({
+    verdict: 'uncertain', subjectVisible: false, wrongEntity: false,
+    sceneMatches: false, badContent: false, confidence: 0.4,
+    reason: 'Small animal unclear between frames',
+  }, { role: 'anchor', sceneClass: 'wildlife', entity: 'honey badger' });
+  assert.equal(ambiguous.decision, 'uncertain');
+  assert.equal(ambiguous.relevanceTier, 'uncertain');
+  assert.equal(ambiguous.disclosed, true);
+});
+
+test('phase3 parse: legacy verdict shape preserved; kill-switch restores binary', () => {
+  // Old-shape answers (no Phase 3 fields) parse with derived flags.
+  const legacyExact = clipVision.parseVisionVerdict({
+    verdict: 'accept', subjectVisible: true, wrongEntity: false,
+    sceneMatches: true, badContent: false, confidence: 0.9, reason: 'badger digging',
+  }, 'exact');
+  assert.equal(legacyExact.decision, 'accept');
+  assert.equal(legacyExact.relevanceTier, 'exact');
+  const legacyReject = clipVision.parseVisionVerdict({
+    verdict: 'reject', subjectVisible: false, wrongEntity: true,
+    sceneMatches: true, badContent: false, confidence: 0.95, reason: 'elephant',
+  }, 'exact');
+  assert.equal(legacyReject.decision, 'reject');
+  // Kill-switch: binary exact/generic, 'on-scene' relevance.
+  const off = clipVision.parseVisionVerdict({
+    verdict: 'accept', subjectVisible: false, wrongEntity: false,
+    sceneMatches: true, badContent: false, confidence: 0.9, reason: 'savanna',
+  }, { role: 'support', sceneClass: 'nature_landscape', stockOk: true, supportTier: false });
+  assert.equal(off.decision, 'accept');
+  assert.equal(off.tier, 'generic');
+  assert.equal(off.relevanceTier, 'on-scene');
+  assert.equal(clipVision.supportTierEnabled({ MUSE_DOCUMENTARY_VISION_SUPPORT_TIER: '0' }), false);
+  assert.equal(clipVision.supportTierEnabled({}), true);
+});
+
+test('phase3 prompt+schema: role criteria blocks and new fields', () => {
+  const textOf = (msgs) => msgs[1].content[0].text;
+  const support = textOf(clipVision.buildVisionMessages({
+    tier: 'support', role: 'support', sceneClass: 'city_place', entity: 'Karachi',
+    clipQuery: 'Karachi aerial', query: 'aerial view of Karachi', title: 'x', contactPath: '/tmp/c.jpg',
+  }));
+  assert.ok(support.includes('need not appear'));
+  assert.ok(support.includes('relevanceTier "support"'));
+  assert.ok(support.includes('impersonationRisk'));
+  const anchor = textOf(clipVision.buildVisionMessages({
+    tier: 'exact', role: 'anchor', sceneClass: 'wildlife', entity: 'polar bear',
+    clipQuery: 'polar bear hunting', query: 'polar bear hunting seal', title: 'x', contactPath: '/tmp/c.jpg',
+  }));
+  assert.ok(anchor.includes('zoo enclosure'));
+  assert.ok(anchor.includes('never an exact accept'));
+  const evidence = textOf(clipVision.buildVisionMessages({
+    tier: 'exact', role: 'evidence', sceneClass: 'city_place', entity: 'Karachi',
+    clipQuery: 'Karachi', query: 'Karachi skyline', title: 'x', contactPath: '/tmp/c.jpg',
+  }));
+  assert.ok(evidence.includes('EVIDENCE'));
+  assert.ok(evidence.includes('subject-only'));
+  const props = clipVision.VISION_SCHEMA.json_schema.schema.properties;
+  for (const f of ['relevanceTier', 'entityVisible', 'sceneClassVisible', 'impersonationRisk']) {
+    assert.ok(props[f], `schema field ${f}`);
+  }
+});
+
+test('phase3 verify: timeout unverified disclosed; cache key separates roles', async () => {
+  const timeoutCtx = stubCtx(async () => { throw new Error('vision inference timed out after 60000ms'); });
+  const timedOut = await clipVision.verifyLandedClipVision({
+    clipFile: '/tmp/shot.mp4', clipQuery: 'Karachi aerial', source: 'x',
+    role: 'support', sceneClass: 'city_place', entity: 'Karachi', ctx: timeoutCtx,
+  });
+  assert.equal(timedOut.decision, 'unverified');
+  assert.equal(timedOut.relevanceTier, 'unverified');
+  assert.equal(timedOut.disclosed, true);
+
+  let calls = 0;
+  const ctx = stubCtx(async () => {
+    calls += 1;
+    return visionAnswer({
+      verdict: 'accept', subjectVisible: false, wrongEntity: false,
+      sceneMatches: true, badContent: false, confidence: 0.9,
+      reason: 'aerial city', relevanceTier: 'support',
+      entityVisible: false, sceneClassVisible: true, impersonationRisk: false,
+    });
+  });
+  const base = {
+    clipFile: '/tmp/shot.mp4', clipQuery: 'Karachi aerial',
+    source: 'https://commons.example/karachi-aerial', windowStartSec: 0, ctx,
+  };
+  const asSupport = await clipVision.verifyLandedClipVision({ ...base, role: 'support', sceneClass: 'city_place', entity: 'Karachi' });
+  assert.equal(asSupport.relevanceTier, 'support');
+  const asAnchor = await clipVision.verifyLandedClipVision({ ...base, role: 'anchor', sceneClass: 'person_performance', entity: 'Rihanna' });
+  assert.equal(calls, 2, 'same window, different role must not serve the cached support verdict');
+  assert.notEqual(asAnchor.relevanceTier, 'support');
+  const again = await clipVision.verifyLandedClipVision({ ...base, role: 'support', sceneClass: 'city_place', entity: 'Karachi' });
+  assert.equal(again.cached, true);
+  assert.equal(calls, 2);
+});
+
+const SUPPORT_AERIAL = visionAnswer({
+  verdict: 'reject', subjectVisible: false, wrongEntity: false,
+  sceneMatches: true, settingMatches: true, actionMatches: true,
+  badContent: false, confidence: 0.9,
+  reason: 'Aerial city skyline and streets, named subject absent',
+  relevanceTier: 'support', entityVisible: false,
+  sceneClassVisible: true, impersonationRisk: false,
+});
+
+test('phase3 ladder: support city clip accepts at once disclosed, not exact, no deferral', async () => {
+  const dir = tmp();
+  try {
+    let commonsCalls = 0;
+    const result = await resolveOne(dir, {
+      shot: {
+        query: 'aerial view of Karachi city skyline', clipQuery: 'Karachi aerial',
+        stockOk: true, role: 'support', sceneClass: 'city_place', entity: 'Karachi',
+      },
+      commons: async (query, clipFile) => {
+        commonsCalls += 1;
+        fs.writeFileSync(clipFile, Buffer.alloc(2048, 1));
+        // Fetched at the exact rung — vision tier must still win.
+        return { source: 'https://commons.example/karachi-aerial', title: 'Karachi aerial', matchTier: 'exact', provider: 'commons' };
+      },
+      visionInferFn: async () => SUPPORT_AERIAL,
+    });
+    assert.equal(result.videoShotCount, 1);
+    assert.equal(commonsCalls, 1, 'support accepts at once — no next-candidate/deferral burn');
+    const report = result.mediaReport[0];
+    assert.equal(report.matchTier, 'support', 'never labelled exact');
+    assert.equal(report.visionTier, 'support');
+    assert.equal(report.vision.relevanceTier, 'support');
+    assert.equal(report.role, 'support');
+    assert.ok(report.clipAttempts.some((a) => a.outcome.includes('support tier accept (DISCLOSED')));
+  } finally { fs.rmSync(dir, { recursive: true, force: true }); }
+});
+
+test('phase3 ladder: anchor city-only lands uncertain disclosed, never exact/support', async () => {
+  const dir = tmp();
+  try {
+    const result = await resolveOne(dir, {
+      shot: {
+        query: 'Rihanna concert performance stage', clipQuery: 'Rihanna concert',
+        role: 'anchor', sceneClass: 'person_performance', entity: 'Rihanna',
+      },
+      commons: async (query, clipFile) => {
+        fs.writeFileSync(clipFile, Buffer.alloc(2048, 1));
+        return { source: 'https://commons.example/city', title: 'City streets', matchTier: 'exact', provider: 'commons' };
+      },
+      visionInferFn: async () => visionAnswer({
+        verdict: 'uncertain', subjectVisible: false, wrongEntity: false,
+        sceneMatches: true, badContent: false, confidence: 0.6,
+        reason: 'City streets, singer not visible',
+        entityVisible: false, sceneClassVisible: true, impersonationRisk: false,
+      }),
+    });
+    assert.equal(result.videoShotCount, 1);
+    const report = result.mediaReport[0];
+    assert.equal(report.matchTier, 'uncertain');
+    assert.equal(report.vision.relevanceTier, 'uncertain');
   } finally { fs.rmSync(dir, { recursive: true, force: true }); }
 });
