@@ -34,6 +34,7 @@ const graphicIntensity = require('../lib/graphicIntensity');
 const { resolveGenreStyle } = require('../lib/genreStyle');
 const clipVision = require('../lib/clipVision');
 const mediaSpeed = require('../lib/mediaSpeed');
+const mediaQueryEngine = require('../lib/mediaQueryEngine');
 const {
   SCENE_LAYOUTS,
   SAFE_ZONES,
@@ -199,6 +200,9 @@ const SHOTS_PLAN_SCHEMA = {
               quote: { type: 'string' },
               sourceStartSec: { type: 'number' },
               stockOk: { type: 'boolean' },
+              entity: { type: 'string' },
+              sceneClass: { type: 'string', enum: mediaQueryEngine.SCENE_CLASSES },
+              role: { type: 'string', enum: mediaQueryEngine.ROLES },
               title: { type: 'string' },
               sub: { type: 'string' },
               callout: { type: 'string' },
@@ -478,6 +482,7 @@ function buildShotsPlanMessages({ title, scriptText, voiceDurationSec, targetDur
     '10. EVERY SHOT CARRIES A SHORT CLIP QUERY (`clipQuery`) — MAXIMIZE COMMONS + YOUTUBE CLIPS (Dec 29 order): every shot (video AND image — code promotes image shots to clip attempts, intro first) MUST include `clipQuery`: a 2-4 word subject-only noun phrase a Wikimedia Commons video search can match literally (e.g. "Hindenburg disaster", "steam locomotive", "honey badger", "rotary snowplow"). NOT the long archival-photo sentence in `query` — Commons search ANDs terms and long sentences return nothing. Name the subject, not the viewpoint: no "close detail study", no dates unless the date is the subject. NOUN-FIRST, never adjective-first: "shelf display" not "premium shelf", "studio microphone" not "empty studio", "procession crowd" not "royal procession" — Commons returns junk for adjective head words. WISE COMMONS USE: Commons holds little exact-entity footage for most subjects, so for supporting/atmosphere beats write the SUBJECT CLASS a generic Commons clip can honestly show (`clipQuery: "savanna wildlife"`, `"snowplow train"`, `"ocean storm waves"`, `stockOk: true`) — generic Commons clips are explicitly allowed when the scene class matches. For entity/evidence beats keep the entity name first and `stockOk` unset — a generic clip must never impersonate a named entity, person, or event. Vary clipQuery across shots (subject + action/setting word) instead of repeating one phrase — repeated queries return the same one file. Do NOT invent YouTube URLs: `sourceUrl` only when you genuinely know an official trailer / Creative Commons / free-stock direct watch URL for this exact subject — otherwise omit it entirely; a separate FOOTAGE POOL research stage finds real URLs per subject cluster, and a fabricated ID wastes the rung. Never a search/channel/playlist/Shorts URL.',
     '11. SOUNDBITES — PAUSE THE NARRATION FOR THE PERSON\'S OWN VOICE: when the narration centers on a named person with a known public speech/interview moment (a president, athlete, founder, witness), plan 1 soundbite per ~3 minutes (max 3, never shot 0 or the closing shot) where the voiceover pauses and the viewer hears 3-5 seconds of that person speaking. Mark it `soundbite: true`, `kind: "video"`, `durationSec` 3-5, `speaker` = the person, `quote` = the short words/topic of the moment (only if known — never invent a quote), `query` = "<speaker> <event> speech", `sourceUrl` = a direct official/news/Creative Commons speech video, and `sourceStartSec` = the verified second where the line starts (omit if not verified). ONLY where the script is relevant to it: the narration sentence before it must be a complete lead-in that introduces the person or the claim and ends cleanly, and the sentence after must resume as a complete sentence — the voiceover NEVER pauses mid-sentence for a clip, and a soundbite is never decoration where the script does not call for the person\'s own voice. No soundbite when no real speech moment exists — never force one, never use a reaction/commentary channel.',
     '12. GENERAL STOCK SUPPORT (`stockOk`): mark `stockOk: true` on supporting/atmosphere shots (image or video) where a general Pexels/Pixabay-style stock photo would serve (city, crowd, office, weather, hands, machinery). Entity/evidence shots stay specific and `stockOk` unset.',
+    '13. MEDIA HINTS (every shot): `entity` = the named person/place/event/species the shot is about, copied from the narration/title (never invented; empty for pure atmosphere), `sceneClass` = the scene nature (person_speech, person_performance, person_event, person_portrait, city_place, historical_event, wildlife, nature_landscape, engineering_machine, product_brand, crime_evidence, sport_action, tech_product, crowd_event, generic_support, abstract_concept), `role` = anchor (named entity is the subject) / evidence (specific place/object/document the claim rests on) / support (honest generic scene class serves — mark these stockOk too). A smart query stage turns these hints into title-style search queries per scene, so mark them honestly.',
   ].filter(Boolean).join('\n');
 
   const refs = Array.isArray(channel?.scriptReferences)
@@ -702,6 +707,9 @@ function normalizeShots(rawShots, totalFrames, opts = {}) {
       sourceStartSec: Number.isFinite(Number(shot.sourceStartSec)) && Number(shot.sourceStartSec) > 0
         ? Number(shot.sourceStartSec) : 0,
       stockOk: Boolean(shot.stockOk),
+      entity: String(shot.entity || '').trim().slice(0, 60),
+      sceneClass: mediaQueryEngine.SCENE_CLASSES.includes(shot.sceneClass) ? shot.sceneClass : '',
+      role: mediaQueryEngine.ROLES.includes(shot.role) ? shot.role : '',
       title: String(shot.title || 'DOCUMENTARY').trim().slice(0, 80),
       sub: String(shot.sub || '').trim().slice(0, 140),
       callout: String(shot.callout || '').trim().slice(0, 24),
@@ -3192,8 +3200,9 @@ async function fetchCommonsClipPdf(query, destPath, rawStem, clipDur, ctx, opts 
   // Commons probe already returned zero gate-passing candidates in
   // this build is not re-probed on every later shot — straight to
   // YouTube. Cross-job cache is Phase 5.
-  const negativeKey = mediaSpeed.cleanClipWords(clipQuery.split(/\s+/).filter(Boolean))
-    .slice(0, 2).join(' ').toLowerCase();
+  const negativeKey = mediaSpeed.cleanClipWords(
+    String(opts.commonsQuery || clipQuery).split(/\s+/).filter(Boolean),
+  ).slice(0, 2).join(' ').toLowerCase();
   const negativeSet = ctx.commonsNegativeEntities || (ctx.commonsNegativeEntities = new Set());
   if (ladderV2 && maxSearches <= 1 && negativeKey && negativeSet.has(negativeKey)) {
     telemetry.commonsSkippedKnownEmpty += 1;
@@ -3204,6 +3213,9 @@ async function fetchCommonsClipPdf(query, destPath, rawStem, clipDur, ctx, opts 
     clipQuery, query, allowGeneric, maxSearches, ladderV2,
     sceneClassTokens: CLIP_SCENE_CLASS_TOKENS,
     synonyms: CLIP_SUBJECT_SYNONYMS, dropWords: CLIP_QUERY_DROP_WORDS,
+    // Phase 2: validated smart commonsQuery (1-2 words) searched
+    // first; Phase 1 ladder angles follow inside the lane budget.
+    seedQuery: String(opts.commonsQuery || '').trim(),
   });
   const pool = new Map();
   let searches = 0;
@@ -3794,8 +3806,8 @@ async function fetchStillPdf(rawQuery, destStem, ctx) {
   const query = envFlag('MUSE_DOCUMENTARY_STILL_QUERY_CLEAN', true, ctx.env || process.env)
     ? mediaSpeed.cleanStillQuery(rawQuery, {
       role: ctx.clipRole || '', stockOk: Boolean(ctx.stockOk),
-      keepTokens: [ctx.clipQuery || ''],
-      entityTokens: [job?.title || '', ctx.speaker || ''],
+      keepTokens: [ctx.clipQuery || '', ctx.commonsQuery || ''],
+      entityTokens: [job?.title || '', ctx.speaker || '', ctx.entity || ''],
       stripLeadingWords: (() => {
         const first = String(rawQuery || '').trim().split(/\s+/)[0] || '';
         const franchise = franchiseInSignal(first.toLowerCase());
@@ -4306,9 +4318,10 @@ async function resolveDocumentaryMedia({
     // restores the single global ladder (3-search cap still applies
     // unless the ladder kill-switch is also off).
     const balanceLanes = envFlag('MUSE_DOCUMENTARY_BALANCE_LANES', true, ctx.env || process.env);
-    const lane = balanceLanes
-      ? mediaSpeed.mediaLaneFor({ genreId: ctx.genreId, shot, zone: shot.clipZone || '' })
-      : { id: 'legacy', role: mediaSpeed.deriveShotRole(shot), commonsMaxSearches: 3, ytFirst: false, genericAllowed: true };
+    const lane = !balanceLanes
+      ? { id: 'legacy', role: mediaSpeed.deriveShotRole(shot), commonsMaxSearches: 3, ytFirst: false, genericAllowed: true }
+      : (mediaQueryEngine.laneForSmartShot({ genreId: ctx.genreId, shot, zone: shot.clipZone || '' })
+        || mediaSpeed.mediaLaneFor({ genreId: ctx.genreId, shot, zone: shot.clipZone || '' }));
     const hasResearchedUrls = Boolean(
       normalizeYoutubeVideoId(shot.sourceUrl || '')
       || (Array.isArray(shot.sourceUrls) && shot.sourceUrls.some((u) => normalizeYoutubeVideoId(u || '')))
@@ -4324,6 +4337,14 @@ async function resolveDocumentaryMedia({
       speaker: shot.speaker || '', query, quote: shot.quote || '',
       clipQuery: shot.clipQuery || deriveClipQuery(shot),
       stockOk: Boolean(shot.stockOk),
+      // Phase 2 smart-query fields (absent under the kill-switch /
+      // old checkpoints — every rung falls back deterministically).
+      entity: shot.entity || '',
+      sceneClass: shot.sceneClass || '',
+      role: shot.role || lane.role,
+      commonsQuery: shot.commonsQuery || '',
+      stillQuery: shot.stillQuery || '',
+      youtubeQuery: shot.youtubeQuery || '',
       clipRole: shot.clipRole || lane.role,
       lane: lane.id,
       commonsMaxSearches: lane.commonsMaxSearches,
@@ -4693,7 +4714,7 @@ async function resolveDocumentaryMedia({
     if (shot.kind === 'video' && shot.stockOk && !shot.soundbite) {
       try {
         const stockFn = overrides.stockVideoFn || fetchStockVideoPdf;
-        const fetched = await attemptRung('stock-video', (rungSig) => stockFn(clipOpts.clipQuery || query, clipFile, rawStem, clipDur, rungSig ? { ...ctx, signal: rungSig } : ctx, clipOpts));
+        const fetched = await attemptRung('stock-video', (rungSig) => stockFn(clipOpts.commonsQuery || clipOpts.clipQuery || query, clipFile, rawStem, clipDur, rungSig ? { ...ctx, signal: rungSig } : ctx, clipOpts));
         if (fetched) {
           recordAttempt('stock-video', fetched.source, 'landed');
           return videoAsset(fetched);
@@ -4839,7 +4860,7 @@ async function resolveDocumentaryMedia({
       const imgStem = path.join(projectDir, 'public', 'images', `shot-${i + 1}-pass${pass}`);
       const stillDeadlineMs = Math.min(90000, Math.max(30000, (budgets.stillSearchTimeoutMs || 30000) + (budgets.stillDownloadTimeoutMs || 30000) + 15000));
       const still = await withPdfDeadline(
-        (stillSig) => stillFn(query, imgStem, { ...ctx, signal: stillSig || ctx.signal, stockOk: Boolean(shot.stockOk), clipRole: clipOpts.clipRole, clipQuery: clipOpts.clipQuery, speaker: shot.speaker || '' }),
+        (stillSig) => stillFn(clipOpts.stillQuery || query, imgStem, { ...ctx, signal: stillSig || ctx.signal, stockOk: Boolean(shot.stockOk), clipRole: clipOpts.clipRole, clipQuery: clipOpts.clipQuery, commonsQuery: clipOpts.commonsQuery, entity: clipOpts.entity, sceneClass: clipOpts.sceneClass, speaker: shot.speaker || '' }),
         stillDeadlineMs,
         'still',
         ctx.signal
@@ -5185,6 +5206,11 @@ async function resolveDocumentaryMedia({
     tierV2, commons: mediaTelemetry,
     mediaMinutes: Math.round(((Date.now() - mediaStartedAtMs) / 60000) * 10) / 10,
     zoneDurationShare, zoneRates: mediaSpeed.clipZoneRates(process.env),
+    querySources: shots.reduce((acc, sh) => {
+      const src = sh.smartQuerySource || 'none';
+      acc[src] = (acc[src] || 0) + 1;
+      return acc;
+    }, {}),
   }));
   return {
     resolvedShots,
@@ -5818,6 +5844,7 @@ const MEDIA_RESEARCH_SCHEMA = {
             properties: {
               cluster: { type: 'number' },
               query: { type: 'string' },
+              queries: { type: 'array', items: { type: 'string' } },
               urls: {
                 type: 'array',
                 items: {
@@ -5854,6 +5881,21 @@ function clusterVideoShots(shots, maxClusters = 24) {
     if (shot.kind !== 'video' || shot.soundbite) return;
     const clipQuery = shot.clipQuery || deriveClipQuery(shot);
     const tokens = distinctive(clipQuery);
+    // Phase 2: clusters key on (entity, sceneClass) when the smart
+    // engine supplied them — same subject + same scene nature
+    // shares one research supply; token overlap is the fallback
+    // for kill-switch / old-checkpoint shots. Mega-cluster guard
+    // (<=24 shots) unchanged.
+    const smartKey = (shot.entity || shot.sceneClass)
+      ? `${String(shot.entity || '').toLowerCase()}|${shot.sceneClass || ''}` : '';
+    if (smartKey) {
+      const existing = clusters.find((c) => c.smartKey === smartKey && c.shotIndices.length < 24);
+      if (existing) { existing.shotIndices.push(i); return; }
+      if (clusters.length < maxClusters) {
+        clusters.push({ clipQuery, tokens, shotIndices: [i], firstShot: i, smartKey });
+        return;
+      }
+    }
     let best = null;
     for (const c of clusters) {
       if (c.shotIndices.length >= 24) continue;
@@ -5883,8 +5925,23 @@ function clusterVideoShots(shots, maxClusters = 24) {
   // shot stockOk) need >=2 title-token hits; anchor clusters need
   // the entity (first distinctive) token in the title.
   for (const c of clusters) {
-    c.support = c.shotIndices.every((i) => Boolean(shots[i]?.stockOk));
-    c.entityToken = [...c.tokens][0] || '';
+    const first = shots[c.shotIndices[0]] || {};
+    c.entity = String(first.entity || '');
+    c.sceneClass = String(first.sceneClass || '');
+    c.role = String(first.role || '');
+    c.zones = [...new Set(c.shotIndices.map((i) => shots[i]?.clipZone).filter(Boolean))];
+    // Supplied smart queries, distinct, primary angles first — the
+    // researcher must use these VERBATIM (search 1 = youtubeQuery,
+    // search 2 = youtubeQueryAlt).
+    c.suppliedQueries = [...new Set([
+      ...c.shotIndices.map((i) => String(shots[i]?.youtubeQuery || '').trim()),
+      ...c.shotIndices.map((i) => String(shots[i]?.youtubeQueryAlt || '').trim()),
+    ].filter(Boolean))].slice(0, 4);
+    c.support = c.shotIndices.every((i) => Boolean(shots[i]?.stockOk) || shots[i]?.role === 'support');
+    // Anchor gate token: entity surname/last token when known
+    // (stronger bearer check), else first distinctive token.
+    const entityTokens = c.entity.toLowerCase().split(/[^a-z0-9]+/).filter(Boolean);
+    c.entityToken = entityTokens[entityTokens.length - 1] || [...c.tokens][0] || '';
   }
   return clusters;
 }
@@ -5896,7 +5953,15 @@ function clusterVideoShots(shots, maxClusters = 24) {
 // whole URLs, so want ~1 URL per 2 shots, cap 12.
 function researchUrlsWanted(cluster) {
   const n = Array.isArray(cluster?.shotIndices) ? cluster.shotIndices.length : Number(cluster) || 0;
-  return Math.max(4, Math.min(12, 3 + Math.ceil(n / 2)));
+  // Phase 2 zone-aimed supply (plan §2/§3): intro clusters keep
+  // ~1 URL/2 attempted shots cap 12, mid cap 8, end-only clusters
+  // cap 2 (cheap end attempts prefer already-supplied URLs; no
+  // fresh research supply is allocated to the tail). Legacy
+  // clusters without zone info keep the Phase 1 formula.
+  const zones = Array.isArray(cluster?.zones) ? cluster.zones : [];
+  if (zones.length && zones.every((z) => z === 'end')) return 2;
+  const cap = zones.length && !zones.includes('intro') ? 8 : 12;
+  return Math.max(4, Math.min(cap, 3 + Math.ceil(n / 2)));
 }
 
 async function researchMediaPlan({ job, shots, workDir, signal, inferFn, onProgress }) {
@@ -5913,10 +5978,21 @@ async function researchMediaPlan({ job, shots, workDir, signal, inferFn, onProgr
   const videoShots = clusters.reduce((n, c) => n + c.shotIndices.length, 0);
   if (videoShots < 6 || !clusters.length) return { skipped: `only ${videoShots} video shots` };
   const urlsWanted = researchUrlsWanted;
-  const clusterLines = clusters.map((c, i) =>
-    `${i}. Subject: "${c.clipQuery}" (${c.shotIndices.length} shot(s), want ${urlsWanted(c)} URLs, e.g. "${String(shots[c.shotIndices[0]]?.query || '').slice(0, 100)}")`);
+  // Phase 2: clusters carry supplied smart queries (title-style,
+  // subject-nature). The researcher uses them VERBATIM — search 1
+  // = youtubeQuery, search 2 = youtubeQueryAlt — and returns the
+  // exact queries used per cluster; a researcher-invented query is
+  // logged as a deviation, never silently accepted. Clusters
+  // without supplied queries (kill-switch/old checkpoint) keep
+  // the Phase 1 short-general instruction.
+  const clusterLine = (c, i, want) => `${i}. Subject: "${c.clipQuery}"`
+    + `${c.entity ? ` entity="${c.entity}"` : ''}${c.sceneClass ? ` class=${c.sceneClass}` : ''}${c.role ? ` role=${c.role}` : ''}`
+    + ` (${c.shotIndices.length} shot(s), want ${want} URLs`
+    + `${c.suppliedQueries?.length ? `, SEARCH VERBATIM: 1) "${c.suppliedQueries[0]}"${c.suppliedQueries[1] ? ` 2) "${c.suppliedQueries[1]}"` : ''}` : ''}`
+    + `, e.g. "${String(shots[c.shotIndices[0]]?.query || '').slice(0, 100)}")`;
+  const clusterLines = clusters.map((c, i) => clusterLine(c, i, urlsWanted(c)));
   const instructions = [
-    'You are the media researcher for a documentary build. Use your web search tool (browser.search) — TWO searches per subject cluster below with different short angles (e.g. "cheetah sprinting footage" then "cheetah hunt documentary") — to find real YouTube videos of that subject. Use SHORT GENERAL search queries only: subject + "footage" or "documentary" — never long scene sentences. Return the first exact query you used per cluster in the "query" field so it is auditable. Fill the requested URL count per cluster with DISTINCT videos; under-supply starves the build.',
+    'You are the media researcher for a documentary build. Use your web search tool (browser.search) — TWO searches per subject cluster below — to find real YouTube videos of that subject. Where a cluster says SEARCH VERBATIM, use those exact supplied queries as search 1 and search 2, word for word, no rewriting, no added words: they are title-style queries written for this subject (e.g. "Ben Shapiro university speech", "Karachi streets", "1965 war raw footage"). Where no supplied query is given, use SHORT GENERAL search queries only: subject + "footage" or "documentary" — never long scene sentences. Return the exact queries you used per cluster in the "queries" array (and the first in "query") so they are auditable. Fill the requested URL count per cluster with DISTINCT videos; under-supply starves the build.',
     'Return ONLY direct YouTube watch URLs copied verbatim from search results, with the exact video title and channel name from the result. NEVER invent, guess, or reconstruct a video ID or URL from memory — a fabricated URL is worse than none. An empty urls list for a cluster is a valid, honest answer.',
     'Prefer official, archive, news, Creative Commons, or free-stock footage of the actual subject, ideally under 10 minutes long (shorter downloads faster). No Shorts, no playlists, no channel pages, no reaction/commentary videos.',
     'Reply with ONLY schema-valid JSON. Never call OpenRouter.',
@@ -5956,11 +6032,26 @@ async function researchMediaPlan({ job, shots, workDir, signal, inferFn, onProgr
   let returned = 0;
   let dropped = 0;
   const droppedByReason = { invalid: 0, negative: 0, 'weak-title': 0 };
+  const usedQueriesByCluster = clusters.map(() => []);
+  const queryDeviationByCluster = clusters.map(() => false);
   const absorb = (data, passLabel) => {
     for (const entry of data?.clusters || []) {
       const cluster = clusters[Number(entry?.cluster)];
       if (!cluster) continue;
       const urls = clusterUrls[Number(entry.cluster)];
+      const usedQueries = [...new Set([
+        ...(Array.isArray(entry.queries) ? entry.queries : []),
+        entry.query,
+      ].map((q) => String(q || '').trim()).filter(Boolean))];
+      for (const q of usedQueries) {
+        if (!usedQueriesByCluster[Number(entry.cluster)].includes(q)) {
+          usedQueriesByCluster[Number(entry.cluster)].push(q);
+        }
+      }
+      const suppliedFirst = String(cluster.suppliedQueries?.[0] || '').trim().toLowerCase();
+      const deviation = Boolean(suppliedFirst && usedQueries.length
+        && !usedQueries.some((q) => q.toLowerCase() === suppliedFirst));
+      if (deviation) queryDeviationByCluster[Number(entry.cluster)] = true;
       let added = 0;
       for (const item of Array.isArray(entry.urls) ? entry.urls : []) {
         returned += 1;
@@ -5968,10 +6059,22 @@ async function researchMediaPlan({ job, shots, workDir, signal, inferFn, onProgr
         const id = normalizeYoutubeVideoId(url);
         if (!id || seenIds.has(id) || /\/shorts\//.test(url)) { dropped += 1; droppedByReason.invalid += 1; continue; }
         const title = String(item?.title || '').trim();
-        if (!title || clipTitleHasNegativeSignal(title, cluster.clipQuery)) { dropped += 1; droppedByReason.negative += 1; continue; }
+        // Negative gate reads the supplied smart queries too, so a
+        // title matching the query's own words (e.g. "interview")
+        // is not dropped for the word the query itself asked for.
+        const gateQueryText = `${cluster.clipQuery} ${(cluster.suppliedQueries || []).join(' ')} ${cluster.entity || ''}`;
+        if (!title || clipTitleHasNegativeSignal(title, gateQueryText)) { dropped += 1; droppedByReason.negative += 1; continue; }
         const titleTokens = clipGateTokens(title);
-        const subjectTokens = [...clipGateTokens(cluster.clipQuery)]
-          .filter((w) => !GENERIC_CLIP_TOKENS.has(w));
+        // Subject tokens: clipQuery + supplied smart-query tokens +
+        // entity (Phase 2) — an on-subject title the mechanical
+        // clipQuery gate dropped ("Perfume Bottles Display" for
+        // clipQuery "fragrance shelf") now supplies; haul/review
+        // junk still dies on the negative gate above.
+        const subjectTokens = [...new Set([
+          ...clipGateTokens(cluster.clipQuery),
+          ...clipGateTokens((cluster.suppliedQueries || []).join(' ')),
+          ...clipGateTokens(cluster.entity || ''),
+        ])].filter((w) => !GENERIC_CLIP_TOKENS.has(w));
         const hits = subjectTokens.filter((w) => clipTokenHits(w, titleTokens));
         // Phase 1 gate: generic/support clusters need >=2 subject
         // tokens in the title (today >=1 let haul junk pass on one
@@ -5985,7 +6088,7 @@ async function researchMediaPlan({ job, shots, workDir, signal, inferFn, onProgr
         added += 1;
         if (urls.length >= urlsWanted(cluster)) break;
       }
-      log.info(`[documentary] Media research${passLabel} cluster ${entry.cluster} query "${String(entry.query || '(not returned)').slice(0, 80)}" -> +${added} URL(s), cluster total ${urls.length}/${urlsWanted(cluster)}: ${urls.map((u) => u.title.slice(0, 60)).join(' | ')}`);
+      log.info(`[documentary] Media research${passLabel} cluster ${entry.cluster} supplied=${JSON.stringify(cluster.suppliedQueries || [])} used=${JSON.stringify(usedQueries)}${deviation ? ' QUERY-DEVIATION (researcher did not use the supplied query verbatim)' : ''} -> +${added} URL(s), cluster total ${urls.length}/${urlsWanted(cluster)}: ${urls.map((u) => u.title.slice(0, 60)).join(' | ')}`);
     }
   };
   absorb(reply.data, '');
@@ -5995,17 +6098,19 @@ async function researchMediaPlan({ job, shots, workDir, signal, inferFn, onProgr
   // research call for under-filled clusters only, different
   // query angles, fail-open — supply shortfall must not fail
   // or stall the job, but it must not be accepted silently.
-  const underFilled = clusters.map((c, i) => ({ c, i })).filter(({ c, i }) => clusterUrls[i].length < urlsWanted(c));
+  const underFilled = clusters.map((c, i) => ({ c, i }))
+    .filter(({ c, i }) => clusterUrls[i].length < urlsWanted(c)
+      && !(c.zones?.length && c.zones.every((z) => z === 'end')));
   if (underFilled.length && supplied < Math.ceil(videoShots * 0.6)) {
     try {
       const retryLines = underFilled.map(({ c, i }) =>
-        `${i}. Subject: "${c.clipQuery}" (${c.shotIndices.length} shot(s), want ${urlsWanted(c) - clusterUrls[i].length} MORE URLs, e.g. "${String(shots[c.shotIndices[0]]?.query || '').slice(0, 100)}")`);
+        clusterLine(c, i, urlsWanted(c) - clusterUrls[i].length));
       log.info(`[documentary] Media research second pass: ${supplied} URL(s) for ${videoShots} video shot(s) is under-supply — re-asking ${underFilled.length} cluster(s) with fresh query angles`);
       const retry = await inferWithMuse({
         operation: 'documentary_media_research',
         kind: 'text',
         messages: [
-          { role: 'system', content: `${instructions} This is a SECOND pass: use DIFFERENT short queries than a first pass would (synonyms, broader subject class, "wildlife footage" style), and do not repeat videos already supplied.` },
+          { role: 'system', content: `${instructions} This is a SECOND pass: where SEARCH VERBATIM queries are supplied use the SECOND supplied query (the alt angle) verbatim first; otherwise use DIFFERENT short queries than a first pass would (synonyms, broader subject class, "wildlife footage" style). Do not repeat videos already supplied.` },
           {
             role: 'user',
             content: [
@@ -6040,13 +6145,23 @@ async function researchMediaPlan({ job, shots, workDir, signal, inferFn, onProgr
   // subject gate makes it safe to offer beyond its cluster.
   const youtubeUrls = [...new Map(Object.values(youtube).flat()
     .map((u) => [u.url, u])).values()];
+  const clusterDetail = clusters.map((c, i) => ({
+    cluster: i, clipQuery: c.clipQuery, entity: c.entity || '',
+    sceneClass: c.sceneClass || '', role: c.role || '', zones: c.zones || [],
+    shots: c.shotIndices.length, wanted: urlsWanted(c), supplied: clusterUrls[i].length,
+    suppliedQueries: c.suppliedQueries || [],
+    usedQueries: usedQueriesByCluster[i],
+    queryDeviation: queryDeviationByCluster[i],
+  }));
   writeJsonAtomic(planPath, {
     version: 2,
     youtube, youtubeUrls, commons: {},
     researchedAt: new Date().toISOString(), clusters: clusters.length, supplied,
+    returned, dropped, droppedByReason, clusterDetail,
   });
-  log.info(`[documentary] Media research: ${supplied} verified YouTube URL(s) across ${clusters.length} subject cluster(s) for ${videoShots} video shot(s) (returned ${returned}, dropped ${dropped} ${JSON.stringify(droppedByReason)})`);
-  return { supplied, clusters: clusters.length, videoShots, returned, dropped, droppedByReason };
+  const deviations = queryDeviationByCluster.filter(Boolean).length;
+  log.info(`[documentary] Media research: ${supplied} verified YouTube URL(s) across ${clusters.length} subject cluster(s) for ${videoShots} video shot(s) (returned ${returned}, dropped ${dropped} ${JSON.stringify(droppedByReason)}, query-deviations ${deviations})`);
+  return { supplied, clusters: clusters.length, videoShots, returned, dropped, droppedByReason, queryDeviations: deviations, clusterDetail };
 }
 
 async function render(job, scriptText, workDir, options = {}) {
@@ -6353,6 +6468,56 @@ async function render(job, scriptText, workDir, options = {}) {
   const savedCheckpointMeta = savedMediaCheckpoint
     ? { digest: savedMediaCheckpoint.digest || '', niche: 'niche' in savedMediaCheckpoint ? savedMediaCheckpoint.niche : undefined, shotCount: savedMediaCheckpoint.shotCount || 0 }
     : null;
+
+  // Smart query engine (Dec 31 Phase 2, plan §3): Muse inference
+  // writes title-style queries per scene by subject nature
+  // ("Ben Shapiro university speech", "Karachi streets",
+  // "1965 war raw footage") before research/ladder consume them.
+  // Batched <=24, max 2 concurrent, 75s/batch, 180s total (60s
+  // shorts), maxAttempts 1, checkpointed to media-queries.json,
+  // fail-open to Phase 1 deterministic queries on any failure.
+  // Kill-switch MUSE_DOCUMENTARY_SMART_QUERIES=0. Attempted zones
+  // were already decided in normalizeShots — the engine never
+  // changes kinds/quotas.
+  try {
+    onProgress(23, '[documentary] Writing smart media queries per scene via Muse', true);
+    const smart = await mediaQueryEngine.runSmartQueryEngine({
+      shots: normalizedShots,
+      title: job.title || 'Documentary',
+      genreId: genreStyle.id,
+      genreLabel: genreStyle.label,
+      topicTag: plan.topicTag || '',
+      scriptText: narration,
+      workDir,
+      jobId: job.jobId,
+      signal,
+      mode: videoMode.mode,
+      logFn: (line) => log.info(`[documentary] ${line}`),
+      inferFn: (opts) => inferWithMuse({
+        operation: opts.operation,
+        kind: 'text',
+        messages: opts.messages,
+        responseFormat: opts.responseFormat,
+        instructions: opts.instructions,
+        jobId: job.jobId,
+        timeoutMs: opts.timeoutMs,
+        signal: opts.signal,
+        workDir,
+        inferFn: options.inferFn,
+        maxAttempts: 1,
+        validate: opts.validate,
+      }),
+    });
+    if (smart.stats.skipped) {
+      log.info(`[documentary] Smart query engine skipped: ${smart.stats.skipped}`);
+    } else {
+      log.info(`[documentary] Smart queries: ${smart.stats.llm} llm, ${smart.stats.cache} cache, ${smart.stats.checkpoint} checkpoint, ${smart.stats.fallback} fallback of ${normalizedShots.length} scene(s) in ${smart.stats.wallMs}ms`);
+    }
+  } catch (error) {
+    // Engine is fail-open by design; this guard is belt-and-braces
+    // so a query-stage bug can never fail or park the job.
+    log.warn(`[documentary] Smart query engine failed (${String(error?.message || error).slice(0, 200)}); continuing with deterministic queries — job not failed`);
+  }
 
   // Media research (Dec 28): real YouTube URLs via agent web
   // search, checkpointed to media-plan.json. Fail-open — any
@@ -7050,6 +7215,7 @@ module.exports = {
   searchStillsPdf,
   fetchStillPdf,
   mediaSpeed,
+  mediaQueryEngine,
   searchStockStillsPdf,
   loadMediaPlan,
   normalizeMediaPlan,

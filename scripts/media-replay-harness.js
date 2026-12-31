@@ -15,6 +15,7 @@
 const fs = require('node:fs');
 const documentary = require('../adapters/documentary');
 const mediaSpeed = require('../lib/mediaSpeed');
+const mediaQueryEngine = require('../lib/mediaQueryEngine');
 
 // Frozen baseline (plan §0, HEAD 3a52694).
 const BASELINE = [
@@ -94,6 +95,51 @@ function replay(shots, genreId, title) {
   };
 }
 
+// Phase 2 offline proof (mocked LLM rows — no inference, no
+// network): subject-nature query examples for celeb / city /
+// historical / wildlife scenes through CODE validation, attempted
+// zones unchanged, and the research-validation improvement that
+// is measurable offline (smart-query subject tokens rescue an
+// on-subject title the mechanical clipQuery gate dropped; junk
+// still drops). Landed improvement is NOT claimed here — that
+// needs the first real job manifest.
+function phase2Proof() {
+  const context = {
+    title: 'Ben Shapiro, Karachi and the 1965 War',
+    genreId: 'celebrity_culture',
+    scriptText: 'Ben Shapiro spoke at a university. Donald Trump announced Chinese tariffs. Karachi streets flooded. The 1965 war began. A honey badger hunted.',
+  };
+  const scenes = [
+    { label: 'celeb', shot: { kind: 'video', beat: 'development', query: 'Ben Shapiro speaking at a university event', clipQuery: 'Ben Shapiro speech', clipZone: 'intro' },
+      raw: { entity: 'Ben Shapiro', sceneClass: 'person_speech', role: 'anchor', youtubeQuery: 'Ben Shapiro university speech', youtubeQueryAlt: 'Ben Shapiro campus debate footage', commonsQuery: 'Ben Shapiro', stillQuery: 'Ben Shapiro speaking university' } },
+    { label: 'celeb-topic', shot: { kind: 'video', beat: 'development', query: 'Donald Trump tariffs on China', clipQuery: 'Donald Trump tariffs', clipZone: 'intro' },
+      raw: { entity: 'Donald Trump', sceneClass: 'person_speech', role: 'anchor', youtubeQuery: 'Donald Trump Chinese tariffs', youtubeQueryAlt: 'Donald Trump tariffs announcement', commonsQuery: 'Donald Trump', stillQuery: 'Donald Trump tariffs podium' } },
+    { label: 'city', shot: { kind: 'video', beat: 'development', query: 'Karachi city streets traffic', clipQuery: 'Karachi streets', clipZone: 'mid', stockOk: true },
+      raw: { entity: 'Karachi', sceneClass: 'city_place', role: 'support', youtubeQuery: 'Karachi streets', youtubeQueryAlt: 'aerial view of Karachi', commonsQuery: 'Karachi', stillQuery: 'Karachi streets traffic' } },
+    { label: 'historical', shot: { kind: 'video', beat: 'development', query: '1965 war soldiers archive', clipQuery: '1965 war', clipZone: 'mid' },
+      raw: { entity: '', sceneClass: 'historical_event', role: 'evidence', youtubeQuery: '1965 war raw footage', youtubeQueryAlt: '1965 war archive newsreel', commonsQuery: '1965 war', stillQuery: '1965 war soldiers' } },
+    { label: 'wildlife', shot: { kind: 'video', beat: 'development', query: 'honey badger hunting savanna', clipQuery: 'honey badger', clipZone: 'intro' },
+      raw: { entity: 'honey badger', sceneClass: 'wildlife', role: 'anchor', youtubeQuery: 'honey badger hunting', youtubeQueryAlt: 'honey badger savanna footage', commonsQuery: 'honey badger', stillQuery: 'honey badger savanna' } },
+  ];
+  const examples = scenes.map(({ label, shot, raw }) => {
+    const fallback = mediaQueryEngine.fallbackRow(shot, context);
+    const { row, rejected } = mediaQueryEngine.validateSmartRow(raw, shot, context);
+    return { label, fallbackYt: fallback.youtubeQuery, smartYt: row.youtubeQuery, smartAlt: row.youtubeQueryAlt, commons: row.commonsQuery, still: row.stillQuery, role: row.role, sceneClass: row.sceneClass, rejected };
+  });
+  // Research validation, offline: old gate subject tokens came
+  // from clipQuery only; new gate adds supplied smart-query tokens.
+  const titles = ['Perfume Bottles Display Counter', 'Perfume Haul Unboxing', 'Bottles on a table'];
+  const gate = (subjectText) => titles.filter((t) => {
+    if (documentary.clipTitleHasNegativeSignal(t, subjectText)) return false;
+    const hits = [...new Set(subjectText.toLowerCase().split(/[^a-z0-9]+/).filter(Boolean))]
+      .filter((w) => t.toLowerCase().includes(w));
+    return hits.length >= 2;
+  });
+  const oldSupplied = gate('fragrance shelf');
+  const newSupplied = gate('fragrance shelf perfume bottles display perfume bottles shelf');
+  return { examples, researchValidation: { titles, oldSupplied, newSupplied } };
+}
+
 function main() {
   const args = process.argv.slice(2);
   const planIdx = args.indexOf('--plan');
@@ -143,7 +189,13 @@ function main() {
     console.log(`  still anchor "${query}" -> "${mediaSpeed.cleanStillQuery(query, { role: 'anchor', entityTokens: ['Rihanna'] })}"`);
     console.log(`  still support "${query}" -> "${mediaSpeed.cleanStillQuery(query, { role: 'support', stockOk: true, entityTokens: ['Rihanna'] })}"`);
   }
+  const proof = phase2Proof();
+  console.log('Phase 2 smart queries (mocked LLM rows through code validation, offline):');
+  for (const ex of proof.examples) {
+    console.log(`  ${ex.label}: fallback yt "${ex.fallbackYt}" -> smart yt "${ex.smartYt}" alt "${ex.smartAlt}" commons "${ex.commons}" still "${ex.still}" role=${ex.role} class=${ex.sceneClass} rejected=${JSON.stringify(ex.rejected)}`);
+  }
+  console.log(`  research validation offline: old clipQuery gate supplied ${JSON.stringify(proof.researchValidation.oldSupplied)} -> smart-query gate supplied ${JSON.stringify(proof.researchValidation.newSupplied)} (haul junk still dropped; landed improvement unproven until first real manifest)`);
 }
 
 if (require.main === module) main();
-module.exports = { BASELINE, syntheticPlan, oldAttemptedByZone, replay };
+module.exports = { BASELINE, syntheticPlan, oldAttemptedByZone, replay, phase2Proof };
