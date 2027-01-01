@@ -906,6 +906,7 @@ async function startCommand(args) {
   // per poll tick), and the no-job log throttle (explicit reason,
   // at most once a minute, never a silent spin).
   const sbPreferTriedAt = new Map();
+  const sbPreferLogAt = new Map();
   let stuckScanCache = { at: 0, stuckJobs: [] };
   let lastSbNoJobLogAt = 0;
   const refreshStuckJobs = (activeIds = new Set()) => {
@@ -1954,7 +1955,11 @@ async function startCommand(args) {
         sbPrefer = activeLocal?.supabaseClaim?.jobId
           ? { jobId: activeLocal.supabaseClaim.jobId, taskId: activeLocal.taskId || '', fromMarker: true }
           : (sbCandidates[0] || null);
-        if (sbPrefer && !sbPrefer.fromMarker) {
+        if (sbPrefer && !sbPrefer.fromMarker
+          && Date.now() - (sbPreferLogAt.get(sbPrefer.jobId) || 0) >= 60_000) {
+          // Once a minute per job: claim retries during a transport
+          // outage must not repeat this line every few seconds.
+          sbPreferLogAt.set(sbPrefer.jobId, Date.now());
           log.info(`[SupabaseQueue] Preferring stuck local job ${sbPrefer.taskId || sbPrefer.jobId} (${sbPrefer.jobId}, ${sbPrefer.progress}%, ${sbPrefer.mediaShots} verified shots, last active ${sbPrefer.updatedAt || 'unknown'}) for resume via preferJobId — no active-job marker`);
         }
         lastPollAttemptAt = Date.now();
