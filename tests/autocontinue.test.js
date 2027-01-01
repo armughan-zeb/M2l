@@ -761,3 +761,55 @@ test('getDriveQuota reports limit, usage and free bytes', async () => {
   assert.equal(quota.usageBytes, 15 * 1024 * MB);
   assert.equal(quota.freeBytes, 1024 * MB);
 });
+
+// --- Supabase stuck-job resume preference (Jan 1, 2027 — BF011) -------------
+// BF011 (q_mya52ubl17kpir) sat at director 62% with 240 verified
+// shots but no work/active-job.json, so claimNext preferJobId was
+// null and the backend never re-leased it, while the Drive
+// onlyPreferred pass spun on it every minute (no sheet row exists).
+
+test('stuck scan reports source so Supabase jobs are identifiable', () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'stuck-sb-source-'));
+  try {
+    const jobDir = seedStuckDir(path.join(dir, 'q_abc123'), { taskId: 'BF011', title: 'Rihanna', leaseLost: false });
+    const identity = JSON.parse(fs.readFileSync(path.join(jobDir, 'drive-job.json'), 'utf8'));
+    identity.source = 'supabase';
+    fs.writeFileSync(path.join(jobDir, 'drive-job.json'), JSON.stringify(identity));
+    const found = autocontinue.findStuckDriveJobs(dir, { nowMs: NOW });
+    assert.equal(found.length, 1);
+    assert.equal(found[0].source, 'supabase');
+    assert.equal(autocontinue.isSupabaseStuckJob(found[0]), true);
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('Supabase resume candidates: most-progressed first, last-active wins ties, Drive jobs excluded', () => {
+  const stuck = [
+    { jobId: 'q_old62', taskId: 'FS009', source: 'supabase', progress: 62, mediaShots: 131, updatedAt: iso(NOW - 30 * 60 * MIN) },
+    { jobId: 'q_bf011', taskId: 'BF011', source: 'supabase', progress: 62, mediaShots: 240, updatedAt: iso(NOW - 60 * MIN) },
+    { jobId: 'q_low58', taskId: 'TC104', source: 'supabase', progress: 58, mediaShots: 261, updatedAt: iso(NOW - 10 * MIN) },
+    { jobId: 'drv_vc014_17', taskId: 'VC014', source: '', progress: 76, mediaShots: 126, updatedAt: iso(NOW - 5 * MIN) },
+    { jobId: 'q_drive', taskId: 'XX001', source: 'drive', progress: 90, mediaShots: 10, updatedAt: iso(NOW) }
+  ];
+  const ordered = autocontinue.orderSupabaseResumeCandidates(stuck, { nowMs: NOW });
+  assert.deepEqual(ordered.map(j => j.taskId), ['BF011', 'FS009', 'TC104'],
+    'BF011 (62%, most recently active) first; drv_ and non-supabase q_ excluded');
+});
+
+test('Supabase resume preference rotates past a job the backend will not re-lease', () => {
+  const stuck = [
+    { jobId: 'q_bf011', taskId: 'BF011', source: 'supabase', progress: 62, mediaShots: 240, updatedAt: iso(NOW - 60 * MIN) },
+    { jobId: 'q_next', taskId: 'CZ077', source: 'supabase', progress: 62, mediaShots: 60, updatedAt: iso(NOW - 120 * MIN) }
+  ];
+  const tried = new Map([['q_bf011', NOW - MIN]]);
+  assert.deepEqual(
+    autocontinue.orderSupabaseResumeCandidates(stuck, { nowMs: NOW, triedAtByJobId: tried }).map(j => j.jobId),
+    ['q_next'], 'recently-preferred job is skipped so the queue cannot spin on it');
+  assert.deepEqual(
+    autocontinue.orderSupabaseResumeCandidates(stuck, { nowMs: NOW + 11 * MIN, triedAtByJobId: tried }).map(j => j.jobId),
+    ['q_bf011', 'q_next'], 'preference retries after the rotation window');
+  assert.deepEqual(
+    autocontinue.orderSupabaseResumeCandidates(stuck, { nowMs: NOW, excludeJobIds: new Set(['q_bf011', 'q_next']) }),
+    [], 'excluded (active) jobs are never preferred');
+});

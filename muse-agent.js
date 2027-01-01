@@ -899,6 +899,22 @@ async function startCommand(args) {
   let lastSbClaimAt = 0;
   let lastSbError = '';
   let lastSbTransport = '';
+  // Supabase stuck-job resume (Jan 1, 2027 — BF011): stuck q_* jobs
+  // preferred to claimNext, when each was last preferred without
+  // being re-leased (rotation bound), the shared 60s stuck-scan
+  // cache (the scan stats every work dir's media checkpoint — never
+  // per poll tick), and the no-job log throttle (explicit reason,
+  // at most once a minute, never a silent spin).
+  const sbPreferTriedAt = new Map();
+  let stuckScanCache = { at: 0, stuckJobs: [] };
+  let lastSbNoJobLogAt = 0;
+  const refreshStuckJobs = (activeIds = new Set()) => {
+    const now = Date.now();
+    if (now - stuckScanCache.at < 60_000) return stuckScanCache.stuckJobs;
+    const stuckJobs = autocontinue.findStuckDriveJobs(config.WORK_ROOT, { activeJobIds: activeIds });
+    stuckScanCache = { at: now, stuckJobs };
+    return stuckJobs;
+  };
   // Expedited CMS re-probe while offline (Dec 3, 2026): one timer only,
   // so a recovered CMS is noticed within seconds, not on the next 20s
   // heartbeat tick.
@@ -1876,14 +1892,28 @@ async function startCommand(args) {
       const activeIds = new Set(
         [current?.jobId, config.readActiveJob()?.jobId].filter(Boolean)
       );
+      // Bound the scan itself to once a minute even when nothing is
+      // stuck (previously a clean scan repeated every poll tick).
+      lastStuckDivertAt = Date.now();
       const orphans = jobRunner.findOrphanedDriveDeliveries(config.WORK_ROOT);
-      const stuckJobs = autocontinue.findStuckDriveJobs(config.WORK_ROOT, { activeJobIds: activeIds });
-      const stuckWork = autocontinue.orderStuckWork({ orphans, stuckJobs });
-      if (stuckWork.total > 0) {
-        lastStuckDivertAt = Date.now();
+      const stuckJobs = refreshStuckJobs(activeIds);
+      // Supabase stuck jobs (q_*) have no sheet row: the Drive
+      // onlyPreferred pass can NEVER claim them (BF011 spun here
+      // every minute). They resume via claimNext preferJobId below;
+      // only Drive/sheet stuck work goes to the Drive pass. Finished
+      // Supabase masters are DeliveryRecovery's direct lane.
+      const sbStuck = autocontinue.orderSupabaseResumeCandidates(stuckJobs, { triedAtByJobId: new Map(), retryMs: 1 });
+      const driveStuckWork = autocontinue.orderStuckWork({
+        orphans: orphans.filter(o => o.source !== 'supabase'),
+        stuckJobs: stuckJobs.filter(j => !autocontinue.isSupabaseStuckJob(j))
+      });
+      if (sbStuck.length > 0) {
+        log.info(`[Autocontinue] ${sbStuck.length} stuck Supabase job(s) resume via backend preferJobId (not the Drive pass): ${sbStuck.map(j => `${j.taskId || j.jobId} ${j.progress}% "${j.title || ''}"`).join('; ')}`);
+      }
+      if (driveStuckWork.total > 0) {
         markLoopBusy('Autocontinue');
-        log.info(`[Autocontinue] ${stuckWork.total} stuck job(s) before any new claim: ${stuckWork.items.map(i => `${i.kind} ${i.taskId || i.jobId} "${i.title || ''}"`).join('; ')}`);
-        const ranDrive = await tryDriveCloudQueuePass('Autocontinue stuck work', { preferTaskIds: stuckWork.taskIds, preferTitles: stuckWork.titles, onlyPreferred: true });
+        log.info(`[Autocontinue] ${driveStuckWork.total} stuck Drive job(s) before any new claim: ${driveStuckWork.items.map(i => `${i.kind} ${i.taskId || i.jobId} "${i.title || ''}"`).join('; ')}`);
+        const ranDrive = await tryDriveCloudQueuePass('Autocontinue stuck work', { preferTaskIds: driveStuckWork.taskIds, preferTitles: driveStuckWork.titles, onlyPreferred: true });
         clearLoopBusy();
         if (ranDrive) {
           if (once) break;
@@ -1898,6 +1928,8 @@ async function startCommand(args) {
     if (sbCfg.enabled) {
       let sbClient;
       let sbRes;
+      let sbPrefer = null;
+      let sbCandidateCount = 0;
       try {
         sbClient = supabaseQueueClient.createSupabaseQueueClient({
           functionUrl: sbCfg.functionUrl,
@@ -1907,10 +1939,28 @@ async function startCommand(args) {
         });
         const gitMeta = repoUpdater ? repoUpdater.getMeta() : { branch: '', commit: '' };
         const activeLocal = config.readActiveJob();
+        // Resume preference: the active-job marker first; without a
+        // marker, the most-progressed stuck local Supabase job with
+        // verified checkpoints (BF011 shape — marker gone, work on
+        // disk). Finished masters already had their lane above, so
+        // this never jumps a delivery. One job, backend lease
+        // fencing governs: preferJobId only asks, the backend
+        // re-leases or it does not.
+        const sbCandidates = autocontinue.orderSupabaseResumeCandidates(
+          refreshStuckJobs(new Set([current?.jobId, activeLocal?.jobId].filter(Boolean))),
+          { excludeJobIds: new Set([activeLocal?.jobId].filter(Boolean)), triedAtByJobId: sbPreferTriedAt }
+        );
+        sbCandidateCount = sbCandidates.length;
+        sbPrefer = activeLocal?.supabaseClaim?.jobId
+          ? { jobId: activeLocal.supabaseClaim.jobId, taskId: activeLocal.taskId || '', fromMarker: true }
+          : (sbCandidates[0] || null);
+        if (sbPrefer && !sbPrefer.fromMarker) {
+          log.info(`[SupabaseQueue] Preferring stuck local job ${sbPrefer.taskId || sbPrefer.jobId} (${sbPrefer.jobId}, ${sbPrefer.progress}%, ${sbPrefer.mediaShots} verified shots, last active ${sbPrefer.updatedAt || 'unknown'}) for resume via preferJobId — no active-job marker`);
+        }
         lastPollAttemptAt = Date.now();
         sbRes = await sbClient.claimNext({
           leaseSeconds: Math.max(120, Math.min(3600, Number(process.env.MUSE_SUPABASE_LEASE_SECONDS) || 1800)),
-          preferJobId: activeLocal?.supabaseClaim?.jobId || null,
+          preferJobId: sbPrefer?.jobId || null,
           pollState: {
             claimsPaused,
             lastPollAttemptAt,
@@ -1939,7 +1989,28 @@ async function startCommand(args) {
         continue;
       }
 
+      if (sbPrefer && !sbPrefer.fromMarker && sbRes?.job?.id !== sbPrefer.jobId) {
+        // Preferred job was not re-leased: rotate so the next claim
+        // tries the next stuck candidate (then fresh work), and
+        // retry this one after the rotation window — never spin on
+        // one unclaimable preference.
+        sbPreferTriedAt.set(sbPrefer.jobId, Date.now());
+      }
+      if (!sbRes?.job && Date.now() - lastSbNoJobLogAt >= 60_000) {
+        lastSbNoJobLogAt = Date.now();
+        const backendReason = [sbRes?.reason, sbRes?.message, sbRes?.status, sbRes?.queueState]
+          .map(v => String(v || '').trim()).filter(Boolean).join(' / ');
+        const retryMin = Math.round(autocontinue.SUPABASE_PREFER_RETRY_MS_DEFAULT / 60000);
+        if (sbPrefer) {
+          log.warn(`[SupabaseQueue] Backend returned no job: preferred stuck job ${sbPrefer.taskId || sbPrefer.jobId} (${sbPrefer.jobId}) was not re-leased and no other job was returned${backendReason ? ` — backend reason: ${backendReason}` : ' — backend gave no reason field (job may be terminal/max-attempts/leased elsewhere, or the queue is otherwise empty)'}; ${sbPrefer.fromMarker ? 'active-job marker retained, preference retried next claim' : `rotating to the next stuck candidate, this job retried as preference in ${retryMin}m`}, checkpoints preserved`);
+        } else if (sbCandidateCount === 0 && sbPreferTriedAt.size > 0) {
+          log.warn(`[SupabaseQueue] Backend returned no job and no fresh preference to offer: all stuck Supabase candidates were preferred within the last ${retryMin}m without being re-leased${backendReason ? ` — backend reason: ${backendReason}` : ' — backend gave no reason field'}; claiming fresh work meanwhile, stuck checkpoints preserved`);
+        } else {
+          log.info(`[SupabaseQueue] Backend returned no job: queue empty or nothing claimable for this worker${backendReason ? ` — backend reason: ${backendReason}` : ' (backend gave no reason field)'}`);
+        }
+      }
       if (sbRes?.job) {
+        stuckScanCache = { at: 0, stuckJobs: [] };
         let savedDrive = driveClient.loadSavedDriveConfig();
         if (!savedDrive.clientId || !savedDrive.refreshToken) {
           await syncDriveCredentialsFromCms({ force: true }).catch(() => {});
