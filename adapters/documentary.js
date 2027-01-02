@@ -159,6 +159,10 @@ function mediaBudgets(env = process.env) {
     },
     zoneCandidateCaps: { ...mediaSpeed.ZONE_CANDIDATE_CAPS },
     clipRetryTotalBudgetMs: envIntOrZero('MUSE_DOCUMENTARY_CLIP_RETRY_TOTAL_BUDGET_MS', 600000, env),
+    // Archive minimum slice (Jan 2 proof defect 5): reserved from
+    // earlier rungs / deadline-extended so the archive rung never
+    // starts with ~2s left and records attempts=0. 0 disables.
+    archiveMinSliceMs: envIntOrZero('MUSE_DOCUMENTARY_ARCHIVE_MIN_SLICE_MS', clipSupply.ARCHIVE_MIN_SLICE_MS, env),
     stockSearchTimeoutMs: envInt('MUSE_DOCUMENTARY_STOCK_SEARCH_TIMEOUT_MS', 15000, env),
     stockDownloadTimeoutMs: envInt('MUSE_DOCUMENTARY_STOCK_DOWNLOAD_TIMEOUT_MS', 120000, env),
     frameGateTimeoutMs: envInt('MUSE_DOCUMENTARY_FRAME_GATE_TIMEOUT_MS', 20000, env),
@@ -501,7 +505,7 @@ function buildShotsPlanMessages({ title, scriptText, voiceDurationSec, targetDur
     '10. EVERY SHOT CARRIES A SHORT CLIP QUERY (`clipQuery`) — MAXIMIZE COMMONS + YOUTUBE CLIPS (Dec 29 order): every shot (video AND image — code promotes image shots to clip attempts, intro first) MUST include `clipQuery`: a 2-4 word subject-only noun phrase a Wikimedia Commons video search can match literally (e.g. "Hindenburg disaster", "steam locomotive", "honey badger", "rotary snowplow"). NOT the long archival-photo sentence in `query` — Commons search ANDs terms and long sentences return nothing. Name the subject, not the viewpoint: no "close detail study", no dates unless the date is the subject. NOUN-FIRST, never adjective-first: "shelf display" not "premium shelf", "studio microphone" not "empty studio", "procession crowd" not "royal procession" — Commons returns junk for adjective head words. WISE COMMONS USE: Commons holds little exact-entity footage for most subjects, so for supporting/atmosphere beats write the SUBJECT CLASS a generic Commons clip can honestly show (`clipQuery: "savanna wildlife"`, `"snowplow train"`, `"ocean storm waves"`, `stockOk: true`) — generic Commons clips are explicitly allowed when the scene class matches. For entity/evidence beats keep the entity name first and `stockOk` unset — a generic clip must never impersonate a named entity, person, or event. Vary clipQuery across shots (subject + action/setting word) instead of repeating one phrase — repeated queries return the same one file. Do NOT invent YouTube URLs: `sourceUrl` only when you genuinely know an official trailer / Creative Commons / free-stock direct watch URL for this exact subject — otherwise omit it entirely; a separate FOOTAGE POOL research stage finds real URLs per subject cluster, and a fabricated ID wastes the rung. Never a search/channel/playlist/Shorts URL.',
     '11. SOUNDBITES — PAUSE THE NARRATION FOR THE PERSON\'S OWN VOICE: when the narration centers on a named person with a known public speech/interview moment (a president, athlete, founder, witness), plan 1 soundbite per ~3 minutes (max 3, never shot 0 or the closing shot) where the voiceover pauses and the viewer hears 3-5 seconds of that person speaking. Mark it `soundbite: true`, `kind: "video"`, `durationSec` 3-5, `speaker` = the person, `quote` = the short words/topic of the moment (only if known — never invent a quote), `query` = "<speaker> <event> speech", `sourceUrl` = a direct official/news/Creative Commons speech video, and `sourceStartSec` = the verified second where the line starts (omit if not verified). ONLY where the script is relevant to it: the narration sentence before it must be a complete lead-in that introduces the person or the claim and ends cleanly, and the sentence after must resume as a complete sentence — the voiceover NEVER pauses mid-sentence for a clip, and a soundbite is never decoration where the script does not call for the person\'s own voice. No soundbite when no real speech moment exists — never force one, never use a reaction/commentary channel.',
     '12. GENERAL STOCK SUPPORT (`stockOk`): mark `stockOk: true` on supporting/atmosphere shots where general Pexels/Pixabay stock MOTION would serve (city, crowd, office, weather, hands, machinery) and plan them as `kind: "video"` clip beats at the zone rates — support beats are clip beats, not still beats. Entity shots stay specific and `stockOk` unset.',
-    '13. MEDIA HINTS (every shot): `entity` = the named person/place/event/species the shot is about, copied from the narration/title (never invented; empty for pure atmosphere), `sceneClass` = the scene nature (person_speech, person_performance, person_event, person_portrait, city_place, historical_event, wildlife, nature_landscape, engineering_machine, product_brand, crime_evidence, sport_action, tech_product, crowd_event, generic_support, abstract_concept), `role` = anchor (named entity is the subject) / evidence (specific place/object/document the claim rests on) / support (honest generic scene class serves — mark these stockOk too). A smart query stage turns these hints into title-style search queries per scene, so mark them honestly. ALSO tag every shot `clipTag`: exact (named entity/person/event must be shown), general (honest scene-class footage serves), or stock_only (pure atmosphere, stock motion is the honest source). Target REAL-clip share is 60-70% of shots and seconds — plan video accordingly. clipQuery is 2-4 concrete visual nouns only: no still words (photo/image/poster), no narration glue, no -keyword operators, and NEVER the main-person name on general/stock_only shots.',
+    '13. MEDIA HINTS (every shot): `entity` = the named person/place/event/species the shot is about, copied from the narration/title (never invented; empty for pure atmosphere), `sceneClass` = the scene nature (person_speech, person_performance, person_event, person_portrait, city_place, historical_event, wildlife, nature_landscape, engineering_machine, product_brand, crime_evidence, sport_action, tech_product, crowd_event, generic_support, abstract_concept), `role` = anchor (named entity is the subject) / evidence (specific place/object/document the claim rests on) / support (honest generic scene class serves — mark these stockOk too). A smart query stage turns these hints into title-style search queries per scene, so mark them honestly. ALSO tag every shot `clipTag`: exact (named entity/person/event must be shown), general (honest scene-class footage of a NAMED subject/place/species serves — real footage tried before stock), or stock_only (pure atmosphere/support with NO named entity — birds circling, rain clouds, cracked earth, unnamed city lights, crowd/office/weather B-roll — stock motion is the intended PRIMARY source, tried first; mark these stockOk true and entity empty). RULE: role support + entity empty = stock_only, NOT general — a film with atmosphere beats and zero stock_only tags is mis-tagged. Target REAL-clip share is 60-70% of shots and seconds — plan video accordingly. clipQuery is 2-4 concrete visual nouns only: no still words (photo/image/poster), no narration glue, no -keyword operators, and NEVER the main-person name on general/stock_only shots.',
   ].filter(Boolean).join('\n');
 
   const refs = Array.isArray(channel?.scriptReferences)
@@ -773,6 +777,9 @@ function normalizeShots(rawShots, totalFrames, opts = {}) {
     s.clipZone = clipZoneOf(i);
     s.clipRole = mediaSpeed.deriveShotRole(s);
     s.clipTag = mediaSpeed.deriveClipTag(s);
+    // stock_only = stock is the intended primary source: force
+    // stockOk so every downstream eligibility check agrees.
+    if (s.clipTag === 'stock_only') s.stockOk = true;
   });
   if (process.env.VIDZEO_CLIP_SHARE !== 'off' && normalized.length >= 4) {
     const n = normalized.length;
@@ -4829,22 +4836,36 @@ async function fetchArchiveClipPdf(query, destPath, rawStem, clipDur, ctx, opts 
   const jobForGate = { title: ctx.job?.title || '', topicTag: ctx.topicTag || '', niche: ctx.job?.niche };
   const subjectTokens = [...clipGateTokens(opts.clipQuery || query)]
     .filter((w) => !GENERIC_CLIP_TOKENS.has(w));
+  const entityToken = String(opts.entity || '').toLowerCase().split(/[^a-z0-9]+/).filter(Boolean).pop() || '';
+  // Rank by subject-token hits (stable) so the bounded attempts
+  // spend on the most plausible candidates first.
+  const ranked = items.map((item, idx) => {
+    const hayTokens = clipGateTokens(`${item.title} ${item.description || ''}`);
+    const hits = subjectTokens.filter((w) => clipTokenHits(w, hayTokens));
+    return { item, idx, hits };
+  }).sort((a, b) => (b.hits.length - a.hits.length) || (a.idx - b.idx));
   let attempts = 0;
-  for (const item of items) {
+  let gateRejected = 0;
+  for (const { item, hits } of ranked) {
     if (attempts >= 3) break;
     if (ctx.signal?.aborted) return finishMiss('budget', items.length, attempts);
     if (ctx.usedMediaUrls?.has(item.source) || ctx.deadMediaUrls?.has(item.source)) continue;
-    // Relevance: title/description must hit the subject (exact:
-    // >=2 tokens or the entity token; general: >=1 scene token).
-    const hayTokens = clipGateTokens(`${item.title} ${item.description || ''}`);
-    const hits = subjectTokens.filter((w) => clipTokenHits(w, hayTokens));
-    const entityToken = String(opts.entity || '').toLowerCase().split(/[^a-z0-9]+/).filter(Boolean).pop() || '';
+    // Relevance gate (Jan 2 proof defect 5): exact beats keep the
+    // strict title gate (>=2 tokens or the entity token).
+    // General/stock_only beats are RELAXED — Archive titles/
+    // descriptions are opaque (identifier-like titles, empty
+    // descriptions) and the >=1-token gate rejected every
+    // candidate (attempts=0 on candidates=10/5/3) while the
+    // search itself already matched the query in full metadata.
+    // Relaxed relevance: hit-ranked order + hard rejects only
+    // (negative title signal, cross-franchise/wrong-game via
+    // isRelatedClipCandidate); VISION decides on the frames.
     const relevant = opts.clipTag === 'exact'
       ? (hits.length >= 2 || (entityToken && hits.includes(entityToken)) || subjectTokens.length <= 1 && hits.length >= 1)
-      : hits.length >= 1;
+      : !clipTitleHasNegativeSignal(item.title, `${opts.clipQuery || query} ${query}`);
     if (!relevant || !isRelatedClipCandidate(
       { title: item.title, description: item.description || '' }, jobForGate,
-      { support: opts.clipTag !== 'exact', role: opts.role })) continue;
+      { support: opts.clipTag !== 'exact', role: opts.role })) { gateRejected += 1; continue; }
     let meta;
     try {
       const res = await fetchImpl(`https://archive.org/metadata/${encodeURIComponent(item.identifier)}`, {
@@ -4920,12 +4941,16 @@ async function fetchArchiveClipPdf(query, destPath, rawStem, clipDur, ctx, opts 
     outcome.attempts = attempts;
     return {
       path: destPath, source: item.source, videoId: freeClipVideoId(downloadUrl),
+      identifier: item.identifier,
       title: item.title, hasAudio: false, licence, provider: 'archive',
       rawPath, sourceDurationSec: check.duration, windowStartSec: startSec, candidateTrim: true,
       matchTier: opts.clipTag === 'exact' ? 'exact' : 'generic',
     };
   }
-  return finishMiss(attempts > 0 ? 'unusable' : 'zero', items.length, attempts);
+  // Honest miss reason: candidates existed but the gate rejected
+  // every one is 'gate', never 'zero' (zero = search returned
+  // nothing) — the proof logs conflated the two.
+  return finishMiss(attempts > 0 ? 'unusable' : gateRejected > 0 ? 'gate' : 'zero', items.length, attempts);
 }
 
 // Rung 3 — image-search still for one shot. curl downloads the pick;
@@ -5512,6 +5537,21 @@ async function resolveDocumentaryMedia({
     const recordAttempt = (rung, source, outcome) => {
       attempts.push({ rung, source: String(source || ''), outcome });
     };
+    // Vision-rejected candidates for THIS shot (Jan 2 proof
+    // defect 1, CRITICAL): candidate identity (source/videoId),
+    // not window. Seeded from persisted rejected windows so a
+    // restart/pass-2 cannot resurrect them either. Every
+    // fail-open path (budget-exhausted unverified, vision-queue
+    // expiry, stock skip-vision, library/pool reuse) checks this
+    // set: unverified accept is only for never-judged candidates.
+    const visionRejectedCandidates = new Set();
+    for (const r of rejectedWindowsByShot.get(i) || []) {
+      clipSupply.markVisionRejectedCandidate(visionRejectedCandidates, r);
+    }
+    const candidateWasVisionRejected = (candidate) =>
+      clipSupply.isVisionRejectedCandidate(visionRejectedCandidates, candidate);
+    const markCandidateVisionRejected = (candidate) =>
+      clipSupply.markVisionRejectedCandidate(visionRejectedCandidates, candidate);
     // Balance lane (Dec 31 Phase 1): Commons budget + ordering by
     // genre/role/zone. Kill-switch MUSE_DOCUMENTARY_BALANCE_LANES=0
     // restores the single global ladder (3-search cap still applies
@@ -5713,6 +5753,10 @@ async function resolveDocumentaryMedia({
           }).catch(() => false);
       }
       ctx.visionCounts.subjectOnly = (ctx.visionCounts.subjectOnly || 0) + 1;
+      // A deferred pool window that finally lands IS a pool
+      // landing (telemetry defect 6: it never incremented the
+      // counter, so the share line undercounted pool reuse).
+      if (rung === 'source-pool') ctx.poolWindowsLanded = (ctx.poolWindowsLanded || 0) + 1;
       recordAttempt(rung, fetched.source, 'landed subject-only (DISCLOSED lower tier — bounded alternatives exhausted, setting/action mismatch)');
       log.info(`[documentary] Shot ${i + 1}: accepting SUBJECT-ONLY clip from ${rung} after bounded alternatives exhausted (DISCLOSED, not exact): ${vision.reason}`);
       return videoAsset({
@@ -5838,7 +5882,16 @@ async function resolveDocumentaryMedia({
         ctx.visionCounts[poolVision.decision] = (ctx.visionCounts[poolVision.decision] || 0) + 1;
         if (poolVision.relevanceTier === 'support') ctx.visionCounts.support = (ctx.visionCounts.support || 0) + 1;
         if (deferredSubjectOnly) deferredAlternativesTried += 1;
+        // Fail-open guard: a pool window of a source already
+        // vision-rejected for this shot never lands unverified.
+        if (poolVision.decision === 'unverified' && candidateWasVisionRejected(entry)) {
+          recordAttempt('source-pool', entry.source, 'blocked: unverified accept of vision-rejected candidate (fail-open guard)');
+          log.info(`[documentary] Shot ${i + 1}: source-pool window blocked — source already vision-rejected for this shot, unverified accept forbidden (${entry.title || entry.source})`);
+          releaseWindow();
+          continue;
+        }
         if (poolVision.sceneMismatch) {
+          markCandidateVisionRejected(entry);
           // Right subject, wrong setting/action: defer as
           // subject-only fallback, keep scanning windows.
           deferSubjectOnly('source-pool', {
@@ -5851,6 +5904,7 @@ async function resolveDocumentaryMedia({
           continue;
         }
         if (poolVision.decision === 'reject') {
+          markCandidateVisionRejected(entry);
           recordRejectedClipWindow(i, { source: entry.source, windowStartSec: absoluteStartSec, windowEndSec: absoluteStartSec + clipDur, query, rung: 'source-pool', reason: poolVision.reason });
           recordAttempt('source-pool', entry.source, `vision-rejected window@${absoluteStartSec.toFixed(0)}s: ${poolVision.reason}`.slice(0, 160));
           releaseWindow();
@@ -5904,6 +5958,19 @@ async function resolveDocumentaryMedia({
     let shotDeadlineAt = effectiveShotBudgetMs > 0 ? Date.now() + effectiveShotBudgetMs : 0;
     let pacingExtensionUsedMs = 0;
     const remainingShotMs = () => (shotDeadlineAt ? shotDeadlineAt - Date.now() : Infinity);
+    // Archive minimum slice (proof defect 5): earlier rungs are
+    // capped so this much shot budget survives to the archive
+    // rung; vision rejects charged past a rung cap are covered
+    // by a bounded deadline extension at archive start.
+    let archiveAttempted = false;
+    const archiveReserveMs = () => (!archiveAttempted && shot.kind === 'video' && !shot.soundbite
+      ? (budgets.archiveMinSliceMs || 0) : 0);
+    const capForArchiveReserve = (budgetMs, floorMs = 10000) => {
+      const reserve = archiveReserveMs();
+      const remaining = remainingShotMs();
+      if (!reserve || !Number.isFinite(remaining) || !budgetMs) return budgetMs;
+      return Math.min(budgetMs, Math.max(floorMs, remaining - reserve));
+    };
     // Per-rung reserves (clip-supply fix): Commons capped so the
     // researched-YouTube slice is guaranteed; vision + pool run
     // INSIDE the remaining budget, never past it.
@@ -5977,6 +6044,13 @@ async function resolveDocumentaryMedia({
       // Stock videos (Pexels/Pixabay) are pre-vetted generic B-roll;
       // skip vision verification to protect latency and avoid false rejects.
       if (rung === 'stock-video') {
+        // Skip-vision must never resurrect a candidate already
+        // vision-rejected for this shot.
+        if (candidateWasVisionRejected(fetched)) {
+          recordAttempt(rung, fetched.source, 'blocked: stock skip-vision of vision-rejected candidate (fail-open guard)');
+          log.info(`[documentary] Shot ${i + 1}: stock candidate blocked — already vision-rejected for this shot (${fetched.title || fetched.source})`);
+          return null;
+        }
         clearDeferredSubjectOnly();
         // Phase 3: stock is honest scene-class B-roll — recorded
         // as disclosed SUPPORT (never exact), not generic-
@@ -6037,6 +6111,16 @@ async function resolveDocumentaryMedia({
           ? Infinity : visionDeadlineAt - Date.now();
         const visionTimeoutMs = clipSupply.visionTimeoutForRemaining(visionRemainingMs);
         if (visionTimeoutMs === 0) {
+          // CRITICAL fail-open guard (proof defect 1): budget
+          // exhaustion must NEVER land a candidate already
+          // vision-rejected/judged for this shot — an alternate
+          // window of the same source is the same candidate.
+          // Unverified accept is only for never-judged candidates.
+          if (candidateWasVisionRejected(current)) {
+            recordAttempt(rung, current.source, 'blocked: budget-exhausted unverified accept of vision-rejected candidate (fail-open guard)');
+            log.info(`[documentary] Shot ${i + 1}: media budget exhausted before ${rung} vision, but candidate was already vision-rejected for this shot — NOT landing unverified (${current.title || current.source})`);
+            return null;
+          }
           recordAttempt(rung, current.source, 'budget: vision skipped, media budget exhausted');
           log.info(`[documentary] Shot ${i + 1}: media budget exhausted before ${rung} vision — accepting unverified (DISCLOSED)`);
           return { ...current, matchTier: 'unverified', vision: { decision: 'unverified', relevanceTier: 'unverified', reason: 'per-shot media budget exhausted — vision skipped (DISCLOSED unverified, not exact)', tier: 'exact', role: clipOpts.role, sceneClass: clipOpts.sceneClass || '', disclosed: true, framesChecked: 0, cached: false, ms: 0 } };
@@ -6066,6 +6150,14 @@ async function resolveDocumentaryMedia({
         ctx.visionCounts[vision.decision] = (ctx.visionCounts[vision.decision] || 0) + 1;
         if (vision.relevanceTier === 'support') ctx.visionCounts.support = (ctx.visionCounts.support || 0) + 1;
         if (hadDeferred) deferredAlternativesTried += 1;
+        // Fail-open guard: vision-queue expiry / vision
+        // unavailable returns 'unverified' — that must not land a
+        // candidate already rejected/judged for this shot.
+        if (vision.decision === 'unverified' && candidateWasVisionRejected(current)) {
+          recordAttempt(rung, current.source, 'blocked: unverified accept of vision-rejected candidate (fail-open guard)');
+          log.info(`[documentary] Shot ${i + 1}: ${rung} vision unverified, but candidate was already vision-rejected for this shot — NOT landing (${current.title || current.source})`);
+          return null;
+        }
         if (vision.decision !== 'reject' && !vision.sceneMismatch) {
           clearDeferredSubjectOnly();
           // Phase 3 landed-tier honesty: the manifest matchTier
@@ -6084,6 +6176,10 @@ async function resolveDocumentaryMedia({
           return { ...current, matchTier: landedTier, vision };
         }
         if (vision.sceneMismatch) {
+          // Judged candidate: a later alternate window may still
+          // be vision-accepted on-scene, but never land unverified
+          // (the disclosed subject-only deferral is its floor).
+          markCandidateVisionRejected(current);
           // Back up this window as the subject-only fallback,
           // then give the same source ONE alternate window that
           // may be on-scene before moving to the next candidate.
@@ -6096,6 +6192,7 @@ async function resolveDocumentaryMedia({
           }
           return { deferredSubjectOnly: true };
         }
+        markCandidateVisionRejected(current);
         recordRejectedClipWindow(i, {
           source: current.source, windowStartSec: current.windowStartSec || 0,
           windowEndSec: (Number(current.windowStartSec) || 0) + clipDur,
@@ -6199,6 +6296,12 @@ async function resolveDocumentaryMedia({
       }) || [];
       for (const entry of candidates.slice(0, 8)) { // top-8, used/dead skipped (Jan 2 audit)
         if (usedMediaUrls.has(entry.source) || ctx.deadMediaUrls?.has(entry.source)) continue;
+        // Library reuse skips vision: never resurrect a candidate
+        // already vision-rejected for this shot (pass 2 / resume).
+        if (candidateWasVisionRejected(entry)) {
+          recordAttempt('clip-library', entry.source, 'blocked: library reuse of vision-rejected candidate (fail-open guard)');
+          continue;
+        }
         const claimedUrls = ctx.claimedMediaUrls || (ctx.claimedMediaUrls = new Set());
         if (!mediaParallel.claimCandidate(claimedUrls, entry.source)) continue;
         const check = await (ctx.overrides?.verifyClipFn || verifyClipFile)(entry.filePath, clipDur - 1);
@@ -6277,11 +6380,11 @@ async function resolveDocumentaryMedia({
       const stockOutcome = {};
       try {
         const stockFn = overrides.stockVideoFn || fetchStockVideoPdf;
-        const stockBudgetMs = effectiveShotBudgetMs
+        const stockBudgetMs = capForArchiveReserve(effectiveShotBudgetMs
           ? Math.min(effectiveShotBudgetMs, Math.max(
             Math.floor(effectiveShotBudgetMs * 0.3),
             clipOpts.role === 'support' ? 45000 : 0))
-          : 0;
+          : 0);
         const fetched = await attemptRung('stock-video',
           (rungSig) => stockFn(stockQuery, clipFile, rawStem, clipDur, rungCtx(rungSig), {
             ...clipOpts,
@@ -6310,9 +6413,9 @@ async function resolveDocumentaryMedia({
       const rung = generic ? 'commons-generic' : 'commons';
       try {
         const commonsFn = overrides.commonsClipFn || fetchCommonsClipPdf;
-        const budgetMs = generic
+        const budgetMs = capForArchiveReserve(generic
           ? (Number.isFinite(remainingShotMs()) ? Math.max(10000, remainingShotMs() * 0.5) : 0)
-          : rungPlan.commonsMs;
+          : rungPlan.commonsMs);
         const fetched = await attemptRung(rung, (rungSig) => commonsFn(query, clipFile, rawStem, clipDur, rungCtx(rungSig), {
           ...clipOpts,
           allowGeneric: generic ? clipTag !== 'exact' : clipTag !== 'exact',
@@ -6354,9 +6457,9 @@ async function resolveDocumentaryMedia({
         // Bounded slice so commons/archive/stock lanes survive a
         // slow extraction (exhaust-all-lanes discipline).
         const remaining = remainingShotMs();
-        const ytBudgetMs = Number.isFinite(remaining)
+        const ytBudgetMs = capForArchiveReserve(Number.isFinite(remaining)
           ? Math.max(20000, Math.min(80000, remaining * (resource ? 0.7 : 0.45)))
-          : 0;
+          : 0, 15000);
         const fetched = await attemptRung(rung, (rungSig) => ytFn(planUrls, clipFile, rawStem, clipDur, rungCtx(rungSig), clipOpts),
           { budgetMs: ytBudgetMs, visionReserveCapMs: 25000 });
         if (fetched) {
@@ -6376,10 +6479,12 @@ async function resolveDocumentaryMedia({
       releaseYtBudget();
       return null;
     };
-    let archiveAttempted = false;
     const runArchiveRung = async () => {
       if (shot.kind !== 'video' || shot.soundbite || archiveAttempted) return null;
-      if (!envFlag('MUSE_DOCUMENTARY_ARCHIVE', true, ctx.env || process.env)) return null;
+      if (!envFlag('MUSE_DOCUMENTARY_ARCHIVE', true, ctx.env || process.env)) {
+        archiveAttempted = true;
+        return null;
+      }
       // Test-double isolation (same pattern as mediaCache):
       // caller-supplied *Fn/mediaPlan doubles without an archive
       // double must never hit archive.org from a unit test.
@@ -6391,18 +6496,35 @@ async function resolveDocumentaryMedia({
       }
       if (ctx.archiveStopped || isPdfSourcePaused(stoppedUntil, 'archive')) {
         recordAttempt('archive', clipOpts.clipQuery, 'miss:rate-limit (archive stopped this build)');
+        archiveAttempted = true;
         return null;
       }
       archiveAttempted = true;
       const archiveQuery = clipOpts.clipQuery || query;
       const archiveOutcome = {};
+      // Minimum slice floor: if earlier rungs/vision rejects ate
+      // the reserve, extend the shot deadline by exactly the
+      // shortfall (once, bounded by the slice, disclosed) so
+      // archive attempts actually happen instead of
+      // miss:budget attempts=0.
+      if (shotDeadlineAt && budgets.archiveMinSliceMs > 0) {
+        const plan = clipSupply.archiveMinSlicePlan({
+          remainingMs: remainingShotMs(), minSliceMs: budgets.archiveMinSliceMs,
+        });
+        if (plan.extensionMs > 0) {
+          shotDeadlineAt += plan.extensionMs;
+          recordAttempt('archive', archiveQuery,
+            `budget: shot deadline extended ${Math.round(plan.extensionMs / 1000)}s for archive minimum slice (${Math.round(budgets.archiveMinSliceMs / 1000)}s)`);
+          log.info(`[documentary] Shot ${i + 1}: archive minimum slice — shot deadline extended ${Math.round(plan.extensionMs / 1000)}s so archive attempts happen (DISCLOSED)`);
+        }
+      }
       try {
         const archiveFn = overrides.archiveClipFn || fetchArchiveClipPdf;
         const fetched = await attemptRung('archive',
           (rungSig) => archiveFn(archiveQuery, clipFile, rawStem, clipDur, rungCtx(rungSig), {
             ...clipOpts, archiveOutcome,
           }),
-          { budgetMs: 35000, visionReserveCapMs: 25000 });
+          { budgetMs: Math.max(35000, budgets.archiveMinSliceMs || 0), visionReserveCapMs: 25000 });
         if (fetched) {
           recordAttempt('archive', fetched.source, `landed ${fetched.matchTier || ''}`.trim());
           return videoAsset(fetched);
@@ -6953,8 +7075,12 @@ async function resolveDocumentaryMedia({
   // Jan 2 evening spec log fields — which rung leaked to images,
   // visible immediately per run.
   {
-    const byProvider = (names) => mediaReport.filter((r) => r.assetType === 'video'
-      && names.includes(String(r.provider || '').toLowerCase())).length;
+    // Landing-lane buckets from the final report (proof defect
+    // 6): youtube+commons+archive+stock+pool_reused === landed
+    // by construction; library reuse (incl. stock library) is
+    // inside pool_reused, disclosed as a subset. See
+    // mediaSpeed.summarizeRealClipLanded for the definition.
+    const landedBuckets = mediaSpeed.summarizeRealClipLanded(mediaReport);
     const realClipSeconds = mediaReport.reduce((acc, r) => {
       if (r.assetType !== 'video') return acc;
       const shot = shots[(r.shot || 1) - 1];
@@ -6963,7 +7089,7 @@ async function resolveDocumentaryMedia({
     const totalSeconds = totalDurFrames / FPS;
     const realSharePct = totalSeconds ? Math.round((realClipSeconds / totalSeconds) * 1000) / 10 : 0;
     const shotSharePct = shots.length ? Math.round((videoShotCount / shots.length) * 1000) / 10 : 0;
-    log.info(`[documentary] Real-clip share: youtube_landed=${byProvider(['youtube'])} commons_landed=${byProvider(['commons', 'wikimedia'])} archive_landed=${byProvider(['archive'])} stock_landed=${byProvider(['pexels', 'pixabay'])} stills_landed=${imageShotCount} pool_reused=${ctx.poolWindowsLanded || 0} uncertain_accepted=${tierV2.uncertain} real_clip_share_seconds=${Math.round(realClipSeconds * 10) / 10}/${Math.round(totalSeconds * 10) / 10} (${realSharePct}% seconds, ${shotSharePct}% shots, target 60-70%) clip_source_order=${JSON.stringify(mediaSpeed.CLIP_SOURCE_ORDER)} clip_tags=${JSON.stringify(shots.reduce((acc, sh) => { const t = sh.clipTag || mediaSpeed.deriveClipTag(sh); acc[t] = (acc[t] || 0) + 1; return acc; }, {}))}`);
+    log.info(`[documentary] Real-clip share: youtube_landed=${landedBuckets.youtube} commons_landed=${landedBuckets.commons} archive_landed=${landedBuckets.archive} stock_landed=${landedBuckets.stock} stills_landed=${imageShotCount} pool_reused=${landedBuckets.poolReused} library_reused=${landedBuckets.libraryReused} stock_library_reused=${landedBuckets.stockLibraryReused} landed_video=${landedBuckets.landed} uncertain_accepted=${tierV2.uncertain} real_clip_share_seconds=${Math.round(realClipSeconds * 10) / 10}/${Math.round(totalSeconds * 10) / 10} (${realSharePct}% seconds, ${shotSharePct}% shots, target 60-70%) clip_source_order=${JSON.stringify(mediaSpeed.CLIP_SOURCE_ORDER)} clip_tags=${JSON.stringify(shots.reduce((acc, sh) => { const t = sh.clipTag || mediaSpeed.deriveClipTag(sh); acc[t] = (acc[t] || 0) + 1; return acc; }, {}))}`);
   }
   log.info(mediaSpeed.buildClipYieldLine({
     plannedVideo, totalShots: shots.length, landed: videoShotCount,
