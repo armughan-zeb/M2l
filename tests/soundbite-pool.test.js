@@ -95,7 +95,9 @@ test('buildShotsPlanMessages + schema carry soundbite, pool and stock rules', ()
 });
 
 test('searchStockStillsPdf: official APIs only when keys exist, keys never in results', async () => {
-  assert.deepEqual(await documentary.searchStockStillsPdf('city crowd', { env: {} }), []);
+  const noKeys = await documentary.searchStockStillsPdf('city crowd', { env: {} });
+  assert.equal(noKeys.length, 0);
+  assert.equal(noKeys.missReason, 'no-keys', 'miss reason recorded (Jan 2 observability)');
   const calls = [];
   const fetchFn = async (url, opts) => {
     calls.push({ url: String(url), auth: opts?.headers?.Authorization || '' });

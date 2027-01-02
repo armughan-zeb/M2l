@@ -197,7 +197,7 @@ test('searchCommonsVideos: 429 stops the source, 500 is a miss, success picks vi
   assert.equal(videos[0].url, 'https://upload.wikimedia.org/test-1280.webm');
 });
 
-test('downloadClipDirect: YouTube muted video-only, JS runtime, smallest >=720p capped 1080p', async () => {
+test('downloadClipDirect: YouTube muted H264 <=720p, JS runtime node, 32MB cap', async () => {
   const dir = tmp();
   const prevLog = process.env.FAKE_YTDLP_LOG;
   const prevFixture = process.env.FAKE_YTDLP_FIXTURE;
@@ -242,7 +242,8 @@ test('downloadClipDirect: YouTube muted video-only, JS runtime, smallest >=720p 
     // so the format is best ≤720p video + best audio merged to one
     // mp4 — with NO `/b` fallback, which is what could resolve to
     // an audio-only format when the video list was throttled.
-    assert.equal(args[args.indexOf('-f') + 1], 'bv[height>=720][height<=1080]/bv[height<=1080]/bv/b[height<=1080]/b', 'muted smallest >=720p capped 1080p, video-only');
+    assert.equal(args[args.indexOf('-f') + 1], 'bv[vcodec^=avc][height<=720]/bv[height<=720]/b[height<=720]/bv/b', 'muted H.264 <=720p, video-only');
+    assert.deepEqual(args.slice(args.indexOf('--max-filesize'), args.indexOf('--max-filesize') + 2), ['--max-filesize', '33554432'], '32MB cap');
     assert.equal(args[args.indexOf('-S') + 1], 'res:720,proto,vcodec:h264');
     assert.ok(!args.includes('--merge-output-format'), 'muted needs no merge');
     assert.ok(!args.includes('--download-sections'), 'no section without a section plan');
@@ -253,7 +254,7 @@ test('downloadClipDirect: YouTube muted video-only, JS runtime, smallest >=720p 
       { ...fake, timeoutMs: 30000, soundbite: true },
     );
     const biteArgs = readFakeLog(logPath)[1];
-    assert.equal(biteArgs[biteArgs.indexOf('-f') + 1], 'bv[height>=720][height<=1080]+ba/bv[height<=1080]+ba/b[height<=1080]/b');
+    assert.equal(biteArgs[biteArgs.indexOf('-f') + 1], 'bv[vcodec^=avc][height<=720]+ba/bv[height<=720]+ba/b[height<=720]/b');
     assert.ok(biteArgs.includes('--merge-output-format'), 'soundbite merges audio');
     assert.ok(!args.some((a) => /impersonate|ytsearch|player_client|po_token|--cookies/.test(a)), 'no impersonation/search/cookies flags');
   } finally {
@@ -612,7 +613,7 @@ async function resolveWithStubs(dir, shots, { job, stubs, mediaPlan, extraOverri
   return { result, calls, projectDir, checkpointPath };
 }
 
-test('resolveDocumentaryMedia: ladder YouTube plan -> Commons -> still, provenance per shot', async () => {
+test('resolveDocumentaryMedia: clip_source_order youtube -> commons -> archive -> stock -> still, provenance per shot', async () => {
   const dir = tmp();
   try {
     const { result, calls, checkpointPath } = await resolveWithStubs(dir, [
@@ -637,9 +638,10 @@ test('resolveDocumentaryMedia: ladder YouTube plan -> Commons -> still, provenan
     assert.equal(result.mediaSources.length, 3);
     assert.deepEqual(result.clipIndices, [0, 1]);
     assert.deepEqual(result.heroIndices, [0, 1]);
-    // Commons is rung 1 (PDF §5): tried for all 3 shots (lands shot 1);
-    // YouTube is rung 2: tried only where Commons missed (shots 2, 3).
-    assert.deepEqual(calls, { commons: 3, youtube: 2, still: 1, stock: 0, youtubeUrls: ['https://www.youtube.com/watch?v=dQw4w9WgXcQ', 'https://www.youtube.com/watch?v=dQw4w9WgXcQ'] });
+    // clip_source_order: YouTube first (all 3 shots, lands shot 2),
+    // Commons second (shots 1+3, lands shot 1), archive/stock
+    // exhausted before the still on shot 3.
+    assert.deepEqual(calls, { commons: 3, youtube: 6, still: 1, stock: 0, youtubeUrls: Array(6).fill('https://www.youtube.com/watch?v=dQw4w9WgXcQ') }, 'pass1 youtube x3 + re-source x1, commons x2; clip-retry of still shot youtube+re-source+commons');
     assert.equal(result.mediaReport.length, 3);
     assert.equal(result.mediaReport[0].source, 'https://commons.wikimedia.org/wiki/File:Leonida.webm');
     assert.equal(result.mediaReport[0].assetType, 'video');
@@ -647,14 +649,14 @@ test('resolveDocumentaryMedia: ladder YouTube plan -> Commons -> still, provenan
     assert.equal(result.mediaReport[2].assetType, 'image');
     // Provenance (PDF §8): the clip attempts behind each shot are recorded.
     assert.ok(Array.isArray(result.mediaReport[0].clipAttempts), 'clip attempts recorded');
-    assert.equal(result.mediaReport[0].clipAttempts[0].rung, 'commons');
-    assert.equal(result.mediaReport[0].clipAttempts[0].outcome, 'landed');
+    assert.equal(result.mediaReport[0].clipAttempts[0].rung, 'youtube');
+    assert.ok(result.mediaReport[0].clipAttempts.some((a) => a.rung === 'commons' && a.outcome.startsWith('landed')));
     assert.ok(result.mediaReport.every((r) => r.missed === false));
     assert.deepEqual(result.mediaMisses, []);
     const saved = JSON.parse(fs.readFileSync(checkpointPath, 'utf8'));
     assert.equal(Object.keys(saved.shots).length, 3);
     assert.equal(saved.shots['0'].assetPath, 'footage/shot-1.mp4');
-    assert.equal(saved.shots['2'].assetPath, 'images/shot-3-pass1.jpg');
+    assert.match(saved.shots['2'].assetPath, /^images\/shot-3-(spec-)?pass1\.jpg$/);
   } finally {
     fs.rmSync(dir, { recursive: true, force: true });
   }
@@ -1015,7 +1017,7 @@ test('resolveDocumentaryMedia: checkpoint reuse skips the ladder on rerun', asyn
     const workDir = path.join(dir, 'work');
     fs.mkdirSync(workDir, { recursive: true });
     const checkpointPath = path.join(dir, 'media-checkpoint.json');
-    const shots = [shot(0, 'panama canal locks', 'hook')];
+    const shots = [{ ...shot(0, 'panama canal locks', 'hook'), kind: 'image' }]; // image-planned: pure checkpoint reuse, no clip-retry
     const job = { jobId: 'test-pdf-panama', title: 'Panama Canal' };
     const first = await documentary.resolveDocumentaryMedia({
       shots, projectDir, workDir, job, topicTag: 'panama', pythonBin: 'python3',
@@ -1062,7 +1064,7 @@ test('resolveDocumentaryMedia: resume starts from the highest contiguous verifie
       shot(1, 'gta vi vice city streets', 'context'),
       shot(2, 'gta vi jason lucia', 'beat'),
       shot(3, 'gta vi malibu club', 'beat'),
-    ];
+    ].map((sh) => ({ ...sh, kind: 'image' })); // image-planned: resume prefix, no clip-retry
     const job = { jobId: 'test-pdf', title: 'GTA VI: Inside Leonida' };
     const stillStub = async (query, imgStem) => {
       const dest = `${imgStem}.jpg`;
@@ -1117,7 +1119,7 @@ test('resolveDocumentaryMedia: resume starts from the highest contiguous verifie
   }
 });
 
-test('resolveDocumentaryMedia: Commons is attempted BEFORE YouTube for every shot (PDF §5)', async () => {
+test('resolveDocumentaryMedia: clip_source_order youtube BEFORE commons for every shot (Jan 2 spec)', async () => {
   const dir = tmp();
   try {
     const order = [];
@@ -1132,7 +1134,7 @@ test('resolveDocumentaryMedia: Commons is attempted BEFORE YouTube for every sho
           // Lands shot 2 only; shot 1 misses so the YouTube rung runs.
           return query.includes('streets') ? { source: 'https://commons.wikimedia.org/wiki/File:Miami.webm', videoId: 'commons-miami' } : null;
         },
-        youtube: async () => { order.push('youtube:gta vi leonida map'); return null; },
+        youtube: async (planUrls, clipFile) => { order.push(clipFile.includes('shot-1') ? 'youtube:gta vi leonida map' : 'youtube:gta vi streets'); return null; },
         still: async (query, imgStem) => {
           const dest = `${imgStem}.jpg`;
           fs.writeFileSync(dest, Buffer.alloc(2048, 7));
@@ -1140,12 +1142,12 @@ test('resolveDocumentaryMedia: Commons is attempted BEFORE YouTube for every sho
         },
       },
     });
-    // Phase 4 parallel lanes interleave shots; the PDF §5
-    // guarantee is per shot: its Commons rung precedes its
-    // YouTube rung.
-    assert.ok(order.indexOf('commons:gta vi leonida map') < order.indexOf('youtube:gta vi leonida map'),
-      `rung 1 (Commons) runs before rung 2 (YouTube) per shot, got ${order}`);
-    assert.equal(order.filter((o) => o.startsWith('commons:')).length, 2);
+    // Phase 4 parallel lanes interleave shots; the
+    // clip_source_order guarantee is per shot: youtube precedes
+    // commons precedes archive/stock precedes still.
+    assert.ok(order.indexOf('youtube:gta vi leonida map') < order.indexOf('commons:gta vi leonida map'),
+      `youtube runs before commons per shot, got ${order}`);
+    assert.equal(order.filter((o) => o.startsWith('commons:')).length, 3, '2 pass-1 + 1 clip-retry of the still shot');
     assert.equal(result.videoShotCount, 1);
     assert.equal(result.imageShotCount, 1);
   } finally {
@@ -1387,8 +1389,11 @@ test('probeClipFrameSignals: black and frozen rejected, moving accepted', async 
   }
 });
 
-test('searchStockVideosPdf: no keys skips silently; fake Pexels key parses licence + file pick', async () => {
-  assert.deepEqual(await documentary.searchStockVideosPdf('train', { env: {} }), []);
+test('searchStockVideosPdf: no keys = miss:no-keys; fake Pexels key parses licence + smallest adequate file', async () => {
+  const noKeys = await documentary.searchStockVideosPdf('train', { env: {} });
+  assert.equal(noKeys.length, 0);
+  assert.equal(noKeys.missReason, 'no-keys');
+  assert.deepEqual(noKeys.providerStatus, { pexels: 'no-key', pixabay: 'no-key' });
   let fetched = null;
   const fetchFn = async (url, opts) => {
     fetched = { url, opts };
@@ -1400,6 +1405,7 @@ test('searchStockVideosPdf: no keys skips silently; fake Pexels key parses licen
           video_files: [
             { link: 'https://videos.pexels.com/a-3840.mp4', width: 3840 },
             { link: 'https://videos.pexels.com/a-1280.mp4', width: 1280 },
+            { link: 'https://videos.pexels.com/a-960.mp4', width: 960 },
             { link: 'https://videos.pexels.com/a-640.mp4', width: 640 },
           ],
         }],
@@ -1408,7 +1414,7 @@ test('searchStockVideosPdf: no keys skips silently; fake Pexels key parses licen
   };
   const out = await documentary.searchStockVideosPdf('freight train', { env: { PEXELS_API_KEY: 'test-key' }, fetchFn });
   assert.equal(out.length, 1);
-  assert.equal(out[0].url, 'https://videos.pexels.com/a-1280.mp4', 'closest to 720p-class width, never 4K');
+  assert.equal(out[0].url, 'https://videos.pexels.com/a-960.mp4', 'smallest adequate width>=960, never 4K');
   assert.match(out[0].licence, /Pexels License/);
   assert.equal(fetched.opts.headers.Authorization, 'test-key');
   assert.ok(!JSON.stringify(out).includes('test-key'), 'key never rides provenance');
@@ -1444,23 +1450,29 @@ test('fetchStockVideoPdf: fake-key success lands trimmed clip with licence', asy
   }
 });
 
-test('resolveDocumentaryMedia: stockOk shot takes stock video before YouTube', async () => {
+test('resolveDocumentaryMedia: general shot exhausts youtube/commons/archive before stock_video, still last', async () => {
   const dir = tmp();
   try {
     const { result, calls } = await resolveWithStubs(dir, [
-      { ...shot(0, 'freight train crossing', 'hook', 192), kind: 'video', stockOk: true },
+      { ...shot(0, 'freight train crossing', 'hook', 192), kind: 'video', stockOk: true, role: 'support', sceneClass: 'engineering_machine' },
     ], {
       mediaPlan: { youtubeUrls: ['https://www.youtube.com/watch?v=dQw4w9WgXcQ'] },
       stubs: {
         commons: async () => null,
         stock: async () => ({ source: 'https://www.pexels.com/video/1/', videoId: 'free-stock', licence: 'Pexels License', provider: 'pexels' }),
-        youtube: async () => ({ source: 'https://www.youtube.com/watch?v=dQw4w9WgXcQ', videoId: 'dQw4w9WgXcQ' }),
+        youtube: async () => null,
       },
     });
-    assert.equal(calls.stock, 1);
-    assert.equal(calls.youtube, 0, 'YouTube extraction saved for specific shots');
+    assert.equal(calls.youtube, 1, 'youtube exhausted before stock');
+    assert.ok(calls.commons >= 1, 'commons exhausted');
+    assert.equal(calls.stock, 1, 'stock_video lands after youtube/commons/archive miss');
+    assert.equal(calls.still, 0, 'no still while a video lane lands');
     assert.equal(result.videoShotCount, 1);
     assert.equal(result.mediaReport[0].licence, 'Pexels License', 'licence in provenance');
+    assert.equal(result.mediaReport[0].clipTag, 'general');
+    const rungs = result.mediaReport[0].clipAttempts.map((a) => a.rung);
+    assert.ok(rungs.indexOf('youtube') < rungs.indexOf('commons'), 'youtube before commons');
+    assert.ok(rungs.indexOf('commons') < rungs.indexOf('stock-video'), 'commons before stock');
   } finally {
     fs.rmSync(dir, { recursive: true, force: true });
   }

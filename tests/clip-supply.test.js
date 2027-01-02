@@ -195,7 +195,7 @@ test('research: duration drop/prefer + per-shot rotation', () => {
     youtube: { 0: entries }, youtubeUrls: entries,
   });
   assert.deepEqual(plan.youtubeUrls.map((e) => e.url), ['c', 'd', 'b']);
-  assert.ok(documentary.researchUrlsWanted({ shotIndices: new Array(24), zones: ['intro'] }) >= 14);
+  assert.equal(documentary.researchUrlsWanted({ shotIndices: new Array(24), zones: ['intro'] }), 8, '3-8 URLs per cluster, intro top');
 });
 
 test('telemetry: single outcome per rung with budget/skipped classes', () => {
@@ -319,14 +319,14 @@ test('harness iteration: electrocuting title is negative-gated', () => {
 
 test('section plan: candidate window + alternate, short/unknown safe, soundbite full', () => {
   assert.deepEqual(clipSupply.youtubeSectionPlan({ durationSec: 240, clipDur: 8 }),
-    { startSec: 10, endSec: 36, spanSec: 26 });
+    { startSec: 10, endSec: 45, spanSec: 35 }, '35-60s ranged section (Jan 2 spec)');
   assert.deepEqual(clipSupply.youtubeSectionPlan({ durationSec: 0, clipDur: 8 }),
-    { startSec: 0, endSec: 26, spanSec: 26 }, 'unknown duration starts at 0, never past the end');
+    { startSec: 0, endSec: 35, spanSec: 35 }, 'unknown duration starts at 0, never past the end');
   assert.equal(clipSupply.youtubeSectionPlan({ durationSec: 20, clipDur: 8 }).startSec, 0);
   assert.equal(clipSupply.youtubeSectionPlan({ durationSec: 45, clipDur: 8 }).startSec, 5);
   assert.equal(clipSupply.youtubeSectionPlan({ durationSec: 240, clipDur: 8, chosenStartSec: 90 }).startSec, 90);
   assert.equal(clipSupply.youtubeSectionPlan({ durationSec: 240, clipDur: 8, soundbite: true }), null);
-  assert.ok(clipSupply.youtubeSectionPlan({ durationSec: 900, clipDur: 30 }).spanSec <= 45, 'span capped');
+  assert.ok(clipSupply.youtubeSectionPlan({ durationSec: 900, clipDur: 30 }).spanSec <= 60, 'span capped 60');
 });
 
 test('research: mid/end short-first, intro more URLs, rotation survives ordering', () => {
@@ -345,18 +345,18 @@ test('research: mid/end short-first, intro more URLs, rotation survives ordering
   const rotated = clipSupply.rotateForShot(entries.slice(0, 3), 1);
   assert.deepEqual(clipSupply.orderResearchUrls(rotated, { zone: 'intro' }).map((e) => e.url),
     ['pref', 'short', 'long']);
-  assert.equal(documentary.researchUrlsWanted({ shotIndices: new Array(24), zones: ['intro'] }), 20);
-  assert.equal(documentary.researchUrlsWanted({ shotIndices: new Array(24), zones: ['mid'] }), 10);
-  assert.equal(documentary.researchUrlsWanted({ shotIndices: new Array(24), zones: ['end'] }), 2);
+  assert.equal(documentary.researchUrlsWanted({ shotIndices: new Array(24), zones: ['intro'] }), 8, '3-8 URLs per cluster');
+  assert.equal(documentary.researchUrlsWanted({ shotIndices: new Array(24), zones: ['mid'] }), 6);
+  assert.equal(documentary.researchUrlsWanted({ shotIndices: new Array(24), zones: ['end'] }), 3);
   assert.ok(documentary.researchUrlsWanted({ shotIndices: new Array(6), zones: ['intro'] })
     > documentary.researchUrlsWanted({ shotIndices: new Array(6), zones: ['mid'] }));
 });
 
 test('budget model: total media bounded and documented', () => {
   const model = documentary.mediaSpeed.mediaBudgetModel({ totalShots: 240, lanes: 3 });
-  assert.equal(model.attempted, 105, '80/40/20 attempted of 240');
+  assert.equal(model.attempted, 160, '80/70/50 attempted of 240');
   assert.equal(model.byZone.intro.budgetMs, 180000);
-  assert.ok(model.worstWallMs > 0 && model.worstWallMs < 100 * 60000,
+  assert.ok(model.worstWallMs > 0 && model.worstWallMs < 150 * 60000,
     `worst wall bounded ~${Math.round(model.worstWallMs / 60000)}min`);
   // Serial path fits every zone: Commons probe + YT path.
   const c = documentary.mediaSpeed.ZONE_COST_MODEL_SEC;
@@ -398,7 +398,7 @@ test('youtube fetcher: section download, offset window, meta cache write', async
       path.join(dir, 'shot.mp4'), path.join(dir, 'rawstem'), 8, ctx,
       { clipQuery: 'elephant herd', zone: 'intro' });
     assert.ok(got, 'section candidate lands');
-    assert.deepEqual(seen[0].section, { startSec: 10, endSec: 36, spanSec: 26 });
+    assert.deepEqual(seen[0].section, { startSec: 10, endSec: 45, spanSec: 35 });
     assert.equal(got.windowStartSec, 10, 'absolute provenance window');
     assert.equal(got.rawOffsetSec, 10);
     assert.equal(got.sourceDurationSec, 240);

@@ -271,7 +271,7 @@ test('attempted zones unchanged by the engine (quotas decided before it runs)', 
   });
   assert.deepEqual(normalized.map((s) => `${s.clipZone}:${s.kind}`), before);
   const attempted = normalized.filter((s) => s.kind === 'video').length;
-  assert.equal(attempted, 27, '60-shot HIS 80/40/20 attempted = 12/11/4');
+  assert.equal(attempted, 49, '60-shot 80/70/50 quota + general beats always attempted');
 });
 
 test('planner hints: schema carries entity/sceneClass/role, normalize preserves them', () => {
@@ -380,11 +380,11 @@ test('research clusters key on entity+sceneClass; zone-aimed URL supply', () => 
   assert.deepEqual(clusters[0].shotIndices, [0, 1]);
   assert.ok(clusters[0].suppliedQueries.includes('Rihanna concert performance live'));
   assert.equal(clusters[1].support, true);
-  // Zone-aimed supply: end-only cluster capped at 2, intro up to 20 (more intro URLs, media-ladder fix).
-  assert.equal(documentary.researchUrlsWanted({ shotIndices: new Array(14), zones: ['end'] }), 2);
-  assert.equal(documentary.researchUrlsWanted({ shotIndices: new Array(14), zones: ['mid'] }), 10);
-  assert.equal(documentary.researchUrlsWanted({ shotIndices: new Array(24), zones: ['intro'] }), 20);
-  assert.equal(documentary.researchUrlsWanted({ shotIndices: [0] }), 5, 'bounded supply floor');
+  // Jan 2 spec: 3-8 direct URLs per cluster, intro top of range.
+  assert.equal(documentary.researchUrlsWanted({ shotIndices: new Array(14), zones: ['end'] }), 3);
+  assert.equal(documentary.researchUrlsWanted({ shotIndices: new Array(14), zones: ['mid'] }), 6);
+  assert.equal(documentary.researchUrlsWanted({ shotIndices: new Array(24), zones: ['intro'] }), 8);
+  assert.equal(documentary.researchUrlsWanted({ shotIndices: [0] }), 4, 'bounded supply floor');
 });
 
 test('commons ladder seeds from smart commonsQuery first', async () => {

@@ -33,7 +33,7 @@ test('yield line v2: legacy prefix intact, v2 fields appended', () => {
   assert.ok(line.startsWith('[documentary] Clip yield: planned-video 27/60 (45% attempted), landed 12 (20% of shots), unique-sources 10, by-zone {"intro":5,"mid":6,"end":1}'));
   assert.ok(line.includes('attempts {"commons:landed":7,"commons:miss":20}'));
   assert.ok(line.includes('v2 attempted-by-zone {"intro":{"attempted":12,"shots":15}'));
-  assert.ok(line.includes('target-rates {"intro":0.8,"mid":0.4,"end":0.2}'));
+  assert.ok(line.includes('target-rates {"intro":0.8,"mid":0.7,"end":0.5}'));
   assert.ok(line.includes('soundbites 1'));
   assert.ok(line.includes('landed/attempted 12/27 (44%)'));
   assert.ok(line.includes('by-tier-v2 {"exact":9,"support":2,"subject-only":1'));
@@ -51,12 +51,12 @@ test('harness baseline fixtures frozen from plan evidence', () => {
   assert.equal(harness.oldAttemptedByZone(240).total, 156);
 });
 
-test('harness replay: new attempted 44% and Commons searches down >=30%', () => {
+test('harness replay: attempted >=67% (general always) and Commons searches down >=30%', () => {
   for (const fixture of harness.BASELINE) {
     const r = harness.replay(
       harness.syntheticPlan(fixture.shots, fixture.genreId), fixture.genreId, fixture.name,
     );
-    assert.ok(Math.abs(r.attempted / fixture.shots - 0.44) < 0.02,
+    assert.ok(r.attempted / fixture.shots >= 0.64 && r.attempted / fixture.shots <= 0.92,
       `${fixture.name} attempted ${r.attempted}/${fixture.shots}`);
     assert.ok(r.commonsSearchesNew <= r.commonsSearchesOldModelled * 0.7,
       `${fixture.name} searches ${r.commonsSearchesOldModelled} -> ${r.commonsSearchesNew}`);

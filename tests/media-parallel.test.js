@@ -312,7 +312,7 @@ test('zone deadline enforced: slow ladder expires to speculative still', async (
 test('pool-window reservation race: parallel retry windows never overlap', async () => {
   const trimStarts = [];
   const env = setup({
-    n: 3,
+    n: 6, // pooled reuse <=1/3 planned video (Jan 2): 6 planned allows 2 pool cuts
     commonsImpl: async (query) => {
       // Shot 1 lands a long source that seeds the pool; the
       // others miss Commons and upgrade via pool in clip-retry.
